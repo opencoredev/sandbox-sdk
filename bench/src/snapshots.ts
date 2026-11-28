@@ -266,30 +266,35 @@ export class UnresolvedAgent37Save extends Error {
 export const unresolvedForkReason =
   "May be the fork of a save whose answer was lost, or a bare native fork of a snapshot; no deletion attempted";
 
-/** Whether an instance carries the source's marker and the adapter's fork name, created in the save's window. */
+/**
+ * Whether an instance carries the source's marker and the adapter's fork name, created in the save's
+ * window: from a minute before its start to `latest` (epoch ms), by default the save's timeout.
+ */
 function fitsAgent37Save(
   instance: z.infer<typeof agent37Instance>,
   sourceId: string,
   save: Agent37Save,
+  latest = Date.parse(save.startedAt) + save.timeoutMs,
 ) {
   if (instance.created == null) return false;
   const created = instance.created * 1000;
-  const start = Date.parse(save.startedAt);
 
   return (
     instance.metadata?.[agent37SnapshotLabel] === sourceId &&
     instance.name === agent37SnapshotName &&
-    created >= start - agent37ClockSkewMs &&
-    created <= start + save.timeoutMs &&
+    created >= Date.parse(save.startedAt) - agent37ClockSkewMs &&
+    created <= latest &&
     !agent37Ending.has(instance.status)
   );
 }
 
 /**
  * Whether an instance is the fork one journaled save made: the fork ID the SDK answered with, and
- * still the source's marker, the adapter's fork name and a `created` inside the save's window. A
- * bare native fork inherits the name and metadata, so without the answered ID no instance is, and
- * never one whose SDK stamp names another instance ({@link agent37Refusal}).
+ * still the source's marker, the adapter's fork name and a `created` no earlier than the save's
+ * start. The answered ID may come after the save's timeout (`snapshot()` keeps retrying a capacity
+ * refusal past it), so the timeout does not bound it. A bare native fork inherits the name and
+ * metadata, so without the answered ID no instance is, and never one whose SDK stamp names another
+ * instance ({@link agent37Refusal}).
  */
 export function isAgent37Fork(
   instance: z.infer<typeof agent37Instance>,
@@ -300,7 +305,7 @@ export function isAgent37Fork(
     save !== undefined &&
     save.snapshotId === instance.id &&
     agent37Refusal(instance, true) === undefined &&
-    fitsAgent37Save(instance, sourceId, save)
+    fitsAgent37Save(instance, sourceId, save, Infinity)
   );
 }
 

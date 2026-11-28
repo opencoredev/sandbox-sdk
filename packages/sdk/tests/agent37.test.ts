@@ -16,7 +16,7 @@ afterAll(async () => {
 });
 
 const provider = () =>
-  agent37({ apiKey: "fake-key", baseUrl: fake.url, execUrl: `${fake.url}/exec` });
+  agent37({ apiKey: fake.apiKey, baseUrl: fake.url, execUrl: `${fake.url}/exec` });
 
 const bodies = (path: string) =>
   fake.requests
@@ -145,7 +145,7 @@ describe("Agent 37 adapter", () => {
     expect(preview.expiresAt).toBeGreaterThan(Date.now());
 
     const open = agent37({
-      apiKey: "fake-key",
+      apiKey: fake.apiKey,
       baseUrl: fake.url,
       execUrl: `${fake.url}/exec`,
       public: true,

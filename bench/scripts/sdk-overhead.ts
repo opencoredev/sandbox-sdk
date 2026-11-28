@@ -28,12 +28,11 @@ import {
 import { adapterSpec } from "../src/providers.js";
 import { buddyRun, buddyWrite, createRawBuddy } from "../src/buddy-raw.js";
 import {
-  agent37ReadRefusal,
   agent37Run,
   createRawAgent37,
   namedCreateCleanup,
+  sweepListed,
 } from "../src/agent37-raw.js";
-import { agent37UnreadableReason } from "../src/existence.js";
 
 type Sdk = typeof Core;
 
@@ -1702,34 +1701,17 @@ async function measureProvider(name: string): Promise<ProviderReport> {
   return report;
 }
 
-// Destroys anything still labelled with this run and returns how many remain afterwards. An Agent 37
-// instance agent37ReadRefusal keeps (or cannot read) is never deleted, and counts as remaining.
+// Destroys anything still labelled with this run and returns how many remain afterwards, giving the
+// list up to 60 s to drain. An Agent 37 instance agent37ReadRefusal keeps (or cannot read) is never
+// deleted, and counts as remaining once.
 async function sweep(provider: Provider): Promise<number | null> {
   try {
-    let kept = 0;
-
-    for (const info of await sdk.listSandboxes(provider, { labels: label })) {
-      const refused =
-        provider.name === "agent37"
-          ? await agent37ReadRefusal(info.id, false, label).catch(() => agent37UnreadableReason)
-          : undefined;
-
-      if (refused !== undefined) {
-        console.error(`[agent37] sweep kept ${info.id}: ${refused}`);
-        kept++;
-        continue;
-      }
-
-      await provider.destroy(info.id).catch(() => {});
-    }
-
-    // Deletion is asynchronous on some providers, so give the list up to 60 s to drain.
-    for (let attempt = 0; ; attempt++) {
-      const left = (await sdk.listSandboxes(provider, { labels: label })).length;
-
-      if (left === 0 || attempt === 12) return left + kept;
-      await new Promise((done) => setTimeout(done, 5000));
-    }
+    return await sweepListed({
+      provider,
+      list: () => sdk.listSandboxes(provider, { labels: label }),
+      labels: label,
+      pollMs: 5000,
+    });
   } catch {
     return null;
   }

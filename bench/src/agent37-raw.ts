@@ -14,6 +14,7 @@ import {
   agent37ErrorCode,
   agent37Refusal,
   agent37RunRefusal,
+  agent37UnreadableReason,
 } from "./existence.js";
 import { rawOwnerLabel, rawReadyMs, rawRequestMs } from "./maritime-raw.js";
 import { namedByFailedCreate } from "./ownership.js";
@@ -255,6 +256,46 @@ export function namedCreateCleanup(
 }
 
 /**
+ * For `scripts/sdk-overhead.ts`: deletes every sandbox `list` shows, except an Agent 37 instance
+ * {@link agent37ReadRefusal} keeps or cannot read, then gives the listing 12 more reads, `pollMs`
+ * apart, to drain. Returns how many sandboxes remain, each counted once: every kept one, and every
+ * other one still listed.
+ */
+export async function sweepListed(input: {
+  readonly provider: Pick<Provider, "name" | "destroy">;
+  readonly list: () => Promise<readonly { readonly id: string }[]>;
+  readonly labels: Readonly<Record<string, string>>;
+  readonly pollMs: number;
+}) {
+  const kept = new Set<string>();
+
+  for (const info of await input.list()) {
+    const refused =
+      input.provider.name === "agent37"
+        ? await agent37ReadRefusal(info.id, false, input.labels).catch(
+            () => agent37UnreadableReason,
+          )
+        : undefined;
+
+    if (refused !== undefined) {
+      console.error(`[agent37] sweep kept ${info.id}: ${refused}`);
+      kept.add(info.id);
+      continue;
+    }
+
+    await input.provider.destroy(info.id).catch(() => {});
+  }
+
+  // Deletion is asynchronous on some providers. A kept instance still lists, and is counted once.
+  for (let attempt = 0; ; attempt++) {
+    const left = (await input.list()).filter((info) => !kept.has(info.id)).length;
+
+    if (left === 0 || attempt === 12) return left + kept.size;
+    await new Promise((done) => setTimeout(done, input.pollMs));
+  }
+}
+
+/**
  * {@link agent37RunRefusal} for an instance a sweep found by the run's `labels`, or one the run
  * recorded (`answered`), read with the run's key just before its delete; undefined once it is
  * gone. A failed read throws.
@@ -310,7 +351,8 @@ function rawBox(id: string, exec: () => Promise<void>): RawAgent37Box {
           await (await agent37Call(`/instances/${encodeURIComponent(id)}`)).json(),
         );
 
-        return instance.status !== "deleting" && instance.status !== "deleted";
+        // `deleting` still holds the instance, as the native existence check reads it.
+        return instance.status !== "deleted";
       } catch (error) {
         if (agent37Gone.safeParse(error).success) return false;
         throw error;

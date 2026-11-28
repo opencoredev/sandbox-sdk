@@ -41,7 +41,7 @@ function provider(
   };
 
   return agent37({
-    apiKey: "fake-key",
+    apiKey: fake.apiKey,
     baseUrl: fake.url,
     execUrl: `${fake.url}/exec`,
     fetch: fetchVia,
@@ -164,7 +164,7 @@ describe("Agent 37 review regressions", () => {
     const fork = async (id: string) => {
       const answer = await fetch(`${fake.url}/v1/instances/${id}/fork`, {
         method: "POST",
-        headers: { authorization: "Bearer fake-key", "content-type": "application/json" },
+        headers: { authorization: `Bearer ${fake.apiKey}`, "content-type": "application/json" },
         body: "{}",
       });
 
@@ -193,7 +193,7 @@ describe("Agent 37 review regressions", () => {
       for (const id of [clone, snapshotClone])
         await fetch(`${fake.url}/v1/instances/${id}`, {
           method: "DELETE",
-          headers: { authorization: "Bearer fake-key" },
+          headers: { authorization: `Bearer ${fake.apiKey}` },
         });
     }
   });
@@ -251,7 +251,7 @@ describe("Agent 37 review regressions", () => {
     );
     await fetch(`${fake.url}/v1/instances/${left}`, {
       method: "DELETE",
-      headers: { authorization: "Bearer fake-key" },
+      headers: { authorization: `Bearer ${fake.apiKey}` },
     });
   });
 
@@ -332,7 +332,15 @@ describe("Agent 37 review regressions", () => {
     });
     const root = fake.instances.get(box.id)?.root ?? "";
     const left = await readdir(join(root, "tmp/.sandbox-sdk/exec"));
-    expect(left.some((name) => !name.includes("."))).toBe(true);
+    const record = left.find((name) => !name.includes("."));
+
+    // Nothing else stops the background `sleep 30` the adapter could not: its group is in the record.
+    if (record !== undefined)
+      process.kill(
+        -Number(await readFile(join(root, "tmp/.sandbox-sdk/exec", record), "utf8")),
+        "SIGKILL",
+      );
+    expect(record).toBeDefined();
   });
 
   test("a mark write with no answer and an unmarked read keeps the sandbox, since the write may still land", async () => {
@@ -354,7 +362,7 @@ describe("Agent 37 review regressions", () => {
     );
     await fetch(`${fake.url}/v1/instances/${left}`, {
       method: "DELETE",
-      headers: { authorization: "Bearer fake-key" },
+      headers: { authorization: `Bearer ${fake.apiKey}` },
     });
   });
 
@@ -487,6 +495,91 @@ describe("Agent 37 review regressions", () => {
       expect(await readdir(join(root, "workspace/target"))).toEqual([]);
     },
   );
+
+  test("a write whose part fails removes its staging only once the parts in flight have landed", async () => {
+    await using box = await createSandbox(
+      provider(async (url, init, next) => {
+        const part = /\.sandbox-sdk-[0-9a-f-]+\.(\d+)'/.exec(bodyOf(init))?.[1];
+
+        if (part === "0")
+          return Response.json(
+            { error: { code: "invalid_request", message: "refused" } },
+            { status: 400 },
+          );
+
+        if (part !== undefined) await new Promise((resolve) => setTimeout(resolve, 500));
+
+        return next(url, init);
+      }),
+    );
+
+    await expect(box.files.write("big.bin", "z".repeat(1_200_000))).rejects.toBeInstanceOf(
+      SandboxError,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    const root = fake.instances.get(box.id)?.root ?? "";
+    expect(await readdir(join(root, "workspace"))).toEqual([]);
+  });
+
+  test("a whole-file read past 32 MiB is unsupported before the host reads the rest", async () => {
+    await using box = await createSandbox(provider());
+    await box.run("truncate -s 40M /workspace/huge");
+    const reads = fake.requests.length;
+
+    await expect(box.files.read("huge", { as: "bytes" })).rejects.toMatchObject({
+      code: "unsupported",
+    });
+    expect(fake.requests.length - reads).toBe(1);
+  });
+
+  test("a directory listing bigger than one exec answer comes back whole", async () => {
+    await using box = await createSandbox(provider());
+    await box.run(
+      `python3 -c "import os; os.makedirs('/workspace/many'); [open('/workspace/many/%080d' % i, 'w').close() for i in range(6000)]"`,
+    );
+
+    const entries = await box.files.list("many");
+
+    expect(entries).toHaveLength(6000);
+    expect(new Set(entries.map((entry) => entry.type))).toEqual(new Set(["file"]));
+  });
+
+  test("only the newest 256 preview tokens stay in memory for redaction", async () => {
+    let echo = "";
+
+    const p = provider(async (url, init, next) =>
+      echo && url.endsWith("/signed-url")
+        ? Promise.reject(new TypeError(`fetch failed: ${echo}`))
+        : next(url, init),
+    );
+
+    await using box = await createSandbox(p);
+    const tokens: string[] = [];
+
+    for (let i = 0; i < 257; i++)
+      tokens.push(
+        new URL((await p.previewUrl(box.id, 3000)).url).searchParams.get("a37_token") ?? "",
+      );
+    echo = `first ${tokens[0]} last ${tokens[256]}`;
+
+    const error = await p.previewUrl(box.id, 3000).then(
+      () => undefined,
+      (cause: SandboxError) => cause,
+    );
+
+    // The client keeps the failure's cause, redacted: the oldest token has been let go.
+    expect(String(error?.cause)).toContain(`first ${tokens[0]}`);
+    expect(String(error?.cause)).not.toContain(tokens[256]);
+  });
+
+  test("the fake refuses a fixed key, since its exec route runs host commands", async () => {
+    const answer = await fetch(`${fake.url}/v1/instances`, {
+      headers: { authorization: "Bearer fake-key" },
+    });
+
+    expect(answer.status).toBe(401);
+    expect(fake.apiKey).not.toBe("fake-key");
+  });
 
   test("a restore from a snapshot takes idleTimeoutMs", async () => {
     const adapter = provider();

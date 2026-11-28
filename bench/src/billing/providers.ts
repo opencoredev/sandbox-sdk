@@ -1448,22 +1448,35 @@ export async function collectProvider(
 
       for (const row of rows) {
         // Deletion first: a 404 (Agent 37 answers `not_found` for every missing ID) or a deleting or
-        // deleted status means the delete was accepted and the meter has stopped.
-        const deleted = await transport(
+        // deleted status means the delete was accepted and the meter has stopped. A status that
+        // cannot be read leaves this instance's cost unknown, never the others'.
+        const status = await transport(
           `${root}/v1/instances/${encodeURIComponent(row.id)}`,
           headers,
         ).then(
-          (raw) => ["deleting", "deleted"].includes(agent37InstanceStatus.parse(raw).status),
-          (cause: unknown) => {
-            if (cause instanceof BillingHttpError && cause.status === 404) return true;
-            throw cause;
-          },
+          (raw) => ({
+            kind: "read" as const,
+            deleted: ["deleting", "deleted"].includes(agent37InstanceStatus.parse(raw).status),
+          }),
+          (cause: unknown) =>
+            cause instanceof BillingHttpError && cause.status === 404
+              ? { kind: "read" as const, deleted: true }
+              : { kind: "unreadable" as const, note: errorNote(cause) },
         );
 
         result.sandboxes.push({
           id: row.id,
           source: spec.source,
-          cost: decodeAgent37(usage, row.id, { deleted, stoppedAt: row.confirmedStopAt, now }),
+          cost:
+            status.kind === "unreadable"
+              ? unavailable(
+                  `The instance's status could not be read (${status.note}), so whether its meter stopped is unknown; not counted`,
+                )
+              : decodeAgent37(usage, row.id, {
+                  deleted: status.deleted,
+                  stoppedAt: row.confirmedStopAt,
+                  now,
+                }),
         });
       }
 

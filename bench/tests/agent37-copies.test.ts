@@ -6,7 +6,12 @@ import { z } from "zod";
 import { SandboxError } from "@opencoredev/sandbox-sdk";
 import { memory } from "@opencoredev/sandbox-sdk/memory";
 import type { CreateInput, Labels, Provider } from "@opencoredev/sandbox-sdk/provider";
-import { agent37ReadRefusal, createRawAgent37, namedCreateCleanup } from "../src/agent37-raw.js";
+import {
+  agent37ReadRefusal,
+  createRawAgent37,
+  namedCreateCleanup,
+  sweepListed,
+} from "../src/agent37-raw.js";
 import { fingerprintOf } from "../src/connections.js";
 import { agent37IdLabel, agent37Refusal } from "../src/existence.js";
 import { expandedCommand } from "../src/expanded/cli.js";
@@ -246,6 +251,34 @@ describe("Agent 37 copies in the sustained-CPU and sdk-overhead sweeps", () => {
   });
 });
 
+describe("sdk-overhead's sweep", () => {
+  it("counts an instance it kept once, though it still lists", async () => {
+    vi.stubEnv("AGENT37_API_KEY", "sk_live_testkey0123456789");
+    vi.stubEnv("AGENT37_API_URL", undefined);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { base, p, destroyed } = memoryAgent37();
+    const kept = await base.create({ labels: mine });
+    const own = await base.create({ labels: mine });
+
+    // The kept one's read fails, so it is never deleted.
+    fakeReads(async (id) => {
+      if (id === kept.id) throw new Error("read failed");
+
+      return id;
+    }, memoryLabels(base));
+
+    const left = await sweepListed({
+      provider: p,
+      list: () => base.list(mine),
+      labels: mine,
+      pollMs: 1,
+    });
+
+    expect(destroyed).toEqual([own.id]);
+    expect(left).toBe(1);
+  });
+});
+
 describe("sdk-overhead's cleanup of a failed Agent 37 create", () => {
   it("deletes the instance the error named after its exact read, never a copy or another provider's", async () => {
     vi.stubEnv("AGENT37_API_KEY", "sk_live_testkey0123456789");
@@ -475,6 +508,54 @@ describe("Agent 37 copies in a v2 run and its reap", () => {
         ),
       ),
     );
+  }, 30_000);
+
+  it("deletes a sandbox its create answered with once a later ownership check passes", async () => {
+    vi.stubEnv("AGENT37_API_KEY", "sk_live_testkey0123456789");
+    const out = await scratch();
+    const { base, p, destroyed } = memoryAgent37();
+    const { runV2 } = await import("../src/v2-runner.js");
+    const reads = new Map<string, number>();
+
+    // The create's own ownership check reads the instance before its labels show: with a 1 ms
+    // visibility budget it reads at most twice. Every later read shows them.
+    fakeReads(
+      async (id) => ((await base.list({})).some((s) => s.id === id) ? id : undefined),
+      async (id) => {
+        reads.set(id, (reads.get(id) ?? 0) + 1);
+
+        return (reads.get(id) ?? 0) <= 2 ? {} : memoryLabels(base)(id);
+      },
+    );
+    vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+
+    await runV2(
+      [{ kind: "ready", name: "agent37", cloud: true, region: null, provider: p }],
+      parseV2([
+        "--providers",
+        "agent37",
+        "--runs",
+        "1",
+        "--bursts",
+        "",
+        "--scenarios",
+        "command",
+        "--timeout-ms",
+        "2000",
+        "--ownership-visibility-ms",
+        "1",
+        "--run",
+        "agent37-late-labels",
+        "--out",
+        out,
+      ]),
+      async () => {},
+    ).catch(() => null);
+
+    expect(reads.size).toBeGreaterThan(0);
+    expect(destroyed).toEqual([...reads.keys()]);
+    expect(await base.list({})).toEqual([]);
   }, 30_000);
 
   it("reap reviews, never deletes, a journaled sandbox that reads as a copy", async () => {
@@ -781,6 +862,29 @@ describe("a raw Agent 37 create that is answered", () => {
 
     expect(admitted).toEqual(["made"]);
     expect(calls).toEqual(["POST /v1/instances"]);
+  });
+
+  it("counts an instance Agent 37 is still deleting as there", async () => {
+    answered();
+    let exists: (() => Promise<boolean>) | undefined;
+
+    await createRawAgent37({
+      template: "agent37-base",
+      labels: {},
+      admit: (box) => {
+        exists = box.exists;
+      },
+    });
+
+    let status = "deleting";
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      Response.json({ id: "made", status, metadata: {} }),
+    );
+
+    await expect(exists?.()).resolves.toBe(true);
+    status = "deleted";
+    await expect(exists?.()).resolves.toBe(false);
   });
 
   it("leaves alone an answer stamped as a copy of another instance", async () => {

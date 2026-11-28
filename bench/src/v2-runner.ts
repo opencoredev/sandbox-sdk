@@ -1721,6 +1721,20 @@ export async function runV2(
                 if (!verified) {
                   createEvidence.unverifiedSandboxId = info.id;
                   review(p.name, info.id, "Returned create ID lacks live run/SDK ownership proof");
+
+                  // Agent 37 deletes only IDs a create answered with, so this one is recorded as
+                  // such: its cleanup, the final sweep and `bench reap` still read it and retry the
+                  // live ownership check before any delete.
+                  if (answeredSandboxesOnly.has(p.name)) {
+                    owned.set(`${p.name}/${info.id}`, {
+                      provider: p.name,
+                      id: info.id,
+                      kind: "sandbox",
+                      parent: null,
+                    });
+                    await persist();
+                  }
+
                   throw new UnverifiedOwnershipError(info.id);
                 }
 

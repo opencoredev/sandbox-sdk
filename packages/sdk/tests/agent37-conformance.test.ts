@@ -17,7 +17,7 @@ afterAll(async () => {
 // adapter's commands, files, previews and snapshots with no account.
 describe("Agent 37 adapter against the local fake", () => {
   runConformance(
-    () => agent37({ apiKey: "fake-key", baseUrl: fake.url, execUrl: `${fake.url}/exec` }),
+    () => agent37({ apiKey: fake.apiKey, baseUrl: fake.url, execUrl: `${fake.url}/exec` }),
     {
       live: true,
       snapshotExpiry: "refused",

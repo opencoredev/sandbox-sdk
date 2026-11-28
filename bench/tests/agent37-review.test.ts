@@ -10,6 +10,7 @@ import { requestedSize } from "../src/allocation.js";
 import { collectBilling } from "../src/billing.js";
 import {
   agent37UsageQuery,
+  BillingHttpError,
   collectProvider,
   decodeAgent37,
   type Agent37Usage,
@@ -206,6 +207,21 @@ describe("Agent 37 snapshot forks are deleted only by their answered ID", () => 
 
     await expect(clean("mine")).rejects.toThrow(/no deletion attempted/);
     expect(deletesIn(calls)).toEqual([]);
+  });
+
+  it("finds and deletes an answered fork created after the save's timeout", async () => {
+    const p = provider();
+    const { calls } = fakeApi([fork("late", { created: at(save.timeoutMs + 60_000) })]);
+    const answered = { ...save, snapshotId: "late" };
+
+    await expect(
+      snapshotsFromSource("agent37", p, "src", [], undefined, answered),
+    ).resolves.toEqual([{ id: "late" }]);
+
+    const clean = await snapshotCleaner("agent37", p, "src", undefined, () => answered);
+
+    await clean("late");
+    expect(deletesIn(calls)).toEqual(["DELETE /v1/instances/late"]);
   });
 
   it("adopts and deletes nothing when the save's answer was lost, even a single exact match", async () => {
@@ -616,6 +632,55 @@ describe("Agent 37 billing reads every day an instance ran, forks included (find
     // fork-kept has no journaled stop, so the total stays unknown; the three others are complete.
     expect(metered?.meteredUSD).toBeNull();
     expect(metered?.recoveredMeteredUSD).toBeCloseTo(0.00105, 9);
+  });
+});
+
+describe("Agent 37 billing with one status unreadable", () => {
+  it("keeps the other instances' prices", async () => {
+    const row = (id: string) => ({
+      provider: "agent37",
+      id,
+      scenarios: new Set(["sandbox-lifetime"]),
+      startedAt: "2026-11-28T10:00:00.000Z",
+      finishedAt: "2026-11-28T10:05:00.000Z",
+      confirmedStopAt: "2026-11-28T10:06:00.000Z",
+      app: null,
+    });
+
+    const billing = await collectProvider(
+      "agent37",
+      [row("priced"), row("unread")],
+      { AGENT37_API_KEY: key },
+      async (url) => {
+        if (url.includes("/v1/usage"))
+          return {
+            from: "2026-11-28",
+            to: "2026-11-29",
+            instances: [
+              { id: "priced", compute_micros: 1000, awake_minutes: 2 },
+              { id: "unread", compute_micros: 2000, awake_minutes: 2 },
+            ],
+          };
+
+        if (url.endsWith("/unread")) throw new BillingHttpError(503);
+
+        return { id: "priced", status: "deleted" };
+      },
+      false,
+      0,
+      { now: Date.parse("2026-11-28T12:00:00.000Z") },
+    );
+
+    expect(billing.sandboxes).toHaveLength(2);
+    expect(billing.sandboxes.find((s) => s.id === "priced")?.cost).toMatchObject({
+      kind: "metered",
+      usd: 0.001,
+      complete: true,
+    });
+    expect(billing.sandboxes.find((s) => s.id === "unread")?.cost).toMatchObject({
+      kind: "unavailable",
+      note: expect.stringContaining("Billing HTTP 503"),
+    });
   });
 });
 

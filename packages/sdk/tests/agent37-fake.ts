@@ -25,6 +25,8 @@ export interface FakeInstance {
 export interface Agent37Fake {
   /** `http://127.0.0.1:<port>`, for `agent37({ baseUrl, execUrl: \`\${url}/exec\` })`. */
   readonly url: string;
+  /** This fake's own random key: its exec route runs host commands, so no fixed credential reaches it. */
+  readonly apiKey: string;
   readonly instances: ReadonlyMap<string, FakeInstance>;
   /** Every request the fake answered: method, path with query, and the headers and body it read. */
   readonly requests: {
@@ -62,6 +64,9 @@ async function body(request: IncomingMessage) {
   return Buffer.concat(chunks);
 }
 
+/** Agent 37's cap on each of stdout and stderr in one exec answer. */
+const outputCap = 512 * 1024;
+
 const newId = () => crypto.randomUUID().replace(/-/g, "").slice(0, 10);
 
 export async function agent37Fake(): Promise<Agent37Fake> {
@@ -71,6 +76,7 @@ export async function agent37Fake(): Promise<Agent37Fake> {
   const runs = new Map<string, Promise<JsonValue>>();
   let stalls = 0;
   let origin = "";
+  const apiKey = `fake-${crypto.randomUUID()}`;
 
   const json = (response: ServerResponse, status: number, value?: JsonValue) =>
     response
@@ -139,11 +145,15 @@ export async function agent37Fake(): Promise<Agent37Fake> {
       child.on("close", (code, signal) => {
         instance.children.delete(child);
         void rm(script, { force: true });
+        const stdout = Buffer.from(out.stdout);
+        const stderr = Buffer.from(out.stderr);
+
+        // Agent 37 caps each stream of an answer at 512 KB.
         resolve({
           exit_code: code ?? (signal === null ? 1 : 137),
-          stdout: out.stdout,
-          stderr: out.stderr,
-          truncated: false,
+          stdout: stdout.subarray(0, outputCap).toString(),
+          stderr: stderr.subarray(0, outputCap).toString(),
+          truncated: stdout.byteLength > outputCap || stderr.byteLength > outputCap,
         });
       }),
     );
@@ -212,7 +222,7 @@ export async function agent37Fake(): Promise<Agent37Fake> {
     const parts = url.pathname.split("/");
 
     if (parts[1] === "exec") {
-      if (request.headers["x-agent37-key"] !== "fake-key")
+      if (request.headers["x-agent37-key"] !== apiKey)
         return failure(response, 401, "invalid_api_key");
       const instance = instances.get(parts[4] ?? "");
 
@@ -224,7 +234,7 @@ export async function agent37Fake(): Promise<Agent37Fake> {
       return exec(instance, payload, response);
     }
 
-    if (request.headers.authorization !== "Bearer fake-key")
+    if (request.headers.authorization !== `Bearer ${apiKey}`)
       return failure(response, 401, "invalid_api_key");
     const [, version, collection, id, route] = parts;
 
@@ -327,6 +337,7 @@ export async function agent37Fake(): Promise<Agent37Fake> {
 
   return {
     url: origin,
+    apiKey,
     instances,
     requests,
     stallExec(count) {

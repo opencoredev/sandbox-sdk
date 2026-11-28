@@ -122,9 +122,15 @@ workspace, template `agent37-base`, default `2x4` size, `default` type).
   so every request stays under the 1 MB body cap and every answer under the
   512 KB output cap. A 10 MB write took 5.4 s and a read 5.1 s live. The
   final move is `mv -fT`, so a write over a directory fails instead of
-  landing inside it.
+  landing inside it. A read of more than 32 MiB (whole file or range) is
+  `unsupported` once the first chunk reports the size, so a sandbox cannot make
+  the host buffer an arbitrary amount. When a write's part fails, no other part
+  starts, and the staging files are removed once the parts in flight land. The
+  shared file helpers' metadata (a directory listing) comes back inline up to
+  256 KiB and is read back in chunks beyond that.
 - Previews are signed URLs by default (`previewTtlMs`, default one hour); the
-  token is registered for redaction. `public: true` makes a public port, one
+  newest 256 tokens and public preview hosts are kept for redaction, and every
+  public URL still cached. `public: true` makes a public port, one
   URL per port, cached per client.
 - `pause` is `POST /sleep` (an instance already asleep is fine; `try_again` is
   retried); `resume` is `POST /start` and waits for `running`.
