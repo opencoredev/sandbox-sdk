@@ -198,6 +198,9 @@ const transferConcurrency = 4;
 /** How long past a token's own expiry it stays redacted, to cover clock skew with Agent 37. */
 const tokenGraceMs = 300_000;
 
+/** How long a deleted instance's public host stays redacted: Agent 37 says its routes can answer for up to a minute. */
+const deletedRouteMs = 300_000;
+
 /**
  * Runs `work` on each item, {@link transferConcurrency} at a time, and returns the results in order.
  * After a failure no item starts, and it rejects with the first failure in time only once the items
@@ -441,7 +444,11 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
   async function destroy(id: string, budgetMs?: number) {
     await deleteInstance(id, budgetMs);
 
-    for (const [host, owner] of publicHosts) if (owner === id) publicHosts.delete(host);
+    for (const [host, owner] of publicHosts) {
+      if (owner !== id) continue;
+      publicHosts.delete(host);
+      tokens.set(host, Date.now() + deletedRouteMs);
+    }
   }
 
   async function deleteInstance(id: string, budgetMs?: number) {

@@ -129,7 +129,8 @@ workspace, template `agent37-base`, default `2x4` size, `default` type).
   is the one reported.
 - Previews are signed URLs by default (`previewTtlMs`, default one hour); the
   tokens stay redacted until their TTL plus five minutes has passed, and a
-  public preview host stays redacted until its instance is deleted; an
+  public preview host stays redacted until five minutes after its instance is
+  deleted; an
   `a37_token=` value is redacted by pattern too. `public: true` makes a public port, one
   URL per port, cached per client.
 - `pause` is `POST /sleep` (an instance already asleep is fine; `try_again` is
