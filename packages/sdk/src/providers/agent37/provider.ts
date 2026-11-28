@@ -357,39 +357,37 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
     const alloc = instance.metadata[allocLabel];
     const ours = (read: Agent37Instance) => isOwned(read) && read.metadata[allocLabel] === alloc;
 
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const marked = parseInstance(
-          await http.json({
-            method: "PATCH",
-            ...instancePath(id),
-            body: { metadata: { ...instance.metadata, [idLabel]: id } },
-            readOnly: true,
-          }),
-        );
+    const unconfirmed = fail(
+      `sandbox ${id} is ready, but whether it took the SDK's mark could not be confirmed. It was not deleted; delete it before retrying`,
+      "outcome_unknown",
+      { sandboxId: id },
+    );
 
-        if (ours(marked)) return;
-      } catch {
-        // The answer may be lost after the write landed: read the instance back before deciding.
-      }
+    let marked: Agent37Instance;
 
-      let read: Agent37Instance;
+    try {
+      marked = parseInstance(
+        await http.json({
+          method: "PATCH",
+          ...instancePath(id),
+          body: { metadata: { ...instance.metadata, [idLabel]: id } },
+          readOnly: true,
+        }),
+      );
+    } catch (error) {
+      const status = httpStatus(error)?.status;
 
-      try {
-        read = await readInstance(id);
-      } catch {
-        // Marked or not is unknown, so another client may already hold it: it is not deleted.
-        throw fail(
-          `sandbox ${id} is ready, but whether it took the SDK's mark could not be confirmed. It was not deleted; delete it before retrying`,
-          "outcome_unknown",
-          { sandboxId: id },
-        );
-      }
+      // Refused with a 4xx: the write never landed, and the caller deletes the unmarked instance.
+      if (status !== undefined && status >= 400 && status < 500) throw error;
 
-      if (ours(read)) return;
+      // The write may land after any read, so an unmarked read proves nothing: the instance is kept.
+      const read = await readInstance(id).catch(() => undefined);
+
+      if (read && ours(read)) return;
+      throw unconfirmed;
     }
 
-    throw fail("the instance did not take the SDK's mark", "provider", { sandboxId: id });
+    if (!ours(marked)) throw unconfirmed;
   }
 
   function forget(id: string) {
@@ -797,6 +795,7 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
 
       const [, status = "", outSize = "", errSize = ""] = trailer;
       const stdout = answer.stdout.slice(0, trailer.index);
+      let interrupted = false;
 
       try {
         if (Number(outSize) > inlineBytes)
@@ -807,7 +806,9 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
           await drain(id, tag, "stderr", input.onChunk, stop.signal);
         else if (answer.stderr) input.onChunk({ stream: "stderr", text: answer.stderr });
       } catch (error) {
-        if (!stop.signal.aborted)
+        interrupted = stop.signal.aborted;
+
+        if (!interrupted)
           throw fail(
             `the command ran and exited ${status}, but its output could not be read back; do not run it again to get it`,
             "provider",
@@ -821,7 +822,13 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
         // the group has ended.
         await shell(id, discardCommand(`${execDir}/${tag}`)).catch(() => {});
 
-        return timedOut;
+        // The command had exited: a timed-out result would invite running it again.
+        if (interrupted)
+          throw fail(
+            `the command ran and exited ${status}, but the run ended before its output was read back; do not run it again to get it`,
+            "timeout",
+            { sandboxId: id, retryable: false },
+          );
       }
 
       return { exitCode: Number(status), timedOut: false };
@@ -1066,7 +1073,6 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
         throw fail(
           `the create answered with sandbox ${answer.instance.id}, which this call did not make; it was left alone`,
           "outcome_unknown",
-          { sandboxId: answer.instance.id },
         );
 
       return answer.instance;

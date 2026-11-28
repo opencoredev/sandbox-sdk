@@ -255,6 +255,52 @@ describe("Agent 37 review regressions", () => {
     });
   });
 
+  test("a mark write with no answer and an unmarked read keeps the sandbox, since the write may still land", async () => {
+    const before = new Set(fake.instances.keys());
+
+    const outcome = createSandbox(
+      provider(async (url, init, next) => {
+        if (init?.method === "PATCH") throw new TypeError("fetch failed");
+
+        return next(url, init);
+      }),
+    );
+
+    await expect(outcome).rejects.toMatchObject({ code: "outcome_unknown" });
+    const [left] = [...fake.instances.keys()].filter((id) => !before.has(id));
+    expect(left).toBeDefined();
+    expect(fake.requests.some((r) => r.method === "DELETE" && r.path.includes(String(left)))).toBe(
+      false,
+    );
+    await fetch(`${fake.url}/v1/instances/${left}`, {
+      method: "DELETE",
+      headers: { authorization: "Bearer fake-key" },
+    });
+  });
+
+  test("a snapshot whose mark answer is lost is read back and kept", async () => {
+    const adapter = provider();
+    await using box = await createSandbox(adapter);
+    let lost = false;
+
+    const lossy = provider(async (url, init, next) => {
+      const answer = await next(url, init);
+
+      if (!lost && init?.method === "PATCH") {
+        lost = true;
+        throw new TypeError("fetch failed");
+      }
+
+      return answer;
+    });
+
+    const { id } = await (await connectSandbox(lossy, box.id)).snapshot();
+
+    expect(lost).toBe(true);
+    expect(fake.instances.get(id)?.metadata.sandbox_sdk_id).toBe(id);
+    await deleteSnapshot(adapter, id);
+  });
+
   test("a rate-limited read-back is read again, and one that keeps failing says the command ran", async () => {
     const rateLimited = () =>
       Response.json({ error: { code: "rate_limited", message: "rate_limited" } }, { status: 429 });
@@ -282,7 +328,11 @@ describe("Agent 37 review regressions", () => {
 
     await expect(
       Promise.resolve(box.run(command, { maxOutputBytes: 2_000_000 })),
-    ).rejects.toMatchObject({ code: "provider", retryable: false });
+    ).rejects.toMatchObject({
+      code: "provider",
+      retryable: false,
+      message: expect.stringContaining("do not run it again"),
+    });
     const root = fake.instances.get(box.id)?.root ?? "";
     expect(await readFile(join(root, "workspace/ran"), "utf8")).toBe("run\nrun\n");
   });
@@ -326,12 +376,18 @@ describe("Agent 37 review regressions", () => {
       }),
     );
 
-    const result = await box.run("head -c 700000 /dev/zero | tr '\\0' a", {
-      timeoutMs: 3000,
-      maxOutputBytes: 2_000_000,
+    await expect(
+      Promise.resolve(
+        box.run("head -c 700000 /dev/zero | tr '\\0' a", {
+          timeoutMs: 3000,
+          maxOutputBytes: 2_000_000,
+        }),
+      ),
+    ).rejects.toMatchObject({
+      code: "timeout",
+      retryable: false,
+      message: expect.stringContaining("do not run it again"),
     });
-
-    expect(result.timedOut).toBe(true);
     expect(readSignal?.aborted).toBe(true);
     const root = fake.instances.get(box.id)?.root ?? "";
     expect(await readdir(join(root, "tmp/.sandbox-sdk/exec"))).toEqual([]);
