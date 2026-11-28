@@ -19,7 +19,13 @@ import {
   labelOnlyReason,
   snapshotProvenanceSchema,
 } from "./ownership.js";
-import { isAbsent, lookupSandbox, lookupSchema } from "./existence.js";
+import {
+  agent37DeleteRefusal,
+  agent37UnreadableReason,
+  isAbsent,
+  lookupSandbox,
+  lookupSchema,
+} from "./existence.js";
 import { connectionOf, fingerprintSchema, reapConnection } from "./connections.js";
 import { DeadlineError, DeletionWork, deadline } from "./timing.js";
 import {
@@ -641,6 +647,17 @@ export async function reapRun(
             "sandbox",
             "Live run label and SDK ownership marker unverified; no deletion attempted",
           );
+
+        return;
+      }
+
+      // Agent 37: a native copy is never deleted, and one unreadable here is not deleted unchecked.
+      const refused = await deadline(config["timeout-ms"], () =>
+        agent37DeleteRefusal(p.provider, id, recorded(id)),
+      ).catch(() => agent37UnreadableReason);
+
+      if (refused !== undefined) {
+        review(p.name, id, "sandbox", refused);
 
         return;
       }

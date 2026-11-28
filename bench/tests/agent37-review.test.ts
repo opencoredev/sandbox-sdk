@@ -179,6 +179,27 @@ describe("Agent 37 snapshot forks are deleted only by their answered ID", () => 
     expect(deletesIn(calls)).toEqual(["DELETE /v1/instances/mine"]);
   });
 
+  it("never deletes an answered fork whose SDK stamp names another instance", async () => {
+    const p = provider();
+
+    const stamped = {
+      ...fork("mine"),
+      metadata: { ...fork("mine").metadata, sandbox_sdk_id: "src" },
+    };
+
+    const { calls } = fakeApi([stamped]);
+    const answered = { ...save, snapshotId: "mine" };
+
+    await expect(
+      snapshotsFromSource("agent37", p, "src", [], undefined, answered),
+    ).resolves.toEqual([]);
+
+    const clean = await snapshotCleaner("agent37", p, "src", undefined, () => answered);
+
+    await expect(clean("mine")).rejects.toThrow(/no deletion attempted/);
+    expect(deletesIn(calls)).toEqual([]);
+  });
+
   it("adopts and deletes nothing when the save's answer was lost, even a single exact match", async () => {
     const p = provider();
     const { calls } = fakeApi([fork("mine"), fork("bare-fork", { created: at(3_600_000) })]);

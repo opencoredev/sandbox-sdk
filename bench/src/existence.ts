@@ -510,6 +510,68 @@ export async function agent37AwakeMemoryGiB(provider: Provider, signal?: AbortSi
 }
 
 /**
+ * The metadata entry the Agent 37 adapter stamps every instance it makes with: that instance's own ID
+ * (`idLabel` in its api.ts). A native copy inherits its source's metadata, this stamp included.
+ */
+export const agent37IdLabel = "sandbox_sdk_id";
+
+/**
+ * Why the bench must not delete this Agent 37 instance, or undefined when it may. A stamp naming
+ * another instance marks a native copy, which carries every label its source has, so it is never
+ * deleted. An instance the run only found by its labels, not `answered` by a create the run
+ * journaled, must also carry its own ID as its stamp.
+ */
+export function agent37Refusal(instance: z.infer<typeof agent37Instance>, answered: boolean) {
+  const stamp = instance.metadata?.[agent37IdLabel];
+
+  if (stamp !== undefined && stamp !== null && stamp !== instance.id)
+    return `A native copy of another instance (its ${agent37IdLabel} is not its own ID); no deletion attempted`;
+
+  if (!answered && stamp !== instance.id)
+    return `Found by its labels without its own ID as ${agent37IdLabel}; no deletion attempted`;
+
+  return undefined;
+}
+
+/** The refusal of an Agent 37 delete whose read before it failed: nothing is deleted unchecked. */
+export const agent37UnreadableReason =
+  "Agent 37 instance unreadable before its delete; no deletion attempted";
+
+/**
+ * {@link agent37Refusal} for `id`, read just before its delete (one GET, which never wakes it).
+ * Undefined for any other provider and for an instance already gone; a failed read throws, so no
+ * delete goes out unchecked.
+ */
+export async function agent37DeleteRefusal(
+  provider: Provider,
+  id: string,
+  answered: boolean,
+  signal?: AbortSignal,
+) {
+  if (provider.name !== "agent37") return undefined;
+  const { apiKey, baseUrl } = connectionOf(provider, "agent37");
+
+  const response = await fetch(
+    `${credentialedEndpoint(baseUrl)}/v1/instances/${encodeURIComponent(id)}`,
+    { headers: { Authorization: `Bearer ${apiKey}` }, redirect: "error", signal },
+  );
+
+  if (response.status === 404 && (await agent37ErrorCode(response)) === "not_found")
+    return undefined;
+
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    throw Object.assign(new Error("Agent 37 instance read failed"), { status: response.status });
+  }
+
+  const instance = agent37Instance.parse(await response.json());
+
+  if (instance.id !== id) throw new Error("Agent 37 instance read answered another ID");
+
+  return agent37Refusal(instance, answered);
+}
+
+/**
  * The metadata entry the Agent 37 adapter marks its snapshots with (`snapshotLabel` in its api.ts):
  * a stopped fork whose value is the ID of the sandbox it was taken from.
  */

@@ -43,11 +43,18 @@ import {
   type Sandbox,
 } from "@opencoredev/sandbox-sdk";
 import { z } from "zod";
-import { isAbsent, lookupSandbox, type LookupEvidence } from "../existence.js";
+import {
+  agent37DeleteRefusal,
+  isAbsent,
+  lookupSandbox,
+  type LookupEvidence,
+} from "../existence.js";
 import { isMissingFile } from "../files.js";
 import {
+  answeredSandboxesOnly,
   assertJournalFree,
   hasRunOwnership,
+  labelOnlyReason,
   verifyRunOwnership,
   writeOwnership,
 } from "../ownership.js";
@@ -357,6 +364,11 @@ class LiveSandboxes {
     return this.owned.size;
   }
 
+  /** Whether the run attributed this sandbox before: created, named by a failed create or adopted. */
+  knows(provider: ReadyProvider, id: string): boolean {
+    return this.attributed.has(`${provider.name}/${id}`);
+  }
+
   async add(provider: ReadyProvider, box: Sandbox, sample: SampleRef): Promise<void> {
     this.attributed.add(`${provider.name}/${box.id}`);
     this.owned.set(`${provider.name}/${box.id}`, {
@@ -439,11 +451,21 @@ class LiveSandboxes {
         await deadline(deleteLeft(), () =>
           this.deletions.start(provider.name, id, () => box.destroy()),
         );
-      } else if (await verifyRunOwnership(provider.provider, id, this.runId, deleteLeft()))
+      } else if (await verifyRunOwnership(provider.provider, id, this.runId, deleteLeft())) {
+        const refused = await deadline(deleteLeft(), () =>
+          agent37DeleteRefusal(provider.provider, id, true),
+        );
+
+        if (refused !== undefined) {
+          entry.pending = refused;
+
+          return false;
+        }
+
         await deadline(deleteLeft(), () =>
           this.deletions.start(provider.name, id, () => provider.provider.destroy(id)),
         );
-      else deleteError = "no delete sent: the exact ID does not list with this run's labels";
+      } else deleteError = "no delete sent: the exact ID does not list with this run's labels";
     } catch (error) {
       deleteError =
         error instanceof DeadlineError
@@ -508,9 +530,23 @@ async function finalSweep(providers: readonly ReadyProvider[], state: RunState):
           provider.provider.list({ "sandbox-bench-run": state.runId }),
         );
 
-        for (const info of listed)
-          if (hasRunOwnership(info, state.runId) && (await state.live.adopt(provider, info.id)))
-            found.push(info.id);
+        for (const info of listed) {
+          if (!hasRunOwnership(info, state.runId)) continue;
+
+          // Agent 37: a sandbox only the listing found is never journaled as the run's own.
+          if (answeredSandboxesOnly.has(provider.name) && !state.live.knows(provider, info.id)) {
+            state.results.cleanupErrors.push({
+              provider: provider.name,
+              sandboxId: info.id,
+              sample: null,
+              reason: labelOnlyReason,
+            });
+            process.stdout.write(`CLEANUP ${provider.name} ${info.id}: ${labelOnlyReason}\n`);
+            continue;
+          }
+
+          if (await state.live.adopt(provider, info.id)) found.push(info.id);
+        }
       } catch (error) {
         const reason = `final sweep could not list the run's sandboxes: ${errorText(error instanceof Error ? error : nonError)}`;
         state.results.cleanupErrors.push({

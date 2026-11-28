@@ -27,7 +27,8 @@ import {
 } from "../src/microsandbox-raw.js";
 import { adapterSpec } from "../src/providers.js";
 import { buddyRun, buddyWrite, createRawBuddy } from "../src/buddy-raw.js";
-import { agent37Run, createRawAgent37 } from "../src/agent37-raw.js";
+import { agent37ListedRefusal, agent37Run, createRawAgent37 } from "../src/agent37-raw.js";
+import { agent37UnreadableReason } from "../src/existence.js";
 
 type Sdk = typeof Core;
 
@@ -1670,17 +1671,32 @@ async function measureProvider(name: string): Promise<ProviderReport> {
   return report;
 }
 
-// Destroys anything still labelled with this run and returns how many remain afterwards.
+// Destroys anything still labelled with this run and returns how many remain afterwards. An Agent 37
+// instance agent37ListedRefusal keeps (or cannot read) is never deleted, and counts as remaining.
 async function sweep(provider: Provider): Promise<number | null> {
   try {
-    for (const info of await sdk.listSandboxes(provider, { labels: label }))
+    let kept = 0;
+
+    for (const info of await sdk.listSandboxes(provider, { labels: label })) {
+      const refused =
+        provider.name === "agent37"
+          ? await agent37ListedRefusal(info.id).catch(() => agent37UnreadableReason)
+          : undefined;
+
+      if (refused !== undefined) {
+        console.error(`[agent37] sweep kept ${info.id}: ${refused}`);
+        kept++;
+        continue;
+      }
+
       await provider.destroy(info.id).catch(() => {});
+    }
 
     // Deletion is asynchronous on some providers, so give the list up to 60 s to drain.
     for (let attempt = 0; ; attempt++) {
       const left = (await sdk.listSandboxes(provider, { labels: label })).length;
 
-      if (left === 0 || attempt === 12) return left;
+      if (left === 0 || attempt === 12) return left + kept;
       await new Promise((done) => setTimeout(done, 5000));
     }
   } catch {

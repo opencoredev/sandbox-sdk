@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { SandboxError } from "@opencoredev/sandbox-sdk";
 import { memory } from "@opencoredev/sandbox-sdk/memory";
 import type { runAttempt } from "../../src/realistic/attempt.js";
@@ -48,6 +48,7 @@ import type { HarnessManifest } from "../../src/realistic/manifest.js";
 import { attemptRecordSchema, type AttemptRecord } from "../../src/realistic/record.js";
 import { attributionFor, emptyRecord, type SlotProvider } from "../../src/realistic/slots.js";
 import { sha256Hex } from "../../src/realistic/steps.js";
+import { boundFake } from "../native-fakes.js";
 import { buildFixture, type Fixture } from "./fixture.js";
 
 let fixture: Fixture;
@@ -234,6 +235,51 @@ describe("a round", () => {
       ["rtb-test-c2-t0-e2b", "c2-t0", 3],
     ]);
     expect(report.leftovers).toEqual([]);
+  });
+
+  it("never deletes an Agent 37 leftover that reads as a native copy; its task stays unresolved", async () => {
+    const records: AttemptRecord[] = [];
+    const backing = memory();
+    const provider = boundFake({ ...backing, name: "agent37" });
+    const realFetch = globalThis.fetch;
+
+    // Agent 37's instance read: every sandbox reads stamped with another instance's ID.
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+
+      if (!url.pathname.startsWith("/v1/instances/")) return realFetch(input, init);
+      const id = decodeURIComponent(url.pathname.split("/").at(-1) ?? "");
+
+      return (await backing.list({})).some((s) => s.id === id)
+        ? Response.json({ id, status: "running", metadata: { sandbox_sdk_id: "elsewhere" } })
+        : Response.json({ error: { code: "not_found" } }, { status: 404 });
+    });
+
+    try {
+      const report = await runRound(
+        round(
+          {
+            entry: entry({
+              name: "agent37",
+              provider,
+              attribution: attributionFor("agent37").attribution,
+            }),
+            size: 2,
+            attempt: scripted((task) => ({ leak: task === 1 }), []),
+          },
+          records,
+        ),
+      );
+
+      const leaked = records.find((r) => r.slot.index === 1)?.sandboxIds[0];
+
+      expect(report.leftovers).toEqual([
+        { id: leaked, destroyed: false, goneAfter: false, confirmedAt: null },
+      ]);
+      expect((await backing.list({})).map((s) => s.id)).toEqual([leaked]);
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 
   it("deletes only this run's leftovers and confirms them gone; a foreign sandbox is untouched", async () => {

@@ -1,0 +1,521 @@
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { z } from "zod";
+import { memory } from "@opencoredev/sandbox-sdk/memory";
+import type { Provider } from "@opencoredev/sandbox-sdk/provider";
+import { agent37ListedRefusal, createRawAgent37 } from "../src/agent37-raw.js";
+import { fingerprintOf } from "../src/connections.js";
+import { agent37IdLabel, agent37Refusal } from "../src/existence.js";
+import { expandedCommand } from "../src/expanded/cli.js";
+import { rawOwnerLabel } from "../src/maritime-raw.js";
+import { destroyListed, labelOnlyReason } from "../src/ownership.js";
+import { sweepProviders } from "../src/realistic/cli.js";
+import { attributionFor } from "../src/realistic/slots.js";
+import { reapRun } from "../src/recovery.js";
+import { parseV2 } from "../src/v2-config.js";
+import { boundFake } from "./native-fakes.js";
+
+const dirs: string[] = [];
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  process.exitCode = 0;
+  await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
+});
+
+async function scratch() {
+  const dir = await mkdtemp(join(tmpdir(), "agent37-copies-"));
+
+  dirs.push(dir);
+
+  return dir;
+}
+
+const runLabels = (run: string) => ({ "sandbox-bench-run": run, "sandbox-sdk": "1" });
+
+/** A memory sandbox provider named agent37, bound with test credentials as `loadProvider` binds one. */
+function memoryAgent37() {
+  const base = memory();
+  const destroyed: string[] = [];
+
+  const p = boundFake({
+    ...base,
+    name: "agent37",
+    async destroy(id: string) {
+      destroyed.push(id);
+      await base.destroy(id);
+    },
+  });
+
+  return { base, p, destroyed };
+}
+
+/**
+ * Agent 37's instance reads: an ID `stampOf` answers for reads running with that SDK stamp in its
+ * metadata (null: no stamp); undefined answers `404 not_found`. Returns every call.
+ */
+function fakeReads(stampOf: (id: string) => Promise<string | null | undefined>) {
+  const calls: string[] = [];
+
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const url = new URL(String(input));
+    const method = init?.method ?? "GET";
+
+    calls.push(`${method} ${url.pathname}`);
+
+    const id = decodeURIComponent(url.pathname.split("/").at(-1) ?? "");
+    const stamp = url.pathname.startsWith("/v1/instances/") ? await stampOf(id) : undefined;
+
+    if (stamp === undefined)
+      return Response.json({ error: { code: "not_found" } }, { status: 404 });
+
+    return Response.json({
+      id,
+      status: "running",
+      metadata: stamp === null ? {} : { [agent37IdLabel]: stamp },
+    });
+  });
+
+  return calls;
+}
+
+const copyReason = /native copy of another instance/;
+
+const reviewSchema = z.looseObject({
+  cleanupReview: z
+    .array(z.looseObject({ id: z.string(), kind: z.string(), reason: z.string() }))
+    .default([]),
+});
+
+describe("agent37Refusal, the one check every Agent 37 delete path makes", () => {
+  const instance = (stamp?: string | number) => ({
+    id: "i-1",
+    status: "running",
+    metadata: stamp === undefined ? {} : { [agent37IdLabel]: stamp },
+  });
+
+  it("refuses a native copy whether or not the run recorded its ID", () => {
+    expect(agent37Refusal(instance("i-0"), true)).toMatch(copyReason);
+    expect(agent37Refusal(instance("i-0"), false)).toMatch(copyReason);
+  });
+
+  it("deletes an instance stamped with its own ID, and an unstamped one only by an answered ID", () => {
+    expect(agent37Refusal(instance("i-1"), false)).toBeUndefined();
+    expect(agent37Refusal(instance("i-1"), true)).toBeUndefined();
+    expect(agent37Refusal(instance(), true)).toBeUndefined();
+    expect(agent37Refusal(instance(), false)).toMatch(/without its own ID/);
+  });
+});
+
+describe("Agent 37 copies in the realistic sweep", () => {
+  it("deletes its own and answered instances, never a copy or an unstamped listed one", async () => {
+    vi.stubEnv("AGENT37_API_KEY", "sk_live_testkey0123456789");
+    const dir = await scratch();
+    const run = "rw-copies";
+    const { base, p, destroyed } = memoryAgent37();
+    const own = await base.create({ labels: runLabels(run) });
+    const copy = await base.create({ labels: runLabels(run) });
+    const unstamped = await base.create({ labels: runLabels(run) });
+    // Created before the SDK stamped instances: the run journaled its ID, so it is answered.
+    const legacy = await base.create({ labels: {} });
+
+    const stamps = new Map<string, string | null>([
+      [own.id, own.id],
+      [copy.id, own.id],
+      [unstamped.id, null],
+      [legacy.id, null],
+    ]);
+
+    fakeReads(async (id) =>
+      (await base.list({})).some((s) => s.id === id) ? stamps.get(id) : undefined,
+    );
+    const notes: object[] = [];
+
+    const result = await sweepProviders(
+      run,
+      [
+        {
+          name: "agent37",
+          provider: p,
+          attribution: attributionFor("agent37").attribution,
+          settlementMs: null,
+          paddingMs: 0,
+        },
+      ],
+      async (entry) => {
+        notes.push(entry);
+      },
+      dir,
+      { known: new Map([["agent37", new Set([legacy.id])]]) },
+    );
+
+    expect(destroyed.sort()).toEqual([own.id, legacy.id].sort());
+    expect((await base.list({})).map((s) => s.id).sort()).toEqual([copy.id, unstamped.id].sort());
+    expect(notes).toContainEqual(
+      expect.objectContaining({
+        kind: "leftover",
+        id: copy.id,
+        removed: false,
+        reason: expect.stringMatching(copyReason),
+      }),
+    );
+    expect(notes).toContainEqual(
+      expect.objectContaining({ kind: "leftover", id: unstamped.id, removed: false }),
+    );
+    expect(result.undeleted).toBe(2);
+  });
+});
+
+describe("Agent 37 copies in the sustained-CPU and sdk-overhead sweeps", () => {
+  it("destroyListed deletes only an instance stamped with its own ID, or one already gone", async () => {
+    vi.stubEnv("AGENT37_API_KEY", "sk_live_testkey0123456789");
+    const { base, p, destroyed } = memoryAgent37();
+    const own = await base.create({ labels: {} });
+    const copy = await base.create({ labels: {} });
+    const unstamped = await base.create({ labels: {} });
+
+    const stamps = new Map<string, string | null>([
+      [own.id, own.id],
+      [copy.id, own.id],
+      [unstamped.id, null],
+    ]);
+
+    fakeReads(async (id) => stamps.get(id));
+
+    await expect(destroyListed(p, copy.id)).rejects.toThrow(copyReason);
+    await expect(destroyListed(p, unstamped.id)).rejects.toThrow(/without its own ID/);
+    await destroyListed(p, own.id);
+    await destroyListed(p, "gone");
+    expect(destroyed).toEqual([own.id, "gone"]);
+  });
+
+  it("agent37ListedRefusal, the sdk-overhead sweep's read, refuses a copy and an unstamped one", async () => {
+    vi.stubEnv("AGENT37_API_KEY", "sk_live_testkey0123456789");
+    vi.stubEnv("AGENT37_API_URL", undefined);
+
+    const stamps = new Map<string, string | null>([
+      ["own", "own"],
+      ["copy", "own"],
+      ["bare", null],
+    ]);
+
+    fakeReads(async (id) => stamps.get(id));
+
+    await expect(agent37ListedRefusal("copy")).resolves.toMatch(copyReason);
+    await expect(agent37ListedRefusal("bare")).resolves.toMatch(/without its own ID/);
+    await expect(agent37ListedRefusal("own")).resolves.toBeUndefined();
+    await expect(agent37ListedRefusal("gone")).resolves.toBeUndefined();
+  });
+});
+
+describe("Agent 37 copies in the expanded run", () => {
+  it("never journals or deletes a sandbox only its final listing found", async () => {
+    vi.stubEnv("AGENT37_API_KEY", "sk_live_testkey0123456789");
+    const out = await scratch();
+    const { base, p, destroyed } = memoryAgent37();
+
+    // A native copy of one of the run's sandboxes, which lists with the run's labels.
+    const clone = {
+      id: "clone",
+      labels: {},
+      state: "running" as const,
+      createdAt: Date.now(),
+    };
+
+    const listing: Provider = {
+      ...p,
+      async list(labels) {
+        return [
+          ...(await base.list(labels)),
+          { ...clone, labels: { ...labels, "sandbox-sdk": "1" } },
+        ];
+      },
+    };
+
+    const bound = boundFake(listing);
+
+    fakeReads(async (id) =>
+      id === "clone"
+        ? "elsewhere"
+        : (await base.list({})).some((s) => s.id === id)
+          ? id
+          : undefined,
+    );
+    vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+
+    await expandedCommand(
+      ["--providers", "agent37", "--scenarios", "file-io", "--timeout-ms", "5000", "--out", out],
+      {
+        load: async (name) =>
+          name === "agent37"
+            ? { kind: "ready", name, cloud: true, region: null, provider: bound }
+            : { kind: "skipped", name, note: "no credentials" },
+        catalog: [
+          {
+            id: "file-io",
+            category: "filesystem",
+            label: "One write",
+            description: "Writes one file.",
+            unit: "files/s",
+            better: "higher",
+            verifyOutput: () => ({ ok: true, value: 1, proof: "written-a.txt" }),
+            async run(box) {
+              await box.files.write("/workspace/a.txt", "a");
+
+              return { value: 1, proof: "written-a.txt" };
+            },
+          },
+        ],
+      },
+    );
+
+    const results = z
+      .looseObject({
+        cleanupErrors: z.array(
+          z.looseObject({ sandboxId: z.string().nullable(), reason: z.string() }),
+        ),
+      })
+      .parse(JSON.parse(await readFile(join(out, "results.json"), "utf8")));
+
+    const journal = z
+      .looseObject({ resources: z.array(z.looseObject({ id: z.string() })) })
+      .parse(JSON.parse(await readFile(join(out, "ownership.json"), "utf8")));
+
+    expect(destroyed).not.toContain("clone");
+    expect(journal.resources.map((r) => r.id)).not.toContain("clone");
+    expect(results.cleanupErrors).toContainEqual(
+      expect.objectContaining({ sandboxId: "clone", reason: labelOnlyReason }),
+    );
+  }, 30_000);
+});
+
+describe("Agent 37 copies in a v2 run and its reap", () => {
+  it("reviews, never deletes, a recorded sandbox that reads as a copy before its delete", async () => {
+    vi.stubEnv("AGENT37_API_KEY", "sk_live_testkey0123456789");
+    const out = await scratch();
+    const { base, p } = memoryAgent37();
+    const { runV2 } = await import("../src/v2-runner.js");
+
+    fakeReads(async (id) =>
+      (await base.list({})).some((s) => s.id === id) ? "elsewhere" : undefined,
+    );
+    vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+
+    const report = await runV2(
+      [{ kind: "ready", name: "agent37", cloud: true, region: null, provider: p }],
+      parseV2([
+        "--providers",
+        "agent37",
+        "--runs",
+        "1",
+        "--bursts",
+        "",
+        "--scenarios",
+        "command",
+        "--timeout-ms",
+        "2000",
+        "--run",
+        "agent37-copy",
+        "--out",
+        out,
+      ]),
+      async () => {},
+    ).catch(() => null);
+
+    const left = (await base.list({})).map((s) => s.id);
+
+    expect(left.length).toBeGreaterThan(0);
+    expect(report?.cleanupReview).toEqual(
+      expect.arrayContaining(
+        left.map((id) =>
+          expect.objectContaining({
+            id,
+            kind: "sandbox",
+            reason: expect.stringMatching(copyReason),
+          }),
+        ),
+      ),
+    );
+  }, 30_000);
+
+  it("reap reviews, never deletes, a journaled sandbox that reads as a copy", async () => {
+    vi.stubEnv("AGENT37_API_KEY", "sk_live_testkey0123456789");
+    const out = await scratch();
+    const { base, p, destroyed } = memoryAgent37();
+    const own = await base.create({ labels: runLabels("test") });
+    const copy = await base.create({ labels: runLabels("test") });
+
+    fakeReads(async (id) => (id === own.id ? own.id : id === copy.id ? own.id : undefined));
+
+    await writeFile(
+      join(out, "ownership.json"),
+      JSON.stringify({
+        runId: "test",
+        connectionFingerprints: { agent37: await fingerprintOf(p) },
+        resources: [
+          { provider: "agent37", id: own.id, kind: "sandbox", parent: null },
+          { provider: "agent37", id: copy.id, kind: "sandbox", parent: null },
+        ],
+      }),
+    );
+
+    vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+
+    await reapRun(
+      [{ kind: "ready", name: "agent37", cloud: true, region: null, provider: p }],
+      parseV2(["--providers", "agent37", "--run", "test", "--timeout-ms", "2000", "--out", out]),
+      (s) => s,
+    );
+
+    const results = reviewSchema.parse(
+      JSON.parse(await readFile(join(out, "results.json"), "utf8")),
+    );
+
+    expect(destroyed).toEqual([own.id]);
+    expect(results.cleanupReview).toContainEqual(
+      expect.objectContaining({
+        id: copy.id,
+        kind: "sandbox",
+        reason: expect.stringMatching(copyReason),
+      }),
+    );
+  }, 30_000);
+});
+
+describe("a raw Agent 37 create whose answer was lost", () => {
+  const owner = "00000000-0000-4000-8000-000000000001";
+
+  /** A raw create on a fake API whose create fails with a 500 and whose listing answers `listed`. */
+  async function lostCreate(listed: { id: string; stamp?: string; owner?: string }[]) {
+    vi.stubEnv("AGENT37_API_KEY", "sk_live_testkey0123456789");
+    vi.stubEnv("AGENT37_API_URL", undefined);
+    vi.spyOn(crypto, "randomUUID").mockReturnValue(owner);
+    const calls: string[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      const method = init?.method ?? "GET";
+
+      calls.push(`${method} ${url.pathname}`);
+
+      if (method === "POST") return Response.json({ error: { code: "internal" } }, { status: 500 });
+
+      return Response.json({
+        data: listed.map((instance) => {
+          const metadata = { [rawOwnerLabel]: instance.owner ?? owner };
+
+          return {
+            id: instance.id,
+            status: "running",
+            metadata:
+              instance.stamp === undefined
+                ? metadata
+                : { ...metadata, [agent37IdLabel]: instance.stamp },
+          };
+        }),
+      });
+    });
+
+    const admitted: string[] = [];
+
+    const error = await createRawAgent37({
+      template: "agent37-base",
+      labels: {},
+      admit: (box) => admitted.push(box.id),
+    }).then(
+      () => null,
+      (cause: unknown) => (cause instanceof Error ? cause.message : String(cause)),
+    );
+
+    return { admitted, error, calls };
+  }
+
+  it("adopts the one unstamped instance carrying its owner marker", async () => {
+    const { admitted, error } = await lostCreate([
+      { id: "mine" },
+      { id: "other", owner: "someone" },
+    ]);
+
+    expect(admitted).toEqual(["mine"]);
+    expect(error).toMatch(/HTTP 500/);
+  });
+
+  it("adopts and deletes none of two instances carrying its marker, and names them", async () => {
+    const { admitted, error, calls } = await lostCreate([{ id: "mine" }, { id: "copy" }]);
+
+    expect(admitted).toEqual([]);
+    expect(error).toMatch(/2 instance\(s\) carry this create's owner marker \(mine, copy\)/);
+    expect(calls.filter((call) => call.startsWith("DELETE"))).toEqual([]);
+  });
+
+  it("never adopts a stamped instance carrying its marker", async () => {
+    const { admitted, error } = await lostCreate([{ id: "copy", stamp: "mine" }]);
+
+    expect(admitted).toEqual([]);
+    expect(error).toMatch(/1 instance\(s\) carry/);
+  });
+});
+
+describe("a raw Agent 37 create that is answered", () => {
+  const owner = "00000000-0000-4000-8000-000000000002";
+
+  function answered(stamp?: string) {
+    vi.stubEnv("AGENT37_API_KEY", "sk_live_testkey0123456789");
+    vi.stubEnv("AGENT37_API_URL", undefined);
+    vi.spyOn(crypto, "randomUUID").mockReturnValue(owner);
+    const calls: string[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      const method = init?.method ?? "GET";
+
+      calls.push(`${method} ${url.pathname}`);
+
+      if (method === "GET" && url.pathname === "/v1/instances") return Response.json({ data: [] });
+
+      const metadata = { [rawOwnerLabel]: owner };
+
+      return Response.json({
+        id: "made",
+        status: "running",
+        metadata: stamp === undefined ? metadata : { ...metadata, [agent37IdLabel]: stamp },
+      });
+    });
+
+    return calls;
+  }
+
+  it("sends nothing but the create in its timed window", async () => {
+    const calls = answered();
+    const admitted: string[] = [];
+
+    await createRawAgent37({
+      template: "agent37-base",
+      labels: {},
+      admit: (box) => admitted.push(box.id),
+    });
+
+    expect(admitted).toEqual(["made"]);
+    expect(calls).toEqual(["POST /v1/instances"]);
+  });
+
+  it("leaves alone an answer stamped as a copy of another instance", async () => {
+    answered("elsewhere");
+    const admitted: string[] = [];
+
+    await expect(
+      createRawAgent37({
+        template: "agent37-base",
+        labels: {},
+        admit: (box) => admitted.push(box.id),
+      }),
+    ).rejects.toThrow(/did not make; it was left alone/);
+    expect(admitted).toEqual([]);
+  });
+});

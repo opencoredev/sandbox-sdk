@@ -6,6 +6,7 @@ import {
   agent37ErrorCode,
   agent37Instance,
   agent37InstanceList,
+  agent37Refusal,
   agent37SnapshotLabel,
   buddyErrors,
   daytonaClient,
@@ -287,7 +288,8 @@ function fitsAgent37Save(
 /**
  * Whether an instance is the fork one journaled save made: the fork ID the SDK answered with, and
  * still the source's marker, the adapter's fork name and a `created` inside the save's window. A
- * bare native fork inherits the name and metadata, so without the answered ID no instance is.
+ * bare native fork inherits the name and metadata, so without the answered ID no instance is, and
+ * never one whose SDK stamp names another instance ({@link agent37Refusal}).
  */
 export function isAgent37Fork(
   instance: z.infer<typeof agent37Instance>,
@@ -297,6 +299,7 @@ export function isAgent37Fork(
   return (
     save !== undefined &&
     save.snapshotId === instance.id &&
+    agent37Refusal(instance, true) === undefined &&
     fitsAgent37Save(instance, sourceId, save)
   );
 }

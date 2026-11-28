@@ -4,7 +4,12 @@ import { isMissingFile, journalFiles } from "./files.js";
 import { dirname } from "node:path";
 import type { Provider, SandboxInfo } from "@opencoredev/sandbox-sdk/provider";
 import { deadline } from "./timing.js";
-import { adapterComputeTier, isAbsent, type LookupEvidence } from "./existence.js";
+import {
+  adapterComputeTier,
+  agent37DeleteRefusal,
+  isAbsent,
+  type LookupEvidence,
+} from "./existence.js";
 import { tierLabel } from "./microsandbox.js";
 
 /** A Microsandbox tier whose sandboxes a run owns only with the matching tier label and compute type. */
@@ -170,6 +175,17 @@ export function recordVerifiedRelease(
     releases.push({ ...entry, releasedAt: new Date().toISOString(), proof: "live-run-sdk-labels" });
     reviews.splice(reviews.indexOf(entry), 1);
   }
+}
+
+/**
+ * Deletes a sandbox a sweep found by listing the run's labels. An Agent 37 instance
+ * {@link agent37DeleteRefusal} keeps is never deleted: its refusal is the error.
+ */
+export async function destroyListed(provider: Provider, id: string) {
+  const refused = await agent37DeleteRefusal(provider, id, false);
+
+  if (refused !== undefined) throw new Error(refused);
+  await provider.destroy(id);
 }
 
 /**

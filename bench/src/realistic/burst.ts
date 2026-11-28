@@ -20,6 +20,7 @@ import type { Provider } from "@opencoredev/sandbox-sdk/provider";
 import { z } from "zod";
 import type { AttemptApp } from "./apps.js";
 import { lifecycleOf } from "../cost/attempt-input.js";
+import { agent37DeleteRefusal, agent37UnreadableReason } from "../existence.js";
 import { providerMember } from "../providers.js";
 import { runAttempt, SlotTimeout, type AttemptEnvironment, type AttemptPlan } from "./attempt.js";
 import type { Clock } from "./gaps.js";
@@ -790,22 +791,38 @@ export async function runRound(plan: RoundPlan): Promise<RoundReport> {
   const unconfirmed = records.flatMap((r) => (r.deletionConfirmed ? [] : r.sandboxIds));
   const targets = [...new Set([...ownIn(after, plan.created), ...unconfirmed])];
 
+  // Never deleted, and so unresolved: an instance agent37DeleteRefusal keeps (Agent 37), or one it
+  // could not read. Only the IDs the run recorded count as answered; the rest it listed by label.
+  const refused = new Set<string>();
+
   // Deleted together, so a slow deletion does not keep the others billing behind it.
   const destroyed = new Map(
     await Promise.all(
-      targets.map(
-        async (id) =>
-          [
-            id,
-            (await within(
-              entry.provider
-                .destroy(id)
-                .then(() => true)
-                .catch(() => false),
-              destroyTimeoutMs,
-            )) ?? false,
-          ] as const,
-      ),
+      targets.map(async (id) => {
+        const answered = plan.created.has(id) || unconfirmed.includes(id);
+
+        const refusal = await within(
+          agent37DeleteRefusal(entry.provider, id, answered).catch(() => agent37UnreadableReason),
+          destroyTimeoutMs,
+        );
+
+        if (refusal !== undefined) {
+          refused.add(id);
+
+          return [id, false] as const;
+        }
+
+        return [
+          id,
+          (await within(
+            entry.provider
+              .destroy(id)
+              .then(() => true)
+              .catch(() => false),
+            destroyTimeoutMs,
+          )) ?? false,
+        ] as const;
+      }),
     ),
   );
 
@@ -817,7 +834,10 @@ export async function runRound(plan: RoundPlan): Promise<RoundReport> {
 
   const leftovers = targets.map((id): Leftover => {
     const goneAfter =
-      recheck.ids !== null && !recheck.ids.includes(id) && !recheck.runIds?.includes(id);
+      !refused.has(id) &&
+      recheck.ids !== null &&
+      !recheck.ids.includes(id) &&
+      !recheck.runIds?.includes(id);
 
     return {
       id,

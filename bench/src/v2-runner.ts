@@ -131,7 +131,13 @@ import {
   deleteProvenSnapshot,
 } from "./snapshots.js";
 import { collectionPolicy } from "./collection-policy.js";
-import { agent37AwakeMemoryGiB, isAbsent, lookupSandbox } from "./existence.js";
+import {
+  agent37AwakeMemoryGiB,
+  agent37DeleteRefusal,
+  agent37UnreadableReason,
+  isAbsent,
+  lookupSandbox,
+} from "./existence.js";
 import { connectionOf, journalFingerprint } from "./connections.js";
 import { captureVercelMeter } from "./billing/providers.js";
 import { recordGone, recordStop, stopJournalFile } from "./stops.js";
@@ -1202,6 +1208,7 @@ export async function runV2(
         throw reserveExhausted(loaded, id);
       const verifyStart = performance.now();
       let verified: boolean;
+      let refused: string | undefined;
 
       try {
         verified =
@@ -1215,10 +1222,22 @@ export async function runV2(
               Math.min(config["ownership-visibility-ms"], stepMs()),
             { tier: microsandboxTier(loaded.name) },
           ));
+
+        // Agent 37: a native copy is never deleted, and one unreadable here is not deleted unchecked.
+        refused = verified
+          ? await deadline(stepMs(), () => agent37DeleteRefusal(loaded.provider, id, true)).catch(
+              () => agent37UnreadableReason,
+            )
+          : undefined;
       } finally {
         if (measurement)
           measurement.phases.ownershipVerifyMs =
             (measurement.phases.ownershipVerifyMs ?? 0) + performance.now() - verifyStart;
+      }
+
+      if (refused !== undefined) {
+        review(loaded.name, id, refused);
+        throw new UnverifiedOwnershipError(id);
       }
 
       if (!verified) {

@@ -5,7 +5,12 @@
  */
 import { z } from "zod";
 import { agent37Config, credentialedEndpoint } from "./connections.js";
-import { agent37Instance, agent37InstanceList } from "./existence.js";
+import {
+  agent37IdLabel,
+  agent37Instance,
+  agent37InstanceList,
+  agent37Refusal,
+} from "./existence.js";
 import { rawOwnerLabel, rawReadyMs, rawRequestMs } from "./maritime-raw.js";
 
 /** The exec host, as the adapter resolves it: AGENT37_EXEC_URL, else Agent 37's own. */
@@ -83,7 +88,8 @@ export interface RawAgent37Box {
  * a fresh owner marker in its metadata. An answer is admitted for use and cleanup only when it carries
  * that marker, and is timed until it runs, as the adapter waits before its first command. A create that
  * fails without a 4xx refusal may still have made one, so the instance carrying the marker is looked
- * for and admitted for cleanup before the failure is reported.
+ * for before the failure is reported: admitted for cleanup only when it is the one instance carrying
+ * the marker and has no SDK stamp, else every match is named in the error and none is touched.
  */
 export async function createRawAgent37(input: {
   template: string;
@@ -108,17 +114,22 @@ export async function createRawAgent37(input: {
       ).json(),
     );
   } catch (error) {
-    if (!z.object({ status: z.number().min(400).max(499) }).safeParse(error).success)
-      await recoverByOwner(owner, input.admit).catch(() => {});
-    throw error;
+    if (z.object({ status: z.number().min(400).max(499) }).safeParse(error).success) throw error;
+    const unadopted = await recoverByOwner(owner, input.admit).catch(() => "");
+
+    if (unadopted === "") throw error;
+    throw new Error(`${error instanceof Error ? error.message : String(error)}; ${unadopted}`, {
+      cause: error,
+    });
   }
 
   const id = created.id;
 
-  if (ownerOf(created) !== owner) {
-    await recoverByOwner(owner, input.admit).catch(() => {});
+  if (ownerOf(created) !== owner || agent37Refusal(created, true) !== undefined) {
+    const unadopted = await recoverByOwner(owner, input.admit).catch(() => "");
+
     throw new Error(
-      `Agent 37 create answered with instance ${id}, which this create did not make; it was left alone`,
+      `Agent 37 create answered with instance ${id}, which this create did not make; it was left alone${unadopted && `; ${unadopted}`}`,
     );
   }
 
@@ -132,18 +143,32 @@ export async function createRawAgent37(input: {
   return box;
 }
 
-/** Finds the instance carrying `owner` and admits it for cleanup; its `exec` always fails. */
+/**
+ * Looks for the instance a create whose answer was lost made, by its `owner` marker. A native copy
+ * inherits the marker, so it is admitted for cleanup (its `exec` always fails) only when it is the
+ * one instance carrying it and has no SDK stamp. Otherwise none is admitted or deleted, and the
+ * answer names every match, for the error to report; empty when nothing was left.
+ */
 async function recoverByOwner(owner: string, admit: (box: RawAgent37Box) => void) {
   const found = agent37InstanceList
     .parse(await (await agent37Call("/instances")).json())
     .data.filter((instance) => ownerOf(instance) === owner);
 
-  for (const instance of found)
+  const [only] = found;
+
+  if (only !== undefined && found.length === 1 && only.metadata?.[agent37IdLabel] === undefined) {
     admit(
-      rawBox(instance.id, async () => {
+      rawBox(only.id, async () => {
         throw new Error("Agent 37 create answer was lost");
       }),
     );
+
+    return "";
+  }
+
+  if (found.length === 0) return "";
+
+  return `${found.length} instance(s) carry this create's owner marker (${found.map((i) => i.id).join(", ")}), so none was adopted or deleted`;
 }
 
 /** Statuses on the way to `running`, which the wait polls through, as the adapter's does. */
@@ -175,7 +200,11 @@ async function untilRunning(id: string, owner: string) {
       ).json(),
     );
 
-    if (instance.id !== id || ownerOf(instance) !== owner)
+    if (
+      instance.id !== id ||
+      ownerOf(instance) !== owner ||
+      agent37Refusal(instance, true) !== undefined
+    )
       throw new Error(`Agent 37 read of ${id} answered with an instance this create did not make`);
 
     if (instance.status === "running") return;
@@ -190,6 +219,25 @@ async function untilRunning(id: string, owner: string) {
 
 /** Agent 37's answer for an instance that is gone. */
 const agent37Gone = z.object({ status: z.literal(404) });
+
+/**
+ * {@link agent37Refusal} for an instance a sweep found by the run's labels, read with the run's key
+ * just before its delete; undefined once it is gone. A failed read throws.
+ */
+export async function agent37ListedRefusal(id: string) {
+  try {
+    const instance = agent37Instance.parse(
+      await (await agent37Call(`/instances/${encodeURIComponent(id)}`)).json(),
+    );
+
+    if (instance.id !== id) throw new Error("Agent 37 instance read answered another ID");
+
+    return agent37Refusal(instance, false);
+  } catch (error) {
+    if (agent37Gone.safeParse(error).success) return undefined;
+    throw error;
+  }
+}
 
 function rawBox(id: string, exec: () => Promise<void>): RawAgent37Box {
   return {
