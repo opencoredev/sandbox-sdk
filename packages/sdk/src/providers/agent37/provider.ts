@@ -825,11 +825,11 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
 
         try {
           await killGroup(id, tag);
+          // Only once the group is confirmed gone: its record is what a later kill would need.
+          await shell(id, discardCommand(`${execDir}/${tag}`)).catch(() => {});
         } catch {
           stray = "; processes it left in the background could not be confirmed stopped";
         }
-
-        await shell(id, discardCommand(`${execDir}/${tag}`)).catch(() => {});
 
         throw fail(
           `the command ran and exited ${status}, but the run ended before its result was returned${stray}; do not run it again to get it`,

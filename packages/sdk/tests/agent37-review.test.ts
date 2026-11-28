@@ -290,6 +290,51 @@ describe("Agent 37 review regressions", () => {
     expect(stalled).toBe(true);
   });
 
+  test("an exited command whose kill cannot be confirmed keeps its group record", async () => {
+    let stalled = false;
+
+    await using box = await createSandbox(
+      provider(async (url, init, next) => {
+        const body = url.endsWith("/exec") ? bodyOf(init) : "";
+
+        // The first read-back hangs until the run ends; every kill is then refused.
+        if (!stalled && /\.out' '0' '\d+'/.test(body)) {
+          stalled = true;
+
+          return new Promise<Response>((_resolve, reject) =>
+            init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), {
+              once: true,
+            }),
+          );
+        }
+
+        if (stalled && body.includes("kill"))
+          return Response.json(
+            { error: { code: "internal_error", message: "x" } },
+            { status: 500 },
+          );
+
+        return next(url, init);
+      }),
+    );
+
+    await expect(
+      Promise.resolve(
+        box.run("sh -c 'exec sleep 30' >/dev/null 2>&1 & head -c 700000 /dev/zero | tr '\\0' a", {
+          timeoutMs: 3000,
+          maxOutputBytes: 2_000_000,
+        }),
+      ),
+    ).rejects.toMatchObject({
+      code: "timeout",
+      retryable: false,
+      message: expect.stringContaining("could not be confirmed stopped"),
+    });
+    const root = fake.instances.get(box.id)?.root ?? "";
+    const left = await readdir(join(root, "tmp/.sandbox-sdk/exec"));
+    expect(left.some((name) => !name.includes("."))).toBe(true);
+  });
+
   test("a mark write with no answer and an unmarked read keeps the sandbox, since the write may still land", async () => {
     const before = new Set(fake.instances.keys());
 
