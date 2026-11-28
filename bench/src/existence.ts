@@ -17,6 +17,7 @@ import { archilControlUrl, archilSandboxBody } from "./archil.js";
 import {
   buddyWorkspaceApi,
   connectionOf,
+  credentialedEndpoint,
   endpoint,
   modalClientParams,
   type ModalClientParams,
@@ -464,6 +465,7 @@ export const agent37Instance = z.object({
   metadata: z.record(z.string(), z.unknown()).nullish(),
   name: z.string().nullish(),
   created: z.number().nullish(),
+  resources: z.object({ memory: z.number().nonnegative() }).nullish(),
 });
 
 /** Agent 37's instance list: `{ data: [...] }`, the whole workspace in one page. */
@@ -471,6 +473,41 @@ export const agent37InstanceList = z.object({ data: z.array(agent37Instance) });
 
 /** Agent 37 statuses of an instance whose delete was accepted: going or gone. */
 export const agent37Ending: ReadonlySet<string> = new Set(["deleting", "deleted"]);
+
+/** Agent 37 statuses whose memory its workspace limit never counts: asleep, stopped, failed or gone. */
+const agent37Asleep: ReadonlySet<string> = new Set(["sleeping", "stopped", "failed", "deleted"]);
+
+/**
+ * The memory, in GB, of every instance awake in the adapter instance's Agent 37 workspace (one
+ * `GET /v1/instances`): what its memory limit counts, whoever made them. An awake instance with no
+ * readable size makes the total unknown and throws.
+ */
+export async function agent37AwakeMemoryGiB(provider: Provider, signal?: AbortSignal) {
+  const { apiKey, baseUrl } = connectionOf(provider, "agent37");
+  const root = credentialedEndpoint(baseUrl);
+
+  const response = await fetch(`${root}/v1/instances`, {
+    headers: { Authorization: `Bearer ${apiKey}` },
+    redirect: "error",
+    signal,
+  });
+
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw Object.assign(new Error("Agent 37 instance listing failed"), { status: response.status });
+  }
+
+  let total = 0;
+
+  for (const instance of agent37InstanceList.parse(await response.json()).data) {
+    if (agent37Asleep.has(instance.status)) continue;
+
+    if (!instance.resources) throw new Error("An awake Agent 37 instance has no readable memory");
+    total += instance.resources.memory;
+  }
+
+  return total;
+}
 
 /**
  * The metadata entry the Agent 37 adapter marks its snapshots with (`snapshotLabel` in its api.ts):
@@ -693,7 +730,9 @@ export async function lookupSandbox(
           // redirect would answer from somewhere other than the fingerprinted endpoint.
           const { apiKey, baseUrl } = connectionOf(provider, "agent37");
 
-          const response = await fetch(`${baseUrl}/v1/instances/${encodeURIComponent(id)}`, {
+          const root = credentialedEndpoint(baseUrl);
+
+          const response = await fetch(`${root}/v1/instances/${encodeURIComponent(id)}`, {
             headers: { Authorization: `Bearer ${apiKey}` },
             redirect: "error",
             signal,

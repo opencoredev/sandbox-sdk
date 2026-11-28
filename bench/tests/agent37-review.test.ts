@@ -4,17 +4,26 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { agent37 } from "@opencoredev/sandbox-sdk/agent37";
+import type { Provider } from "@opencoredev/sandbox-sdk/provider";
+import { agent37Call } from "../src/agent37-raw.js";
 import { requestedSize } from "../src/allocation.js";
 import { collectBilling } from "../src/billing.js";
-import { agent37UsageQuery, decodeAgent37, type Agent37Usage } from "../src/billing/providers.js";
-import { readRun } from "../src/billing/input.js";
-import { fingerprintOf } from "../src/connections.js";
-import { reapRun } from "../src/recovery.js";
-import { accountCap } from "../src/scenarios.js";
 import {
-  agent37Discovery,
+  agent37UsageQuery,
+  collectProvider,
+  decodeAgent37,
+  type Agent37Usage,
+} from "../src/billing/providers.js";
+import { readRun } from "../src/billing/input.js";
+import { credentialedEndpoint, fingerprintOf } from "../src/connections.js";
+import { agent37AwakeMemoryGiB, lookupSandbox } from "../src/existence.js";
+import { labelOnlyReason } from "../src/ownership.js";
+import { reapRun } from "../src/recovery.js";
+import { accountCap, accountRoom } from "../src/scenarios.js";
+import {
   snapshotCleaner,
   snapshotsFromSource,
+  UnresolvedAgent37Save,
   type Agent37Save,
 } from "../src/snapshots.js";
 import { recordGone, stopJournalFile } from "../src/stops.js";
@@ -22,12 +31,10 @@ import { parseV2 } from "../src/v2-config.js";
 import { bound, boundFake } from "./native-fakes.js";
 
 const dirs: string[] = [];
-const pauseMs = agent37Discovery.pauseMs;
 
 afterEach(async () => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
-  agent37Discovery.pauseMs = pauseMs;
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
@@ -53,7 +60,10 @@ const startedAt = "2026-11-28T10:00:00.000Z";
 const save: Agent37Save = { startedAt, timeoutMs: 120_000 };
 const at = (offsetMs: number) => (Date.parse(startedAt) + offsetMs) / 1000;
 
-/** An instance as Agent 37 lists it: a fork the adapter made is named and marked with its source. */
+/**
+ * An instance as Agent 37 lists it: a fork the adapter made is named and marked with its source. A
+ * bare native fork of it inherits both, so only its ID tells them apart.
+ */
 const fork = (
   id: string,
   overrides: { name?: string | null; created?: number; status?: string; source?: string } = {},
@@ -66,13 +76,16 @@ const fork = (
 });
 
 /**
- * Agent 37's control plane: `listed` answers each instance listing in turn (the last repeating),
- * each instance answers its own read, and a DELETE removes it. Returns every call.
+ * Agent 37's control plane: every listing answers `listed`, each instance answers its own read and a
+ * DELETE removes it. Any other ID reads running while `present` says so, else `404 not_found`.
+ * Returns every call.
  */
-function fakeApi(listed: ReturnType<typeof fork>[][]) {
+function fakeApi(
+  listed: ReturnType<typeof fork>[],
+  present: (id: string) => Promise<boolean> = async () => false,
+) {
   const calls: string[] = [];
-  const live = new Map(listed.flat().map((instance) => [instance.id, instance]));
-  let reads = 0;
+  const live = new Map(listed.map((instance) => [instance.id, instance]));
 
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const url = new URL(String(input));
@@ -80,18 +93,17 @@ function fakeApi(listed: ReturnType<typeof fork>[][]) {
 
     calls.push(`${method} ${url.pathname}`);
 
-    if (url.pathname === "/v1/instances" && method === "GET") {
-      const page = listed[Math.min(reads, listed.length - 1)] ?? [];
-
-      reads += 1;
-
-      return Response.json({ data: page.filter((instance) => live.has(instance.id)) });
-    }
+    if (url.pathname === "/v1/instances" && method === "GET")
+      return Response.json({ data: [...live.values()] });
 
     const id = decodeURIComponent(url.pathname.split("/").at(-1) ?? "");
     const instance = live.get(id);
 
-    if (!instance) return Response.json({ error: { code: "not_found" } }, { status: 404 });
+    if (url.pathname.startsWith("/v1/instances/") && !instance && (await present(id)))
+      return Response.json({ id, status: "running" });
+
+    if (!url.pathname.startsWith("/v1/instances/") || !instance)
+      return Response.json({ error: { code: "not_found" } }, { status: 404 });
 
     if (method === "DELETE") {
       live.delete(id);
@@ -102,127 +114,93 @@ function fakeApi(listed: ReturnType<typeof fork>[][]) {
     return Response.json(instance);
   });
 
-  return calls;
+  return { calls, live };
 }
 
 const deletesIn = (calls: string[]) => calls.filter((call) => call.startsWith("DELETE"));
 
-describe("Agent 37 snapshot ownership (finding 1)", () => {
-  it("finds only the fork the journaled save made, never a bare native fork carrying its marker", async () => {
+const reviewSchema = z.looseObject({
+  cleanupReview: z
+    .array(z.looseObject({ id: z.string(), kind: z.string(), reason: z.string() }))
+    .default([]),
+});
+
+const journalSchema = z.looseObject({
+  resources: z.array(z.looseObject({ id: z.string(), kind: z.string() })),
+});
+
+const stopSchema = z.looseObject({ sandboxId: z.string(), snapshotOf: z.string().optional() });
+
+/** The instances a run's stop journal names, each with the source it is a snapshot of. */
+async function stopsIn(out: string) {
+  const text = await readFile(join(out, stopJournalFile), "utf8").catch(() => "");
+
+  return text
+    .split("\n")
+    .filter((line) => line.trim())
+    .map((line) => stopSchema.parse(JSON.parse(line)))
+    .map((stop) => [stop.sandboxId, stop.snapshotOf ?? null]);
+}
+
+const snapshotProof = (sourceId: string, runLabel: string) => ({
+  sourceId,
+  runLabel,
+  sdkLabel: "1",
+  verifiedAt: new Date().toISOString(),
+});
+
+describe("Agent 37 snapshot forks are deleted only by their answered ID", () => {
+  const listed = [
+    fork("mine"),
+    // A bare native fork of the snapshot, made later: it inherits the name and metadata.
+    fork("bare-fork", { created: at(3_600_000) }),
+    fork("early", { created: at(-120_000) }),
+    fork("renamed", { name: "my fork" }),
+    fork("other-source", { source: "other" }),
+    // A bare native fork made inside the save's window matches every field but the ID.
+    fork("look-alike", { created: at(10_000) }),
+  ];
+
+  it("finds and deletes only the fork the SDK answered with, never a look-alike", async () => {
     const p = provider();
-
-    fakeApi([
-      [
-        fork("mine"),
-        // A bare native fork of the snapshot inherits its metadata and name, but not its time.
-        fork("bare-fork", { created: at(3_600_000) }),
-        fork("unnamed", { name: null }),
-        fork("other-source", { source: "other" }),
-        fork("going", { status: "deleting" }),
-      ],
-    ]);
-
-    await expect(snapshotsFromSource("agent37", p, "src", [], undefined, save)).resolves.toEqual([
-      { id: "mine" },
-    ]);
-  });
-
-  it("deletes nothing when two instances fit the save, and nothing with no journaled save", async () => {
-    const p = provider();
-    const calls = fakeApi([[fork("one"), fork("two", { created: at(30_000) })]]);
-
-    await expect(snapshotsFromSource("agent37", p, "src", [], undefined, save)).rejects.toThrow(
-      /Several Agent 37 instances/,
-    );
-    await expect(snapshotsFromSource("agent37", p, "src")).resolves.toEqual([]);
-    expect(deletesIn(calls)).toEqual([]);
-  });
-
-  it("uses the fork ID the SDK answered with, and ignores another fork in the window", async () => {
-    const p = provider();
-
-    fakeApi([[fork("answered"), fork("look-alike", { created: at(10_000) })]]);
+    const { calls } = fakeApi(listed);
+    const answered = { ...save, snapshotId: "mine" };
 
     await expect(
-      snapshotsFromSource("agent37", p, "src", [], undefined, { ...save, snapshotId: "answered" }),
-    ).resolves.toEqual([{ id: "answered" }]);
-  });
+      snapshotsFromSource("agent37", p, "src", [], undefined, answered),
+    ).resolves.toEqual([{ id: "mine" }]);
 
-  it("checks marker, name, window and ID again on a fresh read right before any DELETE", async () => {
-    const p = provider();
+    const clean = await snapshotCleaner("agent37", p, "src", undefined, () => answered);
 
-    const calls = fakeApi([
-      [
-        fork("mine"),
-        fork("bare-fork", { created: at(3_600_000) }),
-        fork("early", { created: at(-120_000) }),
-        fork("renamed", { name: "my fork" }),
-        fork("look-alike", { created: at(10_000) }),
-      ],
-    ]);
-
-    const clean = await snapshotCleaner("agent37", p, "src", undefined, () => ({
-      ...save,
-      snapshotId: "mine",
-    }));
-
-    for (const id of ["bare-fork", "early", "renamed", "look-alike"])
+    for (const id of ["bare-fork", "early", "renamed", "other-source", "look-alike"])
       await expect(clean(id)).rejects.toThrow(/no deletion attempted/);
 
     await clean("mine");
-
-    const unjournaled = await snapshotCleaner("agent37", p, "src");
-
-    await expect(unjournaled("look-alike")).rejects.toThrow(/no deletion attempted/);
     expect(deletesIn(calls)).toEqual(["DELETE /v1/instances/mine"]);
+  });
+
+  it("adopts and deletes nothing when the save's answer was lost, even a single exact match", async () => {
+    const p = provider();
+    const { calls } = fakeApi([fork("mine"), fork("bare-fork", { created: at(3_600_000) })]);
+    const lost = snapshotsFromSource("agent37", p, "src", [], undefined, save);
+
+    await expect(lost).rejects.toBeInstanceOf(UnresolvedAgent37Save);
+    await expect(lost).rejects.toMatchObject({ candidates: ["mine"] });
+
+    const clean = await snapshotCleaner("agent37", p, "src", undefined, () => save);
+
+    await expect(clean("mine")).rejects.toThrow(/no deletion attempted/);
+    await expect(snapshotsFromSource("agent37", p, "src")).resolves.toEqual([]);
+    expect(deletesIn(calls)).toEqual([]);
   });
 });
 
-describe("Agent 37 unresolved saves stay journaled (finding 2)", () => {
-  it("rereads an empty listing and finds a fork that shows late", async () => {
-    agent37Discovery.pauseMs = 0;
-    const p = provider();
-    const calls = fakeApi([[], [], [fork("late")]]);
-
-    await expect(snapshotsFromSource("agent37", p, "src", [], undefined, save)).resolves.toEqual([
-      { id: "late" },
-    ]);
-    expect(calls.filter((call) => call === "GET /v1/instances")).toHaveLength(3);
-  });
-
-  it("throws after four empty listings rather than treating a miss as final", async () => {
-    agent37Discovery.pauseMs = 0;
-    const p = provider();
-    const calls = fakeApi([[]]);
-
-    await expect(snapshotsFromSource("agent37", p, "src", [], undefined, save)).rejects.toThrow(
-      /save unresolved/,
-    );
-    expect(calls.filter((call) => call === "GET /v1/instances")).toHaveLength(4);
-
-    // A save whose fork ID is known and gone needs no reread.
-    await expect(
-      snapshotsFromSource("agent37", p, "src", [], undefined, { ...save, snapshotId: "gone" }),
-    ).resolves.toEqual([]);
-  });
-
-  const journalSchema = z.looseObject({
-    resources: z.array(z.looseObject({ id: z.string(), kind: z.string() })),
-  });
-
-  /** Reaps a run whose journal holds one Agent 37 source with a save whose answer was lost. */
-  async function reap(listed: ReturnType<typeof fork>[][]) {
-    agent37Discovery.pauseMs = 0;
+describe("Agent 37 reap of a journaled save", () => {
+  /** Reaps a run whose journal holds one Agent 37 source and its save, against a fake API. */
+  async function reap(journaledSave: Agent37Save, listed: ReturnType<typeof fork>[]) {
     const out = await scratch();
     const p = provider();
-    const calls = fakeApi(listed);
-
-    const snapshotProof = {
-      sourceId: "src",
-      runLabel: "test",
-      sdkLabel: "1",
-      verifiedAt: new Date().toISOString(),
-    };
+    const { calls, live } = fakeApi(listed);
 
     await writeFile(
       join(out, "ownership.json"),
@@ -235,8 +213,8 @@ describe("Agent 37 unresolved saves stay journaled (finding 2)", () => {
             id: "src",
             kind: "snapshot-source",
             parent: null,
-            snapshotProof,
-            agent37Save: save,
+            snapshotProof: snapshotProof("src", "test"),
+            agent37Save: journaledSave,
           },
         ],
       }),
@@ -255,33 +233,202 @@ describe("Agent 37 unresolved saves stay journaled (finding 2)", () => {
       JSON.parse(await readFile(join(out, "ownership.json"), "utf8")),
     );
 
-    return { deletes: deletesIn(calls), unresolved, journal };
+    const results = reviewSchema.parse(
+      JSON.parse(await readFile(join(out, "results.json"), "utf8").catch(() => "{}")),
+    );
+
+    return { out, deletes: deletesIn(calls), live, unresolved, journal, results };
   }
 
-  it("keeps the source journaled for review when no listing shows the save's fork", async () => {
-    const { deletes, unresolved, journal } = await reap([[]]);
+  it("keeps the source journaled and each candidate under review when the answer was lost", async () => {
+    const { deletes, unresolved, journal, results } = await reap(save, [fork("one")]);
 
     expect(deletes).toEqual([]);
     expect(unresolved).toBe(true);
     expect(journal.resources.map((r) => [r.kind, r.id])).toContainEqual(["snapshot-source", "src"]);
+    expect(results.cleanupReview.map((r) => [r.kind, r.id])).toEqual(
+      expect.arrayContaining([
+        ["snapshot-source", "src"],
+        ["snapshot", "one"],
+      ]),
+    );
   });
 
-  it("keeps it journaled when two instances fit the save, deleting neither", async () => {
-    const { deletes, unresolved, journal } = await reap([
-      [fork("one"), fork("two", { created: at(20_000) })],
+  it("deletes the answered fork, journals its stop with its source, and forgets it", async () => {
+    const { out, deletes, live, journal } = await reap({ ...save, snapshotId: "found" }, [
+      fork("found"),
+      fork("look-alike", { created: at(10_000) }),
     ]);
 
-    expect(deletes).toEqual([]);
-    expect(unresolved).toBe(true);
-    expect(journal.resources.map((r) => r.id)).toContain("src");
-  });
-
-  it("deletes the one fork that fits once it shows, and leaves no snapshot journaled", async () => {
-    const { deletes, journal } = await reap([[], [fork("found")]]);
-
     expect(deletes).toEqual(["DELETE /v1/instances/found"]);
+    expect(live.has("look-alike")).toBe(true);
     expect(journal.resources.filter((r) => r.kind.startsWith("snapshot"))).toEqual([]);
+    expect(await stopsIn(out)).toEqual([["found", "src"]]);
   });
+});
+
+/**
+ * A memory sandbox provider named agent37, bound with test credentials, whose snapshot makes a fork on
+ * the fake Agent 37 API. `answered`: the SDK answers with the fork's ID; otherwise the answer is lost.
+ */
+async function memoryAgent37(live: Map<string, ReturnType<typeof fork>>, answered: boolean) {
+  const { memory } = await import("@opencoredev/sandbox-sdk/memory");
+  const base = memory();
+
+  const p = boundFake({
+    ...base,
+    name: "agent37",
+    capabilities: new Set([...base.capabilities, "snapshot"]),
+    async snapshot(sourceId: string) {
+      const id = `fork-${live.size}`;
+
+      live.set(id, fork(id, { source: sourceId, created: Date.now() / 1000 }));
+
+      if (!answered) throw new Error("answer lost");
+
+      return { id };
+    },
+  });
+
+  return { base, p };
+}
+
+/** One `runV2` on `p` named agent37, its stdout and stderr silenced. */
+async function runAgent37(p: Provider, args: string[]) {
+  const { runV2 } = await import("../src/v2-runner.js");
+
+  vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+  vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+
+  return runV2(
+    [{ kind: "ready", name: "agent37", cloud: true, region: null, provider: p }],
+    parseV2(["--providers", "agent37", "--runs", "1", "--bursts", "", ...args]),
+    async () => {},
+  );
+}
+
+describe("Agent 37 snapshot cleanup in a run", () => {
+  async function run(answered: boolean) {
+    vi.stubEnv("AGENT37_API_KEY", key);
+    const out = await scratch();
+    const { calls, live } = fakeApi([]);
+    const { p } = await memoryAgent37(live, answered);
+
+    const report = await runAgent37(p, [
+      "--scenarios",
+      "snapshot",
+      "--timeout-ms",
+      "2000",
+      "--run",
+      "agent37-cleanup",
+      "--out",
+      out,
+    ]).catch(() => null);
+
+    const journal = journalSchema.parse(
+      JSON.parse(await readFile(join(out, "ownership.json"), "utf8")),
+    );
+
+    return { out, report, journal, deletes: deletesIn(calls), live };
+  }
+
+  it("keeps the source journaled and reviews the fork when the save's answer was lost", async () => {
+    const { report, journal, deletes, live } = await run(false);
+
+    expect(deletes).toEqual([]);
+    expect(live.size).toBe(1);
+    expect(journal.resources.map((r) => r.kind)).toContain("snapshot-source");
+    expect(report?.cleanupReview?.map((r) => [r.kind, r.id])).toContainEqual([
+      "snapshot",
+      "fork-0",
+    ]);
+  }, 30_000);
+
+  it("deletes the answered fork, journals its stop, and drops the source's entry", async () => {
+    const { out, journal, deletes, live } = await run(true);
+
+    expect(deletes).toEqual(["DELETE /v1/instances/fork-0"]);
+    expect(live.size).toBe(0);
+    expect(journal.resources.map((r) => r.kind)).not.toContain("snapshot-source");
+    expect((await stopsIn(out)).filter(([, source]) => source !== null).map(([id]) => id)).toEqual([
+      "fork-0",
+    ]);
+  }, 30_000);
+});
+
+describe("Agent 37 sandboxes found by run labels alone are never deleted", () => {
+  const runLabels = (run: string) => ({ "sandbox-bench-run": run, "sandbox-sdk": "1" });
+
+  it("leaves a labelled clone the run never created in review at the run's final sweep", async () => {
+    vi.stubEnv("AGENT37_API_KEY", key);
+    const out = await scratch();
+    const { base, p } = await memoryAgent37(new Map(), true);
+    const inMemory = async (id: string) => (await base.list({})).some((s) => s.id === id);
+    fakeApi([], inMemory);
+    const clone = await base.create({ labels: runLabels("agent37-clone") });
+
+    const report = await runAgent37(p, [
+      "--scenarios",
+      "command",
+      "--timeout-ms",
+      "2000",
+      "--run",
+      "agent37-clone",
+      "--out",
+      out,
+    ]).catch(() => null);
+
+    expect((await base.list({})).map((s) => s.id)).toContain(clone.id);
+    expect(report?.cleanupReview).toContainEqual(
+      expect.objectContaining({ id: clone.id, kind: "sandbox", reason: labelOnlyReason }),
+    );
+  }, 30_000);
+
+  it("reap deletes the journaled sandbox, reviews the clone, and journals each stop", async () => {
+    vi.stubEnv("AGENT37_API_KEY", key);
+    const out = await scratch();
+    const { base, p } = await memoryAgent37(new Map(), true);
+    fakeApi([], async (id) => (await base.list({})).some((s) => s.id === id));
+    const recorded = await base.create({ labels: runLabels("test") });
+    const clone = await base.create({ labels: runLabels("test") });
+
+    await writeFile(
+      join(out, "ownership.json"),
+      JSON.stringify({
+        runId: "test",
+        connectionFingerprints: { agent37: await fingerprintOf(p) },
+        resources: [
+          { provider: "agent37", id: recorded.id, kind: "sandbox", parent: null },
+          // Created, then gone before the reap: absent on Agent 37's own 404.
+          { provider: "agent37", id: "gone-before-reap", kind: "sandbox", parent: null },
+        ],
+      }),
+    );
+
+    vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+
+    await reapRun(
+      [{ kind: "ready", name: "agent37", cloud: true, region: null, provider: p }],
+      parseV2(["--providers", "agent37", "--run", "test", "--timeout-ms", "2000", "--out", out]),
+      (s) => s,
+    );
+
+    const left = (await base.list({})).map((s) => s.id);
+
+    const results = reviewSchema.parse(
+      JSON.parse(await readFile(join(out, "results.json"), "utf8")),
+    );
+
+    expect(left).toContain(clone.id);
+    expect(left).not.toContain(recorded.id);
+    expect(results.cleanupReview).toContainEqual(
+      expect.objectContaining({ id: clone.id, kind: "sandbox", reason: labelOnlyReason }),
+    );
+    expect((await stopsIn(out)).map(([id]) => id).sort()).toEqual(
+      [recorded.id, "gone-before-reap"].sort(),
+    );
+  }, 30_000);
 });
 
 describe("Agent 37 billing reads every day an instance ran, forks included (finding 3)", () => {
@@ -434,127 +581,143 @@ describe("Agent 37 billing reads every day an instance ran, forks included (find
   });
 });
 
-describe("Agent 37 admission counts memory as well as instances (finding 4)", () => {
-  it("derives 25 for 4/8, 50 for the default size, and keeps an explicit limit", () => {
+describe("Agent 37 admission counts memory awake, not instances", () => {
+  it("bounds the cap, an explicit limit included, by the memory a cohort needs", () => {
     const medium = requestedSize("agent37", "medium").memoryGiB;
 
     expect(accountCap("agent37", {}, medium)).toBe(25);
     expect(accountCap("agent37", {}, null)).toBe(50);
     expect(accountCap("agent37", {}, requestedSize("agent37", "large").memoryGiB)).toBe(12);
     expect(accountCap("agent37", { agent37: 10 }, medium)).toBe(10);
+    expect(accountCap("agent37", { agent37: 50 }, medium)).toBe(25);
     expect(accountCap("maritime", {}, medium)).toBe(25);
   });
-});
 
-describe("Agent 37 source cleanup in a run keeps an unresolved save (finding 2, v2-runner)", () => {
-  /**
-   * One snapshot iteration through `runV2` on a memory sandbox named agent37, whose save makes a fork
-   * on a fake Agent 37. `answered`: the SDK answers with the fork's ID and listings show it. Otherwise
-   * the answer is lost and every listing lags, never showing the fork.
-   */
-  async function run(answered: boolean) {
-    agent37Discovery.pauseMs = 0;
-    vi.stubEnv("AGENT37_API_KEY", key);
-    const { memory } = await import("@opencoredev/sandbox-sdk/memory");
-    const { runV2 } = await import("../src/v2-runner.js");
-    const out = await scratch();
-    const live = new Map<string, ReturnType<typeof fork>>();
-    const deletes: string[] = [];
-    let listings = 0;
+  it("subtracts the memory awake, not the count of sandboxes, and admits none when unreadable", () => {
+    const medium = requestedSize("agent37", "medium").memoryGiB;
 
-    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-      const url = new URL(String(input));
-      const method = init?.method ?? "GET";
+    expect(accountRoom("agent37", {}, medium, { count: 40, awakeGiB: 0 })).toBe(25);
+    expect(accountRoom("agent37", {}, medium, { count: 0, awakeGiB: 100 })).toBe(12);
+    expect(accountRoom("agent37", {}, medium, { count: 0, awakeGiB: 199 })).toBe(0);
+    expect(accountRoom("agent37", {}, medium, { count: 0, awakeGiB: null })).toBe(0);
+    expect(accountRoom("maritime", {}, null, { count: 5, awakeGiB: null })).toBe(20);
+  });
 
-      if (url.pathname === "/v1/instances" && method === "GET") {
-        listings += 1;
+  it("reads the memory of every awake instance in the workspace", async () => {
+    const p = provider();
 
-        return Response.json({ data: answered ? [...live.values()] : [] });
-      }
-
-      const id = decodeURIComponent(url.pathname.split("/").at(-1) ?? "");
-      const instance = live.get(id);
-
-      if (!url.pathname.startsWith("/v1/instances/") || !instance)
-        return Response.json({ error: { code: "not_found" } }, { status: 404 });
-
-      if (method === "DELETE") {
-        deletes.push(id);
-        live.delete(id);
-
-        return Response.json({ id, deleted: true });
-      }
-
-      return Response.json(instance);
+    const instance = (id: string, status: string, memory: number | null) => ({
+      id,
+      status,
+      resources: memory === null ? null : { cpu: 2, memory, disk: 4 },
     });
 
-    vi.spyOn(process.stdout, "write").mockImplementation(() => true);
-    vi.spyOn(process.stderr, "write").mockImplementation(() => true);
-    const base = memory();
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      Response.json({
+        data: [
+          instance("a", "running", 4),
+          instance("b", "starting", 8),
+          instance("c", "sleeping", 16),
+          instance("d", "stopped", 4),
+          instance("e", "deleting", 2),
+          instance("f", "deleted", null),
+        ],
+      }),
+    );
+    await expect(agent37AwakeMemoryGiB(p)).resolves.toBe(14);
 
-    await runV2(
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      Response.json({ data: [instance("a", "running", null)] }),
+    );
+    await expect(agent37AwakeMemoryGiB(p)).rejects.toThrow(/no readable memory/);
+  });
+
+  it("stops a 4/8 burst that the memory already awake leaves no room for", async () => {
+    vi.stubEnv("AGENT37_API_KEY", key);
+    const out = await scratch();
+    const { memory } = await import("@opencoredev/sandbox-sdk/memory");
+
+    // 100 GB already awake leaves room for 12 sandboxes of 8 GB, fewer than the burst's 20.
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      Response.json({
+        data: [{ id: "other", status: "running", resources: { cpu: 4, memory: 100, disk: 6 } }],
+      }),
+    );
+
+    const report = await runAgent37(boundFake({ ...memory(), name: "agent37" }), [
+      "--scenarios",
+      "burst",
+      "--bursts",
+      "20",
+      "--concurrency",
+      "32",
+      "--size",
+      "agent37=medium",
+      "--run",
+      "agent37-admission",
+      "--out",
+      out,
+    ]).catch(() => null);
+
+    expect(report?.admissionStopped).toContainEqual(
+      expect.objectContaining({
+        provider: "agent37",
+        reason: expect.stringMatching(/100 GB awake, room for 12/),
+      }),
+    );
+  }, 30_000);
+});
+
+describe("Agent 37's direct transports never send the key over plain HTTP", () => {
+  it("allows https, and plain HTTP only to loopback and reserved test names", () => {
+    expect(credentialedEndpoint("https://api.agent37.com/")).toBe("https://api.agent37.com");
+    expect(credentialedEndpoint("http://localhost:8080")).toBe("http://localhost:8080");
+    expect(credentialedEndpoint("http://127.0.0.1:9000/")).toBe("http://127.0.0.1:9000");
+    expect(credentialedEndpoint("http://api.agent37.test")).toBe("http://api.agent37.test");
+    expect(() => credentialedEndpoint("http://api.agent37.com")).toThrow(/not https/);
+  });
+
+  it("refuses a plain-HTTP override in snapshots, lookups, the raw client and billing", async () => {
+    vi.stubEnv("AGENT37_API_KEY", key);
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const p = bound(agent37(), { baseUrl: "http://api.agent37.com" });
+
+    await expect(
+      snapshotsFromSource("agent37", p, "src", [], undefined, { ...save, snapshotId: "x" }),
+    ).rejects.toThrow(/not https/);
+    expect(await lookupSandbox(p, "abc", 5000)).not.toMatchObject({ result: "present" });
+
+    vi.stubEnv("AGENT37_API_URL", "http://api.agent37.com");
+    await expect(agent37Call("/instances")).rejects.toThrow(/not https/);
+
+    vi.stubEnv("AGENT37_API_URL", undefined);
+    vi.stubEnv("AGENT37_EXEC_URL", "http://sandbox.agent37.app");
+    await expect(agent37Call("/instances/x/exec", { plane: "exec" })).rejects.toThrow(/not https/);
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    const transport = vi.fn(async () => ({}));
+
+    const billing = await collectProvider(
+      "agent37",
       [
         {
-          kind: "ready",
-          name: "agent37",
-          cloud: true,
-          region: null,
-          provider: boundFake({
-            ...base,
-            name: "agent37",
-            capabilities: new Set([...base.capabilities, "snapshot"]),
-            async snapshot(sourceId: string) {
-              const id = `fork-${live.size}`;
-
-              live.set(id, fork(id, { source: sourceId, created: Date.now() / 1000 }));
-
-              if (!answered) throw new Error("answer lost");
-
-              return { id };
-            },
-          }),
+          provider: "agent37",
+          id: "abc",
+          scenarios: new Set(["sandbox-lifetime"]),
+          startedAt: "2026-11-28T10:00:00.000Z",
+          finishedAt: "2026-11-28T10:05:00.000Z",
+          confirmedStopAt: null,
+          app: null,
         },
       ],
-      parseV2([
-        "--providers",
-        "agent37",
-        "--scenarios",
-        "snapshot",
-        "--runs",
-        "1",
-        "--bursts",
-        "",
-        "--timeout-ms",
-        "2000",
-        "--run",
-        "agent37-cleanup",
-        "--out",
-        out,
-      ]),
-      async () => {},
-    ).catch(() => {});
+      { AGENT37_API_KEY: key, AGENT37_API_URL: "http://api.agent37.com" },
+      transport,
+      false,
+      0,
+      { now: Date.parse("2026-11-28T13:00:00.000Z") },
+    );
 
-    const journal = z
-      .looseObject({ resources: z.array(z.looseObject({ id: z.string(), kind: z.string() })) })
-      .parse(JSON.parse(await readFile(join(out, "ownership.json"), "utf8")));
-
-    return { journal, deletes, listings, live };
-  }
-
-  it("keeps the source journaled when the save's answer was lost and no listing shows its fork", async () => {
-    const { journal, deletes, listings, live } = await run(false);
-
-    expect(deletes).toEqual([]);
-    expect(live.size).toBe(1);
-    expect(listings).toBeGreaterThanOrEqual(4);
-    expect(journal.resources.map((r) => r.kind)).toContain("snapshot-source");
-  }, 30_000);
-
-  it("deletes the answered fork and drops the source's entry", async () => {
-    const { journal, deletes, live } = await run(true);
-
-    expect(deletes).toEqual(["fork-0"]);
-    expect(live.size).toBe(0);
-    expect(journal.resources.map((r) => r.kind)).not.toContain("snapshot-source");
-  }, 30_000);
+    expect(transport).not.toHaveBeenCalled();
+    expect(billing.sandboxes[0]?.cost.kind).toBe("unavailable");
+  });
 });

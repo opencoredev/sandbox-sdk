@@ -34,6 +34,8 @@ import { pricedResources, reservationResources } from "./billed-resources.js";
 import { requestedSize } from "./allocation.js";
 import {
   accountCap,
+  accountRoom,
+  capsAwakeMemory,
   cohortAggregate,
   cohortBoundMs,
   deleteAttemptMs,
@@ -104,6 +106,8 @@ import {
   writeOwnership,
   assertJournalFree,
   type CleanupReview,
+  answeredSandboxesOnly,
+  labelOnlyReason,
   proveSnapshotSource,
   type SnapshotProvenance,
   snapshotProvenanceSchema,
@@ -118,6 +122,8 @@ import {
   journaledSnapshotName,
   maritimeSnapshotName,
   type Agent37Save,
+  UnresolvedAgent37Save,
+  unresolvedForkReason,
   type JournaledSnapshotEntry,
   type PendingSave,
   settleJournaledSnapshot,
@@ -125,7 +131,7 @@ import {
   deleteProvenSnapshot,
 } from "./snapshots.js";
 import { collectionPolicy } from "./collection-policy.js";
-import { isAbsent, lookupSandbox } from "./existence.js";
+import { agent37AwakeMemoryGiB, isAbsent, lookupSandbox } from "./existence.js";
 import { connectionOf, journalFingerprint } from "./connections.js";
 import { captureVercelMeter } from "./billing/providers.js";
 import { recordGone, recordStop, stopJournalFile } from "./stops.js";
@@ -1181,6 +1187,13 @@ export async function runV2(
   ) {
     if (restores.blocksSource(loaded.name, id))
       throw new Error("Restore cleanup unresolved; source retained");
+
+    const key = `${loaded.name}/${id}`;
+
+    if (answeredSandboxesOnly.has(loaded.name) && !owned.has(key) && !pendingDeletes.has(key)) {
+      review(loaded.name, id, labelOnlyReason);
+      throw new UnverifiedOwnershipError(id);
+    }
 
     const stepMs = () => Math.min(config["timeout-ms"], leftUntil(endBy));
 
@@ -3436,11 +3449,8 @@ export async function runV2(
                       snapshot.name ? `${p.name}/snapshot/${snapshot.name}` : undefined,
                     );
                   } else {
-                    // Agent 37: a fork found for its save is that save's, journaled before the delete.
-                    if (p.name === "agent37" && source.agent37Save) {
-                      source.agent37Save = { ...source.agent37Save, snapshotId: snapshot.id };
-                      entry.agent37Save = source.agent37Save;
-                    }
+                    // Agent 37: the snapshot keeps its save, which its delete checks.
+                    if (source.agent37Save) entry.agent37Save = source.agent37Save;
 
                     owned.set(key, entry);
                     await persist();
@@ -3490,13 +3500,18 @@ export async function runV2(
             });
             owned.delete(`${p.name}/snapshot-source/${source.id}`);
             await persist();
-          } catch {
+          } catch (error) {
             review(
               p.name,
               source.id,
               "Recorded source snapshot recovery could not be verified/completed",
               "snapshot-source",
             );
+
+            // An unresolved Agent 37 save's candidate forks, none of them deleted.
+            if (error instanceof UnresolvedAgent37Save)
+              for (const id of error.candidates)
+                review(p.name, id, unresolvedForkReason, "snapshot");
           }
       }
 
@@ -3851,19 +3866,30 @@ export async function runV2(
     }
 
     const cohortSize = config.size[p.name];
-
-    const account = accountCap(
-      p.name,
-      config["account-limits"],
-      cohortSize ? requestedSize(p.name, cohortSize).memoryGiB : null,
-    );
+    const cohortMemory = cohortSize ? requestedSize(p.name, cohortSize).memoryGiB : null;
+    const account = accountCap(p.name, config["account-limits"], cohortMemory);
 
     const existing = await deadline(config["timeout-ms"], () => p.provider.list({}))
       .then((v) => v.length)
       .catch(() => account);
 
-    if (k > Math.min(account - existing, config.concurrency)) {
-      const reason = `${kind === "burst" ? "Burst" : kind} ${k} admission stopped: account cap ${account}, ${existing} existing SDK sandboxes, global concurrency ${config.concurrency}`;
+    // Agent 37 caps the memory awake, whoever made it, so admission reads it; unreadable admits none.
+    const awakeGiB = capsAwakeMemory(p.name)
+      ? await deadline(config["timeout-ms"], (signal) =>
+          agent37AwakeMemoryGiB(p.provider, signal),
+        ).catch(() => null)
+      : null;
+
+    const room = accountRoom(p.name, config["account-limits"], cohortMemory, {
+      count: existing,
+      awakeGiB,
+    });
+
+    if (k > Math.min(room, config.concurrency)) {
+      const held =
+        awakeGiB === null ? `${existing} existing SDK sandboxes` : `${awakeGiB} GB awake`;
+
+      const reason = `${kind === "burst" ? "Burst" : kind} ${k} admission stopped: account cap ${account}, ${held}, room for ${room}, global concurrency ${config.concurrency}`;
       report.admissionStopped?.push({
         provider: p.name,
         scenario,
@@ -3874,7 +3900,7 @@ export async function runV2(
       const info = report.providers.find((v) => v.name === p.name);
 
       if (info)
-        info.note += `; ${kind} ${k} skipped: account cap ${account}, ${existing} existing SDK sandboxes, global concurrency ${config.concurrency}`;
+        info.note += `; ${kind} ${k} skipped: account cap ${account}, ${held}, room for ${room}, global concurrency ${config.concurrency}`;
 
       return;
     }
@@ -4060,9 +4086,15 @@ export async function runV2(
       }
     }
 
+    // Agent 37: only IDs the run recorded from a create answer; a review alone is no such record.
+    const recorded = (id: string) =>
+      !answeredSandboxesOnly.has(p.name) ||
+      owned.has(`${p.name}/${id}`) ||
+      pendingDeletes.has(`${p.name}/${id}`);
+
     const ids = new Set(
       [...owned.values(), ...(report.cleanupReview ?? [])].flatMap((v) =>
-        v.provider === p.name && v.kind === "sandbox" ? [v.id] : [],
+        v.provider === p.name && v.kind === "sandbox" && recorded(v.id) ? [v.id] : [],
       ),
     );
 
@@ -4081,6 +4113,11 @@ export async function runV2(
 
       for (const item of listed)
         if (hasRunOwnership(item, config.run, tier)) {
+          if (!recorded(item.id)) {
+            review(p.name, item.id, labelOnlyReason);
+            continue;
+          }
+
           ids.add(item.id);
           // A sandbox whose create response was lost joins its App's journal entry.
           reconcileDiscovered(journaled, p.name, item);
@@ -4284,11 +4321,8 @@ export async function runV2(
               found.deleteVerified = true;
           }
 
-          // Agent 37: a fork found for its save is that save's, journaled before the delete.
-          if (p.name === "agent37" && item.agent37Save) {
-            item.agent37Save = { ...item.agent37Save, snapshotId: snapshot.id };
-            found.agent37Save = item.agent37Save;
-          }
+          // Agent 37: the snapshot keeps its save, which its delete checks.
+          if (item.agent37Save) found.agent37Save = item.agent37Save;
 
           // A Buddy snapshot under its ID replaces a pending entry under its name in one write.
           await persistConfirmedSnapshot(
@@ -4347,6 +4381,11 @@ export async function runV2(
         await persist();
       } catch (e) {
         review(p.name, item.id, errorNote(e), "snapshot-source");
+
+        // An unresolved Agent 37 save's candidate forks, none of them deleted.
+        if (e instanceof UnresolvedAgent37Save)
+          for (const id of e.candidates) review(p.name, id, unresolvedForkReason, "snapshot");
+
         errors.push(errorNote(e));
       }
     }

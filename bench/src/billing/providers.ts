@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { resolveConfig as vercelConfig } from "@opencoredev/sandbox-sdk/vercel";
-import { endpoint } from "../connections.js";
+import { credentialedEndpoint, endpoint } from "../connections.js";
 import type { Json } from "../json.js";
 import { archilControlUrl, archilSandboxBody, archilUsageBody } from "../archil.js";
 import { pricing } from "../pricing.js";
@@ -1419,9 +1419,10 @@ export async function collectProvider(
 
   if (!blocked && provider === "agent37") {
     try {
+      // From the same environment as the key, as the adapter resolves its host; refused before the
+      // key joins a header when it is a plain-HTTP override.
+      const root = credentialedEndpoint(env.AGENT37_API_URL ?? "https://api.agent37.com");
       const headers = { Authorization: `Bearer ${key}` };
-      // From the same environment as the key, as the adapter resolves its host.
-      const root = endpoint(env.AGENT37_API_URL ?? "https://api.agent37.com");
       const now = extra.now ?? Date.now();
       const query = agent37UsageQuery(rows, now);
 

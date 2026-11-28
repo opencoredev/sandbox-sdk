@@ -165,8 +165,9 @@ const accountMemory = new Map([["agent37", { awakeGiB: 200, defaultGiB: 4 }]]);
 
 /**
  * The most sandboxes one cohort may hold on a provider's account; boxd never above 50. Where the
- * account caps memory too, the default cap is also bounded by how many sandboxes of the requested
- * memory (`memoryGiB`, null for the provider's default size) fit in it: 25 of 4/8 on Agent 37.
+ * account caps memory too, the cap, an `--account-limits` override included, is also bounded by how
+ * many sandboxes of the requested memory (`memoryGiB`, null for the provider's default size) fit in
+ * it: 25 of 4/8 on Agent 37.
  */
 export function accountCap(
   provider: string,
@@ -174,16 +175,40 @@ export function accountCap(
   memoryGiB: number | null = null,
 ) {
   const memory = accountMemory.get(provider);
-  const instances = defaultAccountCaps.get(provider) ?? 10;
+  const configured = overrides[provider] ?? defaultAccountCaps.get(provider) ?? 10;
 
-  const configured =
-    overrides[provider] ??
-    (memory
-      ? Math.min(instances, Math.floor(memory.awakeGiB / (memoryGiB ?? memory.defaultGiB)))
-      : instances);
+  const capped = memory
+    ? Math.min(configured, Math.floor(memory.awakeGiB / (memoryGiB ?? memory.defaultGiB)))
+    : configured;
 
-  return provider === "boxd" ? Math.min(configured, 50) : configured;
+  return provider === "boxd" ? Math.min(capped, 50) : capped;
 }
+
+/**
+ * How many more sandboxes a cohort may add beside those already on the account. An account that caps
+ * memory awake counts what is awake (`awakeGiB`, null when unreadable, which admits none) against
+ * its memory, not the count of existing sandboxes; any other account subtracts `existing` from its cap.
+ */
+export function accountRoom(
+  provider: string,
+  overrides: Readonly<Record<string, number>>,
+  memoryGiB: number | null,
+  existing: { count: number; awakeGiB: number | null },
+) {
+  const cap = accountCap(provider, overrides, memoryGiB);
+  const memory = accountMemory.get(provider);
+
+  if (!memory) return cap - existing.count;
+
+  if (existing.awakeGiB === null) return 0;
+
+  const free = Math.floor((memory.awakeGiB - existing.awakeGiB) / (memoryGiB ?? memory.defaultGiB));
+
+  return Math.max(0, Math.min(cap, free));
+}
+
+/** Whether an account caps the memory awake at once, so admission must read what is awake. */
+export const capsAwakeMemory = (provider: string) => accountMemory.has(provider);
 
 /** Which cohort kinds a run collects. */
 export function selectedCohorts(selection: readonly string[], bursts: readonly number[]) {

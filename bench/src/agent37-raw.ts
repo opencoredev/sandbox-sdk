@@ -4,13 +4,13 @@
  * floor is the same API without it.
  */
 import { z } from "zod";
-import { agent37Config, endpoint } from "./connections.js";
+import { agent37Config, credentialedEndpoint } from "./connections.js";
 import { agent37Instance, agent37InstanceList } from "./existence.js";
 import { rawOwnerLabel, rawReadyMs, rawRequestMs } from "./maritime-raw.js";
 
 /** The exec host, as the adapter resolves it: AGENT37_EXEC_URL, else Agent 37's own. */
 function execRoot() {
-  return endpoint(process.env.AGENT37_EXEC_URL ?? "https://sandbox.agent37.app");
+  return process.env.AGENT37_EXEC_URL ?? "https://sandbox.agent37.app";
 }
 
 /**
@@ -24,6 +24,8 @@ export async function agent37Call(
   // The same key and host the adapter resolves from the environment.
   const { apiKey, baseUrl } = agent37Config();
   const exec = init.plane === "exec";
+  // Refused before the key joins any header: a plain-HTTP override would send it unencrypted.
+  const root = credentialedEndpoint(exec ? execRoot() : baseUrl);
 
   const headers = new Headers(
     exec ? { "X-Agent37-Key": apiKey } : { Authorization: `Bearer ${apiKey}` },
@@ -31,7 +33,7 @@ export async function agent37Call(
 
   if (init.json !== undefined) headers.set("Content-Type", "application/json");
 
-  const response = await fetch(`${exec ? execRoot() : baseUrl}/v1${path}`, {
+  const response = await fetch(`${root}/v1${path}`, {
     method: init.method ?? "GET",
     headers,
     body: init.json === undefined ? undefined : JSON.stringify(init.json),

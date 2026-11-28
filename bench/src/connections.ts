@@ -611,6 +611,25 @@ export function endpoint(baseUrl: string): string {
   return baseUrl.replace(/\/+$/, "");
 }
 
+/**
+ * A base URL the bench may send a key to, without its trailing slashes: https, or plain HTTP only to
+ * a host that never resolves publicly (loopback and the reserved names of RFC 2606 and 6761), the
+ * exception the SDK's HTTP client makes. Anything else throws before any request is built.
+ */
+export function credentialedEndpoint(baseUrl: string): string {
+  const { protocol, hostname } = new URL(baseUrl);
+
+  const privateHost =
+    ["localhost", "127.0.0.1", "[::1]"].includes(hostname) ||
+    /\.(test|invalid|example|localhost)$/.test(hostname);
+
+  if (protocol === "https:" || (protocol === "http:" && privateHost)) return endpoint(baseUrl);
+
+  throw Object.assign(new Error("Base URL is not https; no credentials sent. Use an https URL"), {
+    code: "invalid_argument",
+  });
+}
+
 /** A connection's fingerprint: the first 16 hex characters of a SHA-256 over all of it. */
 export const fingerprintSchema = z.string().regex(/^[0-9a-f]{16}$/);
 

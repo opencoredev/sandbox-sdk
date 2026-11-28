@@ -251,7 +251,7 @@ describe("Agent 37 snapshots are stopped forks marked with their source", () => 
     created: Date.parse(save.startedAt) / 1000 + 5,
   });
 
-  it("finds the live fork of a source's journaled save by its marker", async () => {
+  it("finds the live fork a source's journaled save answered with", async () => {
     const p = provider();
 
     fakeApi({
@@ -266,9 +266,9 @@ describe("Agent 37 snapshots are stopped forks marked with their source", () => 
         }),
     });
 
-    expect(await snapshotsFromSource("agent37", p, "src", [], undefined, save)).toEqual([
-      { id: "s1" },
-    ]);
+    expect(
+      await snapshotsFromSource("agent37", p, "src", [], undefined, { ...save, snapshotId: "s1" }),
+    ).toEqual([{ id: "s1" }]);
   });
 
   it("deletes a snapshot only after a read shows its marker naming the source", async () => {
@@ -280,7 +280,10 @@ describe("Agent 37 snapshots are stopped forks marked with their source", () => 
       [`GET ${api}/instances/foreign`]: () => Response.json(forkOf("foreign", "stopped", "other")),
     });
 
-    const clean = await snapshotCleaner("agent37", p, "src", undefined, () => save);
+    const clean = await snapshotCleaner("agent37", p, "src", undefined, () => ({
+      ...save,
+      snapshotId: "snap",
+    }));
 
     await clean("snap");
     await expect(clean("foreign")).rejects.toThrow(/no deletion attempted/);

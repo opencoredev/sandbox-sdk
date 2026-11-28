@@ -16,6 +16,18 @@ export class UnverifiedOwnershipError extends Error {
   }
 }
 
+/**
+ * Providers whose sandboxes the bench deletes only when the run recorded their IDs from a create
+ * answer. Agent 37 copies an instance's name and metadata, the run's labels and the SDK's markers
+ * included, onto a bare native fork of it, so a listing or an ownership check by labels can match a
+ * clone the bench never made. One found by labels alone goes to cleanupReview, never deleted.
+ */
+export const answeredSandboxesOnly: ReadonlySet<string> = new Set(["agent37"]);
+
+/** The cleanupReview reason of a sandbox {@link answeredSandboxesOnly} keeps. */
+export const labelOnlyReason =
+  "Found by run labels alone, which a bare native fork inherits; the run recorded no create answer for it, so no deletion attempted";
+
 /** A Microsandbox DELETE was accepted, but an exact read still finds the sandbox; it stays journaled. */
 export class DeletionUnconfirmedError extends Error {
   constructor(readonly sandboxId: string) {

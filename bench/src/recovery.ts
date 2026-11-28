@@ -15,6 +15,8 @@ import {
   type CleanupReview,
   type CleanupRelease,
   type CleanupResolution,
+  answeredSandboxesOnly,
+  labelOnlyReason,
   snapshotProvenanceSchema,
 } from "./ownership.js";
 import { isAbsent, lookupSandbox, lookupSchema } from "./existence.js";
@@ -26,6 +28,8 @@ import {
   settleJournaledSnapshot,
   snapshotCleaner,
   snapshotsFromSource,
+  UnresolvedAgent37Save,
+  unresolvedForkReason,
 } from "./snapshots.js";
 import { isMissingFile } from "./files.js";
 import {
@@ -39,7 +43,7 @@ import {
   tierLabel,
 } from "./microsandbox.js";
 import { microsandboxTier } from "./providers.js";
-import { recordStop, stopJournalFile } from "./stops.js";
+import { recordGone, recordStop, stopJournalFile } from "./stops.js";
 import {
   ambiguousAllocations,
   journalAppSchema,
@@ -292,6 +296,21 @@ export async function reapRun(
     const errors: string[] = [];
     const deletionErrors = new Map<string, string>();
 
+    /**
+     * Agent 37 meters each instance, a snapshot fork included, until it is gone, so billing needs when:
+     * journaled (stops.jsonl) before the reap forgets the instance, and a fork names its source so
+     * billing counts it with no sample. A failed write keeps the instance journaled.
+     */
+    const journalGone = (id: string, snapshotOf?: string) =>
+      p.name === "agent37"
+        ? recordGone({
+            path: join(config.out, stopJournalFile),
+            provider: p.name,
+            sandboxId: id,
+            snapshotOf,
+          })
+        : Promise.resolve();
+
     const resolveAbsent = async (id: string) => {
       await deletions.wait(p.name, id, Math.min(config["timeout-ms"] / 2, 30_000));
       const evidence = await lookupSandbox(p.provider, id, config["timeout-ms"]);
@@ -304,6 +323,7 @@ export async function reapRun(
         return false;
       }
 
+      await journalGone(id);
       recordAbsentResolution(reviews, resolutions, p.name, id, evidence);
       deletionErrors.delete(id);
 
@@ -452,9 +472,16 @@ export async function reapRun(
       }
     };
 
+    // Agent 37: only IDs the run journaled from a create answer; a review alone is no such record.
+    const recorded = (id: string) =>
+      !answeredSandboxesOnly.has(p.name) ||
+      (journal?.resources ?? []).some(
+        (r) => r.provider === p.name && r.kind === "sandbox" && r.id === id,
+      );
+
     const candidates = new Set(
       [...(journal?.resources ?? []), ...reviews].flatMap((r) =>
-        r.provider === p.name && r.kind === "sandbox" ? [r.id] : [],
+        r.provider === p.name && r.kind === "sandbox" && recorded(r.id) ? [r.id] : [],
       ),
     );
 
@@ -478,6 +505,11 @@ export async function reapRun(
     try {
       for (const info of await deadline(config["timeout-ms"], () => p.provider.list(sweepLabels)))
         if (hasRunOwnership(info, config.run, tier)) {
+          if (!recorded(info.id)) {
+            review(p.name, info.id, "sandbox", labelOnlyReason);
+            continue;
+          }
+
           candidates.add(info.id);
           // A sandbox whose create response was lost joins its App's journal entry.
           reconciled = reconcileDiscovered(journaled, p.name, info) || reconciled;
@@ -692,6 +724,8 @@ export async function reapRun(
           (entry) => entry.provider === p.name && entry.kind === "sandbox" && entry.id === id,
         );
 
+        await journalGone(id);
+
         for (const entry of retired) await forget(entry);
       } catch (error) {
         if (error instanceof DeadlineError && (await resolveAbsent(id))) return;
@@ -839,13 +873,9 @@ export async function reapRun(
           if (p.name === "buddy" && snapshot.name !== undefined) item.name = snapshot.name;
 
           if (hadVerifiedDelete) item.deleteVerified = true;
-          const previousSave = entry.agent37Save;
 
-          // An Agent 37 fork found for its save is that save's, journaled with it before the delete.
-          if (p.name === "agent37" && entry.agent37Save) {
-            entry.agent37Save = { ...entry.agent37Save, snapshotId: snapshot.id };
-            item.agent37Save = entry.agent37Save;
-          }
+          // Agent 37: the snapshot keeps its save, which its delete checks.
+          if (entry.agent37Save) item.agent37Save = entry.agent37Save;
 
           const previousResources = journal ? [...journal.resources] : null;
           const previousSettled = journal ? [...journal.settledSnapshots] : null;
@@ -869,7 +899,6 @@ export async function reapRun(
             if (journal && previousResources) journal.resources = previousResources;
 
             if (journal && previousSettled) journal.settledSnapshots = previousSettled;
-            entry.agent37Save = previousSave;
             throw error;
           }
 
@@ -911,6 +940,7 @@ export async function reapRun(
             { deleteVerified: item.deleteVerified, onDeleteVerified: markItemDeleteVerified },
           );
 
+          await journalGone(item.id, entry.id);
           await forget(item);
 
           // The entries it replaced, such as a pending save under its name, leave no review behind.
@@ -925,6 +955,10 @@ export async function reapRun(
           entry.kind,
           sanitize(error instanceof Error ? error.message : "Snapshot recovery failed"),
         );
+
+        // An unresolved Agent 37 save's candidate forks, none of them deleted.
+        if (error instanceof UnresolvedAgent37Save)
+          for (const id of error.candidates) review(p.name, id, "snapshot", unresolvedForkReason);
       }
     }
 
@@ -1076,6 +1110,7 @@ export async function reapRun(
               onDeleteVerified: markCurrentDeleteVerified,
             },
           );
+          await journalGone(current.id, current.parent ?? undefined);
           await forget(current);
           // A re-keyed pending save may still be under review by its pending name.
           dropReviews(entry.id, "snapshot");

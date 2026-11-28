@@ -29,7 +29,13 @@ import {
   isMicrosandboxSnapshotId,
 } from "./microsandbox.js";
 import { microsandboxTier } from "./providers.js";
-import { buddyWorkspaceApi, connectionOf, endpoint, modalClientParams } from "./connections.js";
+import {
+  buddyWorkspaceApi,
+  connectionOf,
+  credentialedEndpoint,
+  endpoint,
+  modalClientParams,
+} from "./connections.js";
 import { deadline } from "./timing.js";
 import { snapshotProvenanceSchema, type SnapshotProvenance } from "./ownership.js";
 
@@ -216,13 +222,14 @@ function maritimeFetch(provider: Provider, path: string, init: RequestInit = {})
  */
 function agent37Fetch(provider: Provider, path: string, init: RequestInit = {}) {
   const { apiKey, baseUrl } = connectionOf(provider, "agent37");
+  const root = credentialedEndpoint(baseUrl);
   const headers = new Headers(init.headers);
 
   headers.set("Authorization", `Bearer ${apiKey}`);
 
   // Never follow a redirect: a DELETE would be replayed at another origin, and a read would answer
   // from somewhere other than the fingerprinted endpoint.
-  return fetch(`${baseUrl}/v1${path}`, { ...init, headers, redirect: "error" });
+  return fetch(`${root}/v1${path}`, { ...init, headers, redirect: "error" });
 }
 
 /** The name the adapter gives every fork it keeps as a snapshot (`snapshot()` in its provider.ts). */
@@ -233,7 +240,7 @@ const agent37ClockSkewMs = 60_000;
 
 /**
  * An Agent 37 save, journaled on its source just before the fork request: when it started, how long
- * it may take, and the fork's ID once the SDK answers with it or recovery finds it.
+ * it may take, and the fork's ID once the SDK answers with it.
  */
 export const agent37SaveSchema = z.object({
   startedAt: z.iso.datetime(),
@@ -243,21 +250,28 @@ export const agent37SaveSchema = z.object({
 
 export type Agent37Save = z.infer<typeof agent37SaveSchema>;
 
-/** How often discovery lists an unresolved save's fork before keeping it for review: a list can lag. */
-export const agent37Discovery = { reads: 4, pauseMs: 10_000 };
-
 /**
- * Whether an instance is the fork one journaled save made. A bare native fork of a snapshot inherits
- * its metadata, so the marker alone proves nothing: the instance must also carry the name the
- * adapter gives its forks, be created inside the save's window, and be the save's own fork once its
- * ID is known. No journaled save proves nothing either.
+ * A save whose fork ID was never answered: the instances that could be its fork, by marker, name
+ * and window. A bare native fork of a snapshot inherits its name and metadata, so none is adopted or
+ * deleted; the source stays journaled and each candidate goes to cleanupReview.
  */
-export function isAgent37Fork(
+export class UnresolvedAgent37Save extends Error {
+  constructor(readonly candidates: readonly string[]) {
+    super("Agent 37 save unresolved: its fork ID was never answered; nothing deleted");
+  }
+}
+
+/** The cleanupReview reason of each candidate an {@link UnresolvedAgent37Save} names. */
+export const unresolvedForkReason =
+  "May be the fork of a save whose answer was lost, or a bare native fork of a snapshot; no deletion attempted";
+
+/** Whether an instance carries the source's marker and the adapter's fork name, created in the save's window. */
+function fitsAgent37Save(
   instance: z.infer<typeof agent37Instance>,
   sourceId: string,
-  save: Agent37Save | undefined,
+  save: Agent37Save,
 ) {
-  if (save === undefined || instance.created == null) return false;
+  if (instance.created == null) return false;
   const created = instance.created * 1000;
   const start = Date.parse(save.startedAt);
 
@@ -266,8 +280,24 @@ export function isAgent37Fork(
     instance.name === agent37SnapshotName &&
     created >= start - agent37ClockSkewMs &&
     created <= start + save.timeoutMs &&
-    !agent37Ending.has(instance.status) &&
-    (save.snapshotId === undefined || instance.id === save.snapshotId)
+    !agent37Ending.has(instance.status)
+  );
+}
+
+/**
+ * Whether an instance is the fork one journaled save made: the fork ID the SDK answered with, and
+ * still the source's marker, the adapter's fork name and a `created` inside the save's window. A
+ * bare native fork inherits the name and metadata, so without the answered ID no instance is.
+ */
+export function isAgent37Fork(
+  instance: z.infer<typeof agent37Instance>,
+  sourceId: string,
+  save: Agent37Save | undefined,
+) {
+  return (
+    save !== undefined &&
+    save.snapshotId === instance.id &&
+    fitsAgent37Save(instance, sourceId, save)
   );
 }
 
@@ -303,9 +333,8 @@ async function readAgent37Snapshot(
 
 /**
  * The fork one journaled save of a source made, if it is still there ({@link isAgent37Fork}). Without
- * a journaled save the source has no fork of the run's. Two or more candidates are ambiguous and
- * throw, deleting none. A save whose fork ID is unknown and that no listing shows is reread up to
- * {@link agent37Discovery} times, then throws, so its journal entry stays for review.
+ * a journaled save the source has no fork of the run's. A save whose fork ID was never answered
+ * throws {@link UnresolvedAgent37Save} with the instances that could be its fork.
  */
 async function snapshotsFromAgent37Sandbox(
   provider: Provider,
@@ -314,35 +343,25 @@ async function snapshotsFromAgent37Sandbox(
   signal?: AbortSignal,
 ) {
   if (save === undefined) return [];
+  const response = await agent37Fetch(provider, "/instances", { signal });
 
-  for (let read = 1; ; read++) {
-    const response = await agent37Fetch(provider, "/instances", { signal });
-
-    if (!response.ok) {
-      await response.body?.cancel();
-      throw httpError("Agent 37 instance listing failed", response.status);
-    }
-
-    const forks = agent37InstanceList
-      .parse(await response.json())
-      .data.filter((instance) => isAgent37Fork(instance, sourceSandboxId, save));
-
-    if (forks.length > 1)
-      throw new Error("Several Agent 37 instances fit the journaled save; none deleted");
-
-    if (forks.length > 0 || save.snapshotId !== undefined)
-      return forks.map(
-        (instance): Pick<JournaledSnapshotEntry, "id" | "name"> => ({
-          id: instance.id,
-        }),
-      );
-
-    if (read >= agent37Discovery.reads)
-      throw new Error("Agent 37 save unresolved: no listing shows its fork; journal entry kept");
-
-    await new Promise((resolve) => setTimeout(resolve, agent37Discovery.pauseMs));
-    signal?.throwIfAborted();
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw httpError("Agent 37 instance listing failed", response.status);
   }
+
+  const listed = agent37InstanceList.parse(await response.json()).data;
+
+  if (save.snapshotId === undefined)
+    throw new UnresolvedAgent37Save(
+      listed
+        .filter((instance) => fitsAgent37Save(instance, sourceSandboxId, save))
+        .map((instance) => instance.id),
+    );
+
+  return listed
+    .filter((instance) => isAgent37Fork(instance, sourceSandboxId, save))
+    .map((instance): Pick<JournaledSnapshotEntry, "id" | "name"> => ({ id: instance.id }));
 }
 
 /**
