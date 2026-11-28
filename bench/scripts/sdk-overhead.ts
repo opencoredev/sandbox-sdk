@@ -27,6 +27,12 @@ import {
 } from "../src/microsandbox-raw.js";
 import { adapterSpec } from "../src/providers.js";
 import { buddyRun, buddyWrite, createRawBuddy } from "../src/buddy-raw.js";
+import {
+  agent37Run,
+  createRawAgent37,
+  namedCreateCleanup,
+  sweepListed,
+} from "../src/agent37-raw.js";
 
 type Sdk = typeof Core;
 
@@ -96,6 +102,8 @@ const nativePackages = {
   styne: null,
   // Direct HTTP too: the floor is fetch against Buddy's API, commands on its synchronous route.
   buddy: null,
+  // Direct HTTP: the floor is fetch against Agent 37's API, commands on its exec host.
+  agent37: null,
 } as const;
 
 /** A provider this script can measure. */
@@ -508,6 +516,22 @@ const providers = {
         exec: (command = "true") => buddyRun(id, command),
         write: (path, data) => buddyWrite(id, path, data),
       }),
+    };
+  },
+
+  async agent37() {
+    const m: typeof import("@opencoredev/sandbox-sdk/agent37") = await import(
+      moduleUrl("providers/agent37/index.js")
+    );
+
+    const template = templates.get("agent37");
+    const provider = m.agent37(template === undefined ? {} : { template });
+
+    // The adapter calls the REST API itself; the floor is the same API with plain fetch. The adapter
+    // moves files through exec, so the floor writes through exec too.
+    return {
+      provider,
+      floor: (id) => ({ exec: (command = "true") => agent37Run(id, command) }),
     };
   },
 } satisfies Record<ProviderName, () => Promise<Loaded>>;
@@ -1113,6 +1137,14 @@ async function rawCreate(name: ProviderName, admit: (box: NativeBox) => void): P
     // Admitted for use and cleanup only once its answer carries this create's own owner marker.
     return createRawBuddy({ labels: label, admit });
 
+  if (name === "agent37")
+    // Admitted for use and cleanup only once its answer carries this create's own owner marker.
+    return createRawAgent37({
+      template: templates.get(name) ?? "agent37-base",
+      labels: label,
+      admit,
+    });
+
   throw new Error(`Unknown provider ${name}`);
 }
 
@@ -1479,6 +1511,7 @@ async function measureProvider(name: string): Promise<ProviderReport> {
   }
 
   const nativeBoxes: NativeBox[] = [];
+  const namedByCreates = new Set<string>();
   let createMs = 0;
 
   // Adapters are plain objects whose methods close over their own state, so a copy
@@ -1505,7 +1538,28 @@ async function measureProvider(name: string): Promise<ProviderReport> {
 
       const ours = async () => {
         const start = performance.now();
-        const box = await sdk.createSandbox(tracked, { labels: label });
+        let box: Core.Sandbox;
+
+        try {
+          box = await sdk.createSandbox(tracked, { labels: label });
+        } catch (error) {
+          // Agent 37: the instance a failed create named may be one no listing shows, so it is
+          // destroyed by ID after the exact-read check, or counted as left over.
+          const named = namedCreateCleanup(
+            provider,
+            error instanceof sdk.SandboxError ? error : null,
+            label,
+          );
+
+          if (named !== undefined) {
+            report.sdkIds.push(named.id);
+            namedByCreates.add(named.id);
+            live.set(named.id, named.destroy);
+          }
+
+          throw error;
+        }
+
         const totalMs = performance.now() - start;
         report.sandboxesCreated++;
         report.sdkIds.push(box.id);
@@ -1582,7 +1636,11 @@ async function measureProvider(name: string): Promise<ProviderReport> {
     }
   }
 
-  report.leftover = await sweep(provider);
+  // A failed create's named instance whose delete failed is one the sweep's listing may not show.
+  const unlisted = [...namedByCreates].filter((id) => live.has(id)).length;
+  const swept = await sweep(provider);
+
+  report.leftover = swept === null ? null : swept + unlisted;
 
   try {
     report.nativeLeftover = (
@@ -1643,19 +1701,17 @@ async function measureProvider(name: string): Promise<ProviderReport> {
   return report;
 }
 
-// Destroys anything still labelled with this run and returns how many remain afterwards.
+// Destroys anything still labelled with this run and returns how many remain afterwards, giving the
+// list up to 60 s to drain. An Agent 37 instance agent37ReadRefusal keeps (or cannot read) is never
+// deleted, and counts as remaining once.
 async function sweep(provider: Provider): Promise<number | null> {
   try {
-    for (const info of await sdk.listSandboxes(provider, { labels: label }))
-      await provider.destroy(info.id).catch(() => {});
-
-    // Deletion is asynchronous on some providers, so give the list up to 60 s to drain.
-    for (let attempt = 0; ; attempt++) {
-      const left = (await sdk.listSandboxes(provider, { labels: label })).length;
-
-      if (left === 0 || attempt === 12) return left;
-      await new Promise((done) => setTimeout(done, 5000));
-    }
+    return await sweepListed({
+      provider,
+      list: () => sdk.listSandboxes(provider, { labels: label }),
+      labels: label,
+      pollMs: 5000,
+    });
   } catch {
     return null;
   }

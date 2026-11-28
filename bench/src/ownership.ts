@@ -2,9 +2,16 @@ import { z } from "zod";
 import { open, readFile, rm } from "node:fs/promises";
 import { isMissingFile, journalFiles } from "./files.js";
 import { dirname } from "node:path";
+import { SandboxError } from "@opencoredev/sandbox-sdk";
 import type { Provider, SandboxInfo } from "@opencoredev/sandbox-sdk/provider";
 import { deadline } from "./timing.js";
-import { adapterComputeTier, isAbsent, type LookupEvidence } from "./existence.js";
+import {
+  adapterComputeTier,
+  agent37DeleteRefusal,
+  agent37OwnershipLabels,
+  isAbsent,
+  type LookupEvidence,
+} from "./existence.js";
 import { tierLabel } from "./microsandbox.js";
 
 /** A Microsandbox tier whose sandboxes a run owns only with the matching tier label and compute type. */
@@ -15,6 +22,18 @@ export class UnverifiedOwnershipError extends Error {
     super("Resource ownership unverified; see cleanupReview");
   }
 }
+
+/**
+ * Providers whose sandboxes the bench deletes only when the run recorded their IDs from a create
+ * answer. Agent 37 copies an instance's name and metadata, the run's labels and the SDK's markers
+ * included, onto a bare native fork of it, so a listing or an ownership check by labels can match a
+ * clone the bench never made. One found by labels alone goes to cleanupReview, never deleted.
+ */
+export const answeredSandboxesOnly: ReadonlySet<string> = new Set(["agent37"]);
+
+/** The cleanupReview reason of a sandbox {@link answeredSandboxesOnly} keeps. */
+export const labelOnlyReason =
+  "Found by run labels alone, which a bare native fork inherits; the run recorded no create answer for it, so no deletion attempted";
 
 /** A Microsandbox DELETE was accepted, but an exact read still finds the sandbox; it stays journaled. */
 export class DeletionUnconfirmedError extends Error {
@@ -161,6 +180,41 @@ export function recordVerifiedRelease(
 }
 
 /**
+ * The sandbox a failed create named, for a provider {@link answeredSandboxesOnly} keeps. An Agent 37
+ * create can allocate and then fail before the SDK's stamp lands, which leaves an instance the SDK's
+ * listing hides, so only this ID finds it: it is recorded as answered and unconfirmed. Undefined for
+ * every other provider, and when the error names none.
+ */
+export function namedByFailedCreate(provider: string, failed: SandboxError | null) {
+  return answeredSandboxesOnly.has(provider) && failed?.provider === provider
+    ? failed.sandboxId
+    : undefined;
+}
+
+/**
+ * Deletes a sandbox by ID: one a sweep found by the run's labels, or one the run recorded
+ * (`answered`). An Agent 37 instance {@link agent37DeleteRefusal} keeps is never deleted: its
+ * refusal is the error.
+ */
+export async function destroyCheckedById(
+  provider: Provider,
+  id: string,
+  answered: boolean,
+  labels: Readonly<Record<string, string>>,
+) {
+  const refused = await agent37DeleteRefusal(provider, id, answered, labels);
+
+  if (refused !== undefined) throw new Error(refused);
+  await provider.destroy(id);
+}
+
+/** The labels every bench create sets for `run`, which {@link hasRunOwnership} checks. */
+export const runOwnershipLabels = (run: string) => ({
+  "sandbox-bench-run": run,
+  "sandbox-sdk": "1",
+});
+
+/**
  * The run's labels on a listed sandbox. With `tier` (a Microsandbox tier), its bench tier label must
  * name that tier too: a sandbox labelled for the other tier is never this tier's to delete.
  */
@@ -195,8 +249,19 @@ export async function verifyRunOwnership(
 
   for (;;) {
     try {
-      const matches = await deadline(Math.max(1, end - performance.now()), () =>
-        provider.list(visibilityBudgetMs ? {} : { "sandbox-bench-run": run, "sandbox-sdk": "1" }),
+      const matches = await deadline(
+        Math.max(1, end - performance.now()),
+        async (signal): Promise<Pick<SandboxInfo, "id" | "labels">[]> => {
+          if (provider.name !== "agent37")
+            return provider.list(
+              visibilityBudgetMs ? {} : { "sandbox-bench-run": run, "sandbox-sdk": "1" },
+            );
+
+          // Agent 37's listing hides an instance until the SDK's stamp lands; its exact read shows it.
+          const labels = await agent37OwnershipLabels(provider, id, signal);
+
+          return labels === undefined ? [] : [{ id, labels }];
+        },
       );
 
       const exact = matches.find((info) => info.id === id);

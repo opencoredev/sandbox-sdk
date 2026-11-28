@@ -4,7 +4,7 @@ import { createInterface } from "node:readline";
 import { join } from "node:path";
 import { z } from "zod";
 import { isMissingFile } from "../files.js";
-import { readStops, stopJournalFile } from "../stops.js";
+import { readSnapshotStops, readStops, stopJournalFile } from "../stops.js";
 import { ambiguousAllocations, journalAppSchema } from "../modal-apps.js";
 
 const sampleSchema = z.object({
@@ -14,7 +14,18 @@ const sampleSchema = z.object({
   startedAt: z.iso.datetime(),
   finishedAt: z.iso.datetime(),
   phases: z.record(z.string(), z.number()).optional(),
+  details: z.unknown().optional(),
 });
+
+/** A successful snapshot row's details: the ID its save answered with. */
+const snapshotDetails = z.object({ snapshotId: z.string().min(1) });
+
+/**
+ * Providers whose snapshots are instances of their own, metered on their own IDs (Agent 37's stopped
+ * forks): billing reads each one like a sandbox, from the snapshot rows, the journal and the stop
+ * journal, so a fork's disk is never missing from the run.
+ */
+const instanceSnapshots: ReadonlySet<string> = new Set(["agent37"]);
 
 const resourceSchema = z.object({ provider: z.string(), id: z.string(), kind: z.string() });
 
@@ -202,6 +213,21 @@ export async function readRun(
       (!value.confirmedStopAt || sample.finishedAt > value.confirmedStopAt)
     )
       value.confirmedStopAt = sample.finishedAt;
+    const saved = snapshotDetails.safeParse(sample.details);
+
+    if (
+      instanceSnapshots.has(sample.provider) &&
+      saved.success &&
+      (sample.scenario === "snapshot" || sample.scenario.endsWith("/snapshot"))
+    ) {
+      const fork = add(sample.provider, saved.data.snapshotId);
+      fork.scenarios.add(sample.scenario);
+
+      if (!fork.startedAt || sample.startedAt < fork.startedAt) fork.startedAt = sample.startedAt;
+
+      if (!fork.finishedAt || sample.finishedAt > fork.finishedAt)
+        fork.finishedAt = sample.finishedAt;
+    }
   }
 
   const journal = join(directory, "ownership.json");
@@ -210,7 +236,11 @@ export async function readRun(
     for await (const raw of jsonObjects(journal, "resources")) {
       const resource = resourceSchema.parse(raw);
 
-      if (resource.kind === "sandbox" || resource.kind === "snapshot-source")
+      if (
+        resource.kind === "sandbox" ||
+        resource.kind === "snapshot-source" ||
+        (resource.kind === "snapshot" && instanceSnapshots.has(resource.provider))
+      )
         add(resource.provider, resource.id);
     }
 
@@ -231,6 +261,9 @@ export async function readRun(
 
   // Deletions outside a timed destroy row (cleanup, recovery) journal their confirmed stops.
   const stops = await readStops(join(directory, stopJournalFile));
+
+  for (const fork of await readSnapshotStops(join(directory, stopJournalFile)))
+    if (instanceSnapshots.has(fork.provider)) add(fork.provider, fork.sandboxId);
 
   for (const value of owned.values()) {
     const at = stops.get(`${value.provider}/${value.id}`);

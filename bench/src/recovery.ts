@@ -15,12 +15,29 @@ import {
   type CleanupReview,
   type CleanupRelease,
   type CleanupResolution,
+  answeredSandboxesOnly,
+  labelOnlyReason,
+  runOwnershipLabels,
   snapshotProvenanceSchema,
 } from "./ownership.js";
-import { isAbsent, lookupSandbox, lookupSchema } from "./existence.js";
+import {
+  agent37DeleteRefusal,
+  agent37UnreadableReason,
+  isAbsent,
+  lookupSandbox,
+  lookupSchema,
+} from "./existence.js";
 import { connectionOf, fingerprintSchema, reapConnection } from "./connections.js";
 import { DeadlineError, DeletionWork, deadline } from "./timing.js";
-import { snapshotsFromSource, deleteProvenSnapshot, settleJournaledSnapshot } from "./snapshots.js";
+import {
+  agent37SaveSchema,
+  deleteProvenSnapshot,
+  settleJournaledSnapshot,
+  snapshotCleaner,
+  snapshotsFromSource,
+  UnresolvedAgent37Save,
+  unresolvedForkReason,
+} from "./snapshots.js";
 import { isMissingFile } from "./files.js";
 import {
   cleanService,
@@ -33,7 +50,7 @@ import {
   tierLabel,
 } from "./microsandbox.js";
 import { microsandboxTier } from "./providers.js";
-import { recordStop, stopJournalFile } from "./stops.js";
+import { recordGone, recordStop, stopJournalFile } from "./stops.js";
 import {
   ambiguousAllocations,
   journalAppSchema,
@@ -74,6 +91,8 @@ const resource = z.object({
   name: z.string().optional(),
   /** Set and persisted only after live metadata verified this exact snapshot before issuing DELETE. */
   deleteVerified: z.boolean().optional(),
+  /** An Agent 37 save of this source (or of this snapshot's): its window and, once known, its fork. */
+  agent37Save: agent37SaveSchema.optional(),
 });
 
 const settledSnapshotSchema = z.object({
@@ -284,6 +303,21 @@ export async function reapRun(
     const errors: string[] = [];
     const deletionErrors = new Map<string, string>();
 
+    /**
+     * Agent 37 meters each instance, a snapshot fork included, until it is gone, so billing needs when:
+     * journaled (stops.jsonl) before the reap forgets the instance, and a fork names its source so
+     * billing counts it with no sample. A failed write keeps the instance journaled.
+     */
+    const journalGone = (id: string, snapshotOf?: string) =>
+      p.name === "agent37"
+        ? recordGone({
+            path: join(config.out, stopJournalFile),
+            provider: p.name,
+            sandboxId: id,
+            snapshotOf,
+          })
+        : Promise.resolve();
+
     const resolveAbsent = async (id: string) => {
       await deletions.wait(p.name, id, Math.min(config["timeout-ms"] / 2, 30_000));
       const evidence = await lookupSandbox(p.provider, id, config["timeout-ms"]);
@@ -296,6 +330,7 @@ export async function reapRun(
         return false;
       }
 
+      await journalGone(id);
       recordAbsentResolution(reviews, resolutions, p.name, id, evidence);
       deletionErrors.delete(id);
 
@@ -444,9 +479,16 @@ export async function reapRun(
       }
     };
 
+    // Agent 37: only IDs the run journaled from a create answer; a review alone is no such record.
+    const recorded = (id: string) =>
+      !answeredSandboxesOnly.has(p.name) ||
+      (journal?.resources ?? []).some(
+        (r) => r.provider === p.name && r.kind === "sandbox" && r.id === id,
+      );
+
     const candidates = new Set(
       [...(journal?.resources ?? []), ...reviews].flatMap((r) =>
-        r.provider === p.name && r.kind === "sandbox" ? [r.id] : [],
+        r.provider === p.name && r.kind === "sandbox" && recorded(r.id) ? [r.id] : [],
       ),
     );
 
@@ -470,6 +512,11 @@ export async function reapRun(
     try {
       for (const info of await deadline(config["timeout-ms"], () => p.provider.list(sweepLabels)))
         if (hasRunOwnership(info, config.run, tier)) {
+          if (!recorded(info.id)) {
+            review(p.name, info.id, "sandbox", labelOnlyReason);
+            continue;
+          }
+
           candidates.add(info.id);
           // A sandbox whose create response was lost joins its App's journal entry.
           reconciled = reconcileDiscovered(journaled, p.name, info) || reconciled;
@@ -593,6 +640,17 @@ export async function reapRun(
         reviews.splice(reviews.indexOf(item), 1);
 
     const deleteCandidate = async (id: string) => {
+      // Agent 37: a native copy is never deleted, and one unreadable here is not deleted unchecked.
+      const refused = await deadline(config["timeout-ms"], () =>
+        agent37DeleteRefusal(p.provider, id, recorded(id), runOwnershipLabels(config.run)),
+      ).catch(() => agent37UnreadableReason);
+
+      if (refused !== undefined) {
+        review(p.name, id, "sandbox", refused);
+
+        return;
+      }
+
       if (!(await owned(id))) {
         if (!(await resolveAbsent(id)))
           review(
@@ -683,6 +741,8 @@ export async function reapRun(
         const retired = (journal?.resources ?? []).filter(
           (entry) => entry.provider === p.name && entry.kind === "sandbox" && entry.id === id,
         );
+
+        await journalGone(id);
 
         for (const entry of retired) await forget(entry);
       } catch (error) {
@@ -784,7 +844,7 @@ export async function reapRun(
         );
 
         for (const snapshot of await deadline(config["timeout-ms"], (signal) =>
-          snapshotsFromSource(p.name, p.provider, entry.id, journaled, signal),
+          snapshotsFromSource(p.name, p.provider, entry.id, journaled, signal, entry.agent37Save),
         )) {
           // Entries already journaled for this snapshot, such as a Maritime save still pending with its
           // idempotency key, or a capture of this source journaled by its name. Replace them with the
@@ -831,6 +891,9 @@ export async function reapRun(
           if (p.name === "buddy" && snapshot.name !== undefined) item.name = snapshot.name;
 
           if (hadVerifiedDelete) item.deleteVerified = true;
+
+          // Agent 37: the snapshot keeps its save, which its delete checks.
+          if (entry.agent37Save) item.agent37Save = entry.agent37Save;
 
           const previousResources = journal ? [...journal.resources] : null;
           const previousSettled = journal ? [...journal.settledSnapshots] : null;
@@ -881,12 +944,21 @@ export async function reapRun(
             proof,
             config.run,
             config["timeout-ms"],
-            undefined,
+            p.name === "agent37"
+              ? await snapshotCleaner(
+                  p.name,
+                  p.provider,
+                  entry.id,
+                  undefined,
+                  () => item.agent37Save,
+                )
+              : undefined,
             item.name,
             undefined,
             { deleteVerified: item.deleteVerified, onDeleteVerified: markItemDeleteVerified },
           );
 
+          await journalGone(item.id, entry.id);
           await forget(item);
 
           // The entries it replaced, such as a pending save under its name, leave no review behind.
@@ -901,6 +973,10 @@ export async function reapRun(
           entry.kind,
           sanitize(error instanceof Error ? error.message : "Snapshot recovery failed"),
         );
+
+        // An unresolved Agent 37 save's candidate forks, none of them deleted.
+        if (error instanceof UnresolvedAgent37Save)
+          for (const id of error.candidates) review(p.name, id, "snapshot", unresolvedForkReason);
       }
     }
 
@@ -1036,7 +1112,15 @@ export async function reapRun(
             current.snapshotProof,
             config.run,
             config["timeout-ms"],
-            undefined,
+            p.name === "agent37"
+              ? await snapshotCleaner(
+                  p.name,
+                  p.provider,
+                  current.parent ?? "",
+                  undefined,
+                  () => current.agent37Save,
+                )
+              : undefined,
             current.name,
             undefined,
             {
@@ -1044,6 +1128,7 @@ export async function reapRun(
               onDeleteVerified: markCurrentDeleteVerified,
             },
           );
+          await journalGone(current.id, current.parent ?? undefined);
           await forget(current);
           // A re-keyed pending save may still be under review by its pending name.
           dropReviews(entry.id, "snapshot");
@@ -1146,6 +1231,7 @@ export async function reapRun(
     for (const item of Array.from(reviews))
       if (item.provider === p.name && item.kind === "sandbox") await resolveAbsent(item.id);
     let count = 0;
+    let listedLeft = new Set<string>();
 
     try {
       await deadline(config["timeout-ms"], async (signal) => {
@@ -1161,6 +1247,7 @@ export async function reapRun(
           const left = [...listed.filter((s) => hasRunOwnership(s, config.run, tier)), ...pending];
 
           count = left.length;
+          listedLeft = new Set(left.map((s) => s.id));
 
           if (
             !count ||
@@ -1176,6 +1263,21 @@ export async function reapRun(
     } catch (error) {
       errors.push(sanitize(error instanceof Error ? error.message : "Final list failed"));
     }
+
+    // Agent 37's listing hides an instance whose SDK stamp never landed, so every journaled or
+    // reviewed ID it did not show is read by its exact ID: one still there, or unreadable, is a
+    // leftover too.
+    if (answeredSandboxesOnly.has(p.name))
+      for (const id of new Set(
+        [...(journal?.resources ?? []), ...reviews].flatMap((r) =>
+          r.provider === p.name &&
+          (r.kind === "sandbox" || r.kind === "snapshot-source") &&
+          !listedLeft.has(r.id)
+            ? [r.id]
+            : [],
+        ),
+      ))
+        if (!isAbsent(await lookupSandbox(p.provider, id, config["timeout-ms"]))) count++;
 
     // A sleeping machine whose labels are only in its guest is invisible to list(), and reading
     // it would wake it, billed, whoever owns it. It may be this run's, so it is never counted as

@@ -2,6 +2,12 @@ import { z } from "zod";
 import type { DaytonaNative } from "@opencoredev/sandbox-sdk/daytona";
 import type { Provider } from "@opencoredev/sandbox-sdk/provider";
 import {
+  agent37Ending,
+  agent37ErrorCode,
+  agent37Instance,
+  agent37InstanceList,
+  agent37Refusal,
+  agent37SnapshotLabel,
   buddyErrors,
   daytonaClient,
   e2bConnection,
@@ -24,7 +30,13 @@ import {
   isMicrosandboxSnapshotId,
 } from "./microsandbox.js";
 import { microsandboxTier } from "./providers.js";
-import { buddyWorkspaceApi, connectionOf, endpoint, modalClientParams } from "./connections.js";
+import {
+  buddyWorkspaceApi,
+  connectionOf,
+  credentialedEndpoint,
+  endpoint,
+  modalClientParams,
+} from "./connections.js";
 import { deadline } from "./timing.js";
 import { snapshotProvenanceSchema, type SnapshotProvenance } from "./ownership.js";
 
@@ -203,6 +215,161 @@ function maritimeFetch(provider: Provider, path: string, init: RequestInit = {})
   // Never follow a redirect: a write would be replayed as another request, and a read would
   // answer from somewhere other than the fingerprinted endpoint.
   return fetch(`${baseUrl}/v1${path}`, { ...init, headers, redirect: "error" });
+}
+
+/**
+ * Agent 37's control plane through the adapter instance's connection. An adapter snapshot is an
+ * instance (a stopped fork), so every snapshot call is an instance call.
+ */
+function agent37Fetch(provider: Provider, path: string, init: RequestInit = {}) {
+  const { apiKey, baseUrl } = connectionOf(provider, "agent37");
+  const root = credentialedEndpoint(baseUrl);
+  const headers = new Headers(init.headers);
+
+  headers.set("Authorization", `Bearer ${apiKey}`);
+
+  // Never follow a redirect: a DELETE would be replayed at another origin, and a read would answer
+  // from somewhere other than the fingerprinted endpoint.
+  return fetch(`${root}/v1${path}`, { ...init, headers, redirect: "error" });
+}
+
+/** The name the adapter gives every fork it keeps as a snapshot (`snapshot()` in its provider.ts). */
+const agent37SnapshotName = "sandbox-sdk-snapshot";
+
+/** How much earlier than its journaled save an Agent 37 fork may read as created: clock skew. */
+const agent37ClockSkewMs = 60_000;
+
+/**
+ * An Agent 37 save, journaled on its source just before the fork request: when it started, how long
+ * it may take, and the fork's ID once the SDK answers with it.
+ */
+export const agent37SaveSchema = z.object({
+  startedAt: z.iso.datetime(),
+  timeoutMs: z.number().int().positive(),
+  snapshotId: z.string().min(1).optional(),
+});
+
+export type Agent37Save = z.infer<typeof agent37SaveSchema>;
+
+/**
+ * A save whose fork ID was never answered: the instances that could be its fork, by marker, name
+ * and window. A bare native fork of a snapshot inherits its name and metadata, so none is adopted or
+ * deleted; the source stays journaled and each candidate goes to cleanupReview.
+ */
+export class UnresolvedAgent37Save extends Error {
+  constructor(readonly candidates: readonly string[]) {
+    super("Agent 37 save unresolved: its fork ID was never answered; nothing deleted");
+  }
+}
+
+/** The cleanupReview reason of each candidate an {@link UnresolvedAgent37Save} names. */
+export const unresolvedForkReason =
+  "May be the fork of a save whose answer was lost, or a bare native fork of a snapshot; no deletion attempted";
+
+/**
+ * Whether an instance carries the source's marker and the adapter's fork name, created in the save's
+ * window: from a minute before its start to `latest` (epoch ms), by default the save's timeout.
+ */
+function fitsAgent37Save(
+  instance: z.infer<typeof agent37Instance>,
+  sourceId: string,
+  save: Agent37Save,
+  latest = Date.parse(save.startedAt) + save.timeoutMs,
+) {
+  if (instance.created == null) return false;
+  const created = instance.created * 1000;
+
+  return (
+    instance.metadata?.[agent37SnapshotLabel] === sourceId &&
+    instance.name === agent37SnapshotName &&
+    created >= Date.parse(save.startedAt) - agent37ClockSkewMs &&
+    created <= latest &&
+    !agent37Ending.has(instance.status)
+  );
+}
+
+/**
+ * Whether an instance is the fork one journaled save made: the fork ID the SDK answered with, and
+ * still the source's marker, the adapter's fork name and a `created` no earlier than the save's
+ * start. The answered ID may come after the save's timeout (`snapshot()` keeps retrying a capacity
+ * refusal past it), so the timeout does not bound it. A bare native fork inherits the name and
+ * metadata, so without the answered ID no instance is, and never one whose SDK stamp names another
+ * instance ({@link agent37Refusal}).
+ */
+export function isAgent37Fork(
+  instance: z.infer<typeof agent37Instance>,
+  sourceId: string,
+  save: Agent37Save | undefined,
+) {
+  return (
+    save !== undefined &&
+    save.snapshotId === instance.id &&
+    agent37Refusal(instance, true) === undefined &&
+    fitsAgent37Save(instance, sourceId, save, Infinity)
+  );
+}
+
+/**
+ * One instance as a snapshot: `absent` only on Agent 37's own `404 not_found` or a delete already
+ * accepted; otherwise the instance as read.
+ */
+async function readAgent37Snapshot(
+  provider: Provider,
+  id: string,
+  signal?: AbortSignal,
+): Promise<{ kind: "absent" } | { kind: "instance"; instance: z.infer<typeof agent37Instance> }> {
+  const response = await agent37Fetch(provider, `/instances/${encodeURIComponent(id)}`, { signal });
+
+  if (response.status === 404) {
+    if ((await agent37ErrorCode(response)) === "not_found") return { kind: "absent" };
+    throw new Error("Agent 37 snapshot read answered an unknown 404");
+  }
+
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw httpError("Snapshot metadata unavailable", response.status);
+  }
+
+  const instance = agent37Instance.parse(await response.json());
+
+  if (instance.id !== id) throw new Error("Snapshot metadata ID mismatch");
+
+  if (agent37Ending.has(instance.status)) return { kind: "absent" };
+
+  return { kind: "instance", instance };
+}
+
+/**
+ * The fork one journaled save of a source made, if it is still there ({@link isAgent37Fork}). Without
+ * a journaled save the source has no fork of the run's. A save whose fork ID was never answered
+ * throws {@link UnresolvedAgent37Save} with the instances that could be its fork.
+ */
+async function snapshotsFromAgent37Sandbox(
+  provider: Provider,
+  sourceSandboxId: string,
+  save: Agent37Save | undefined,
+  signal?: AbortSignal,
+) {
+  if (save === undefined) return [];
+  const response = await agent37Fetch(provider, "/instances", { signal });
+
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw httpError("Agent 37 instance listing failed", response.status);
+  }
+
+  const listed = agent37InstanceList.parse(await response.json()).data;
+
+  if (save.snapshotId === undefined)
+    throw new UnresolvedAgent37Save(
+      listed
+        .filter((instance) => fitsAgent37Save(instance, sourceSandboxId, save))
+        .map((instance) => instance.id),
+    );
+
+  return listed
+    .filter((instance) => isAgent37Fork(instance, sourceSandboxId, save))
+    .map((instance): Pick<JournaledSnapshotEntry, "id" | "name"> => ({ id: instance.id }));
 }
 
 /**
@@ -846,6 +1013,7 @@ export async function snapshotCleaner(
   provider: Provider,
   sandboxId: string,
   expectedName?: string,
+  agent37Save?: () => Agent37Save | undefined,
 ): Promise<SnapshotDelete> {
   if (name === "instabox") {
     // A fresh request: cleanup can run after the source machine is gone.
@@ -914,6 +1082,31 @@ export async function snapshotCleaner(
       }
 
       throw httpError("Maritime snapshot delete failed", response.status);
+    };
+  }
+
+  if (name === "agent37") {
+    // An instance delete, also after the source is gone: it ends the snapshot's disk billing. It is
+    // sent only for the fork the source's journaled save made, read just before the DELETE
+    // ({@link isAgent37Fork}), so no other instance is ever deleted as a snapshot.
+    return async (id, signal) => {
+      const read = await readAgent37Snapshot(provider, id, signal);
+
+      if (read.kind === "absent") return;
+
+      if (!isAgent37Fork(read.instance, sandboxId, agent37Save?.()))
+        throw new Error("Instance is not this source's journaled snapshot; no deletion attempted");
+
+      const response = await agent37Fetch(provider, `/instances/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+        signal,
+      });
+
+      if (response.status === 404 && (await agent37ErrorCode(response)) === "not_found") return;
+
+      await response.body?.cancel().catch(() => {});
+
+      if (!response.ok) throw httpError("Agent 37 snapshot delete failed", response.status);
     };
   }
 
@@ -1319,6 +1512,7 @@ export async function snapshotsFromSource(
   sourceSandboxId: string,
   journaled: ReadonlySet<string> | readonly JournaledSnapshotEntry[] = [],
   signal?: AbortSignal,
+  agent37Save?: Agent37Save,
 ) {
   const entries = entriesOf(journaled);
   const ids: ReadonlySet<string> = new Set(entries.map((entry) => entry.id));
@@ -1327,6 +1521,10 @@ export async function snapshotsFromSource(
     return snapshotsFromBuddySandbox(provider, sourceSandboxId, entries, signal);
 
   if (name === "styne") return snapshotsFromStyneSandbox(provider, sourceSandboxId, ids);
+
+  // Agent 37: only the fork the source's journaled save made.
+  if (name === "agent37")
+    return snapshotsFromAgent37Sandbox(provider, sourceSandboxId, agent37Save, signal);
 
   if (name === "maritime") return snapshotsFromMaritimeSandbox(provider, sourceSandboxId, ids);
 
@@ -1626,6 +1824,19 @@ export async function inspectSnapshot(
         break;
       }
 
+      case "agent37": {
+        const read = await readAgent37Snapshot(provider, id, signal);
+
+        if (read.kind === "absent") return { exists: false };
+        const source = z.string().min(1).safeParse(read.instance.metadata?.[agent37SnapshotLabel]);
+
+        // Only the adapter's snapshot marker names a snapshot's source; the cleaner proves the rest.
+        if (!source.success)
+          throw new Error("Snapshot source metadata unavailable; no deletion attempted");
+
+        return { exists: true, sourceId: source.data };
+      }
+
       case "maritime": {
         const response = await maritimeFetch(provider, `/snapshots/${encodeURIComponent(id)}`);
 
@@ -1757,6 +1968,7 @@ export async function inspectSnapshot(
     return { exists: true, sourceId: parent };
   } catch (error) {
     if (
+      name !== "agent37" &&
       name !== "maritime" &&
       name !== "styne" &&
       name !== "buddy" &&

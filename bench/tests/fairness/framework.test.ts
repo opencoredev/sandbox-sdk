@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
+import { SandboxError } from "@opencoredev/sandbox-sdk";
 import { exitCodeOf, parseCli } from "../../src/fairness/cli.js";
 import {
   CheckStop,
@@ -401,6 +402,121 @@ describe("runCheck", () => {
     );
 
     expect(asideLogs).toHaveLength(1);
+  });
+});
+
+describe("an Agent 37 create that failed naming its sandbox", () => {
+  /**
+   * One attempt on agent37 whose only create fails after allocating `named-1`, which no listing
+   * shows. `deletes`: the exact-read delete by ID succeeds; `absent`: an exact lookup reads it gone;
+   * `goneLater`: only lookups after the first read it gone; `swept`: the first sweep lists it and
+   * its delete there succeeds, unless `sweepFails`.
+   */
+  async function attempt(input: {
+    readonly deletes: boolean;
+    readonly absent?: boolean;
+    readonly goneLater?: boolean;
+    readonly swept?: boolean;
+    readonly sweepFails?: boolean;
+  }) {
+    const out = await outDir();
+    const byId: [string, boolean][] = [];
+    let listings = 0;
+    let lookups = 0;
+
+    const session: Session = {
+      create: async () => {
+        throw new SandboxError("mark unconfirmed", {
+          code: "outcome_unknown",
+          provider: "agent37",
+          sandboxId: "named-1",
+        });
+      },
+      leftovers: async () => (input.swept && listings++ === 0 ? ["named-1"] : []),
+      destroyById: async (id, answered) => {
+        byId.push([id, answered]);
+
+        if (answered ? !input.deletes : input.sweepFails) throw new Error("not this run's");
+      },
+      lookupById: async () => ({
+        result: input.absent || (input.goneLater && lookups++ > 0) ? "not-found" : "present",
+        checkedAt: new Date().toISOString(),
+        method: "fake",
+      }),
+    };
+
+    const outcome = await runCheck(
+      check(),
+      [providerSetup("agent37")],
+      { runId: "r1", out, concurrency: 1 },
+      dependencies(async () => ({ kind: "ready", session })),
+    );
+
+    return { byId, outcome, entry: outcome.report.providers[0] };
+  }
+
+  it("deletes it by its ID, as answered", async () => {
+    const { byId, entry, outcome } = await attempt({ deletes: true });
+
+    expect(byId).toEqual([["named-1", true]]);
+    expect(entry).toMatchObject({ destroyed: true });
+    expect(outcome.cleanupProblems).toEqual([]);
+  });
+
+  it("reports one it could not delete and no exact lookup found gone, never destroyed", async () => {
+    const { entry, outcome } = await attempt({ deletes: false });
+
+    expect(entry).toMatchObject({ destroyed: false });
+    expect(outcome.cleanupProblems).toEqual([
+      expect.objectContaining({
+        error: expect.stringContaining("named-1, named by a failed create"),
+      }),
+    ]);
+  });
+
+  it("settles one whose delete failed once an exact lookup reads it gone", async () => {
+    const { entry } = await attempt({ deletes: false, absent: true });
+
+    expect(entry).toMatchObject({ destroyed: true });
+  });
+
+  it("settles one whose delete by ID failed once a sweep deletes it", async () => {
+    const { byId, entry, outcome } = await attempt({ deletes: false, swept: true });
+
+    expect(byId).toContainEqual(["named-1", false]);
+    expect(outcome.cleanupProblems).toEqual([]);
+    expect(entry).toMatchObject({ destroyed: true });
+  });
+
+  it("settles one a stale listing sent through a failed sweep delete once a lookup reads it gone", async () => {
+    const { byId, entry, outcome } = await attempt({
+      deletes: false,
+      swept: true,
+      sweepFails: true,
+      goneLater: true,
+    });
+
+    expect(byId).toContainEqual(["named-1", false]);
+    expect(outcome.cleanupProblems).toEqual([]);
+    expect(entry).toMatchObject({ destroyed: true });
+  });
+
+  it("reports a named one a sweep also failed to delete once, by its ID, while it is still there", async () => {
+    const { entry, outcome } = await attempt({ deletes: false, swept: true, sweepFails: true });
+
+    expect(entry).toMatchObject({ destroyed: false });
+    expect(outcome.cleanupProblems).toHaveLength(1);
+    expect(outcome.cleanupProblems[0]?.error.match(/named-1/g)).toHaveLength(1);
+    expect(outcome.cleanupProblems[0]?.error).toMatch(
+      /^named-1, named by a failed create, .*; a sweep could not destroy it/,
+    );
+  });
+
+  it("settles one still there after its failed delete once a lookup after the sweeps reads it gone", async () => {
+    const { entry, outcome } = await attempt({ deletes: false, goneLater: true });
+
+    expect(outcome.cleanupProblems).toEqual([]);
+    expect(entry).toMatchObject({ destroyed: true });
   });
 });
 

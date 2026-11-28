@@ -157,6 +157,48 @@ describe("a create that rejected", () => {
     expect(summary).toMatchObject({ destroyed: true });
   });
 
+  it("destroys by ID the Agent 37 sandbox a failed create named, which no listing shows", async () => {
+    const named: [string, boolean][] = [];
+
+    const run = async (destroyOk: boolean) => {
+      const out = await temporary();
+
+      const { cleanupProblems } = await runSustained([providerSetup("agent37")], plan(out), {
+        ...quiet,
+        open: opening({
+          create: async () => {
+            throw new SandboxError("stamp unverified", {
+              code: "outcome_unknown",
+              provider: "agent37",
+              sandboxId: "named-1",
+            });
+          },
+          leftovers: async () => [],
+          destroyById: async (id, answered) => {
+            named.push([id, answered]);
+
+            if (!destroyOk) throw new Error("delete refused");
+          },
+        }),
+      });
+
+      return { cleanupProblems, summary: await summary(out, "agent37") };
+    };
+
+    const cleaned = await run(true);
+
+    expect(named).toEqual([["named-1", true]]);
+    expect(cleaned.cleanupProblems).toEqual([]);
+    expect(cleaned.summary).toMatchObject({ destroyed: true });
+
+    const kept = await run(false);
+
+    expect(kept.summary).toMatchObject({ destroyed: false });
+    expect(kept.cleanupProblems).toEqual([
+      { provider: "agent37", error: expect.stringContaining("named-1 did not destroy") },
+    ]);
+  });
+
   it("keeps a confirmed refusal with an empty sweep clean, except on Modal", async () => {
     const refusal = () => new SandboxError("Over quota", { code: "quota" });
     const refused = await rejectedCreate({ provider: "styne", cause: refusal() });

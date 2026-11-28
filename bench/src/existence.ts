@@ -17,6 +17,7 @@ import { archilControlUrl, archilSandboxBody } from "./archil.js";
 import {
   buddyWorkspaceApi,
   connectionOf,
+  credentialedEndpoint,
   endpoint,
   modalClientParams,
   type ModalClientParams,
@@ -454,6 +455,210 @@ export const styneEnded: ReadonlySet<string> = new Set([
   "agent_exit",
 ]);
 
+/**
+ * The fields of an Agent 37 instance object (`GET /v1/instances/{id}`, and each entry of
+ * `GET /v1/instances`) the bench reads: its ID, status, metadata, name and `created` (epoch seconds).
+ */
+export const agent37Instance = z.object({
+  id: z.string(),
+  status: z.string(),
+  metadata: z.record(z.string(), z.unknown()).nullish(),
+  name: z.string().nullish(),
+  created: z.number().nullish(),
+  resources: z.object({ memory: z.number().nonnegative() }).nullish(),
+});
+
+/** Agent 37's instance list: `{ data: [...] }`, the whole workspace in one page. */
+export const agent37InstanceList = z.object({ data: z.array(agent37Instance) });
+
+/** Agent 37 statuses of an instance whose delete was accepted: going or gone. */
+export const agent37Ending: ReadonlySet<string> = new Set(["deleting", "deleted"]);
+
+/** Agent 37 statuses whose memory its workspace limit never counts: asleep, stopped, failed or gone. */
+const agent37Asleep: ReadonlySet<string> = new Set(["sleeping", "stopped", "failed", "deleted"]);
+
+/**
+ * The memory, in GB, of every instance awake in the adapter instance's Agent 37 workspace (one
+ * `GET /v1/instances`): what its memory limit counts, whoever made them. An awake instance with no
+ * readable size makes the total unknown and throws.
+ */
+export async function agent37AwakeMemoryGiB(provider: Provider, signal?: AbortSignal) {
+  const { apiKey, baseUrl } = connectionOf(provider, "agent37");
+  const root = credentialedEndpoint(baseUrl);
+
+  const response = await fetch(`${root}/v1/instances`, {
+    headers: { Authorization: `Bearer ${apiKey}` },
+    redirect: "error",
+    signal,
+  });
+
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw Object.assign(new Error("Agent 37 instance listing failed"), { status: response.status });
+  }
+
+  let total = 0;
+
+  for (const instance of agent37InstanceList.parse(await response.json()).data) {
+    if (agent37Asleep.has(instance.status)) continue;
+
+    if (!instance.resources) throw new Error("An awake Agent 37 instance has no readable memory");
+    total += instance.resources.memory;
+  }
+
+  return total;
+}
+
+/**
+ * The metadata entry the Agent 37 adapter stamps every instance it makes with: that instance's own ID
+ * (`idLabel` in its api.ts). A native copy inherits its source's metadata, this stamp included.
+ */
+export const agent37IdLabel = "sandbox_sdk_id";
+
+/** The metadata entry naming the one adapter `create()` call that made an instance (`allocLabel` in its api.ts). */
+const agent37AllocLabel = "sandbox_sdk_alloc";
+
+/**
+ * Why the bench must not delete this Agent 37 instance, or undefined when it may. A stamp naming
+ * another instance marks a native copy, which carries every label its source has, so it is never
+ * deleted. An instance the run only found by its labels, not `answered` by a create the run
+ * journaled, must also carry its own ID as its stamp.
+ */
+export function agent37Refusal(instance: z.infer<typeof agent37Instance>, answered: boolean) {
+  const stamp = instance.metadata?.[agent37IdLabel];
+
+  if (stamp !== undefined && stamp !== null && stamp !== instance.id)
+    return `A native copy of another instance (its ${agent37IdLabel} is not its own ID); no deletion attempted`;
+
+  if (!answered && stamp !== instance.id)
+    return `Found by its labels without its own ID as ${agent37IdLabel}; no deletion attempted`;
+
+  return undefined;
+}
+
+/**
+ * {@link agent37Refusal}, and then why an instance is not the run's own to delete: its metadata
+ * lacks one of `labels` (the run's, as its creates set them), or the adapter's allocation marker
+ * that every create of its writes. A create error names the instance involved, not always one the
+ * call made, so a named ID proves nothing until this read shows both.
+ */
+export function agent37RunRefusal(
+  instance: z.infer<typeof agent37Instance>,
+  answered: boolean,
+  labels: Readonly<Record<string, string>>,
+) {
+  const refused = agent37Refusal(instance, answered);
+
+  if (refused !== undefined) return refused;
+  const metadata = instance.metadata ?? {};
+
+  if (Object.entries(labels).some(([key, value]) => metadata[key] !== value))
+    return "Does not carry this run's labels; no deletion attempted";
+
+  if (!z.string().min(1).safeParse(metadata[agent37AllocLabel]).success)
+    return "Carries no allocation marker of the adapter's create; no deletion attempted";
+
+  return undefined;
+}
+
+/** The refusal of an Agent 37 delete whose read before it failed: nothing is deleted unchecked. */
+export const agent37UnreadableReason =
+  "Agent 37 instance unreadable before its delete; no deletion attempted";
+
+/**
+ * One Agent 37 instance read natively by its exact ID through the adapter instance's connection (one
+ * GET, which never wakes it); undefined on Agent 37's own `404 not_found`. Any other failed read
+ * throws.
+ */
+async function readAgent37Instance(provider: Provider, id: string, signal?: AbortSignal) {
+  const { apiKey, baseUrl } = connectionOf(provider, "agent37");
+
+  const response = await fetch(
+    `${credentialedEndpoint(baseUrl)}/v1/instances/${encodeURIComponent(id)}`,
+    { headers: { Authorization: `Bearer ${apiKey}` }, redirect: "error", signal },
+  );
+
+  if (response.status === 404 && (await agent37ErrorCode(response)) === "not_found")
+    return undefined;
+
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    throw Object.assign(new Error("Agent 37 instance read failed"), { status: response.status });
+  }
+
+  const instance = agent37Instance.parse(await response.json());
+
+  if (instance.id !== id) throw new Error("Agent 37 instance read answered another ID");
+
+  return instance;
+}
+
+/**
+ * {@link agent37RunRefusal} for `id`, read just before its delete (one GET, which never wakes it),
+ * against the run's `labels`. Undefined for any other provider and for an instance already gone; a
+ * failed read throws, so no delete goes out unchecked.
+ */
+export async function agent37DeleteRefusal(
+  provider: Provider,
+  id: string,
+  answered: boolean,
+  labels: Readonly<Record<string, string>>,
+  signal?: AbortSignal,
+) {
+  if (provider.name !== "agent37") return undefined;
+  const instance = await readAgent37Instance(provider, id, signal);
+
+  return instance === undefined ? undefined : agent37RunRefusal(instance, answered, labels);
+}
+
+/**
+ * The labels an Agent 37 instance's ownership is proven by, from a native read of its exact ID. The
+ * SDK's listing hides an instance until its stamp lands, after setup, so a create that failed after
+ * allocating leaves one only this read shows. Undefined when the instance is gone or going, is a
+ * snapshot fork, carries no adapter allocation marker, or is a native copy ({@link agent37Refusal});
+ * otherwise its string metadata, for the run's labels to be checked against.
+ */
+export async function agent37OwnershipLabels(
+  provider: Provider,
+  id: string,
+  signal?: AbortSignal,
+): Promise<Record<string, string> | undefined> {
+  const instance = await readAgent37Instance(provider, id, signal);
+  const metadata = instance?.metadata ?? {};
+
+  if (
+    instance === undefined ||
+    agent37Ending.has(instance.status) ||
+    metadata[agent37SnapshotLabel] !== undefined ||
+    !z.string().min(1).safeParse(metadata[agent37AllocLabel]).success ||
+    agent37Refusal(instance, true) !== undefined
+  )
+    return undefined;
+
+  return Object.fromEntries(
+    Object.entries(metadata).flatMap(([key, value]) => {
+      const label = z.string().safeParse(value);
+
+      return label.success ? [[key, label.data]] : [];
+    }),
+  );
+}
+
+/**
+ * The metadata entry the Agent 37 adapter marks its snapshots with (`snapshotLabel` in its api.ts):
+ * a stopped fork whose value is the ID of the sandbox it was taken from.
+ */
+export const agent37SnapshotLabel = "sandbox_sdk_snapshot";
+
+/** Agent 37's error code in a failed answer (`{ error: { code } }`), or undefined when it has none. */
+export async function agent37ErrorCode(response: Response): Promise<string | undefined> {
+  const body = z
+    .object({ error: z.object({ code: z.string() }) })
+    .safeParse(await response.json().catch(() => null));
+
+  return body.success ? body.data.error.code : undefined;
+}
+
 /** Buddy's error answer: `{ errors: [{ message }] }`. */
 export const buddyErrors = z.object({ errors: z.array(z.object({ message: z.string() })).min(1) });
 
@@ -653,6 +858,39 @@ export async function lookupSandbox(
           const body = styneSandbox.parse(await response.json());
 
           return { sandboxId: body.sandboxID, state: body.state };
+        }
+
+        case "agent37": {
+          // GET only: it never wakes a sleeping instance. On this adapter instance's key and host; a
+          // redirect would answer from somewhere other than the fingerprinted endpoint.
+          const { apiKey, baseUrl } = connectionOf(provider, "agent37");
+
+          const root = credentialedEndpoint(baseUrl);
+
+          const response = await fetch(`${root}/v1/instances/${encodeURIComponent(id)}`, {
+            headers: { Authorization: `Bearer ${apiKey}` },
+            redirect: "error",
+            signal,
+          });
+
+          // Only Agent 37's own `404 not_found` is absence; any other 404 stays unavailable.
+          if (response.status === 404) {
+            const code = await agent37ErrorCode(response);
+
+            throw Object.assign(new Error("Native lookup failed"), {
+              status: code === "not_found" ? 404 : 502,
+            });
+          }
+
+          if (!response.ok) {
+            await response.body?.cancel();
+            throw Object.assign(new Error("Native lookup failed"), { status: response.status });
+          }
+
+          // `deleting` stays present until it reads `deleted` or 404.
+          const instance = agent37Instance.parse(await response.json());
+
+          return { id: instance.id, status: instance.status };
         }
 
         case "maritime": {

@@ -1,4 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { SandboxError } from "@opencoredev/sandbox-sdk";
+import { memory } from "@opencoredev/sandbox-sdk/memory";
 import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { runAttempt, type AttemptPlan } from "../../src/realistic/attempt.js";
@@ -43,6 +45,42 @@ const environment = (signal = new AbortController().signal) => ({
   blobs: fixture.blobs,
   prepare: { cacheBaseUrl: fixture.cacheBaseUrl },
   attribution: "per-sandbox" as const,
+});
+
+describe("a create that failed naming its sandbox", () => {
+  /** A provider named `name` whose create fails after allocating, naming the sandbox it made. */
+  const failing = (name: string) => ({
+    ...memory(),
+    name,
+    async create() {
+      throw new SandboxError("stamp unverified", {
+        code: "outcome_unknown",
+        provider: name,
+        sandboxId: "named-1",
+      });
+    },
+  });
+
+  it("keeps an Agent 37 sandbox recorded and unconfirmed, for cleanup by its ID", async () => {
+    const { record } = await runAttempt(
+      plan({ provider: { name: "agent37", provider: failing("agent37") } }),
+      environment(),
+    );
+
+    expect(record.completion).toMatchObject({ kind: "incomplete", reason: "create-failed" });
+    expect(record.sandboxIds).toEqual(["named-1"]);
+    expect(record.deletionConfirmed).toBe(false);
+  });
+
+  it("leaves every other provider's record as before", async () => {
+    const { record } = await runAttempt(
+      plan({ provider: { name: "e2b", provider: failing("e2b") } }),
+      environment(),
+    );
+
+    expect(record.sandboxIds).toEqual([]);
+    expect(record.deletionConfirmed).toBe(true);
+  });
 });
 
 describe("fix-and-test attempt on the host provider", () => {

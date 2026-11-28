@@ -31,8 +31,11 @@ import {
 } from "./fingerprint.js";
 import { estimateCost, budgetUSD, settledBudgetUSD } from "./pricing.js";
 import { pricedResources, reservationResources } from "./billed-resources.js";
+import { requestedSize } from "./allocation.js";
 import {
   accountCap,
+  accountRoom,
+  capsAwakeMemory,
   cohortAggregate,
   cohortBoundMs,
   deleteAttemptMs,
@@ -103,6 +106,9 @@ import {
   writeOwnership,
   assertJournalFree,
   type CleanupReview,
+  answeredSandboxesOnly,
+  labelOnlyReason,
+  runOwnershipLabels,
   proveSnapshotSource,
   type SnapshotProvenance,
   snapshotProvenanceSchema,
@@ -116,6 +122,9 @@ import {
   createNamedBuddySnapshot,
   journaledSnapshotName,
   maritimeSnapshotName,
+  type Agent37Save,
+  UnresolvedAgent37Save,
+  unresolvedForkReason,
   type JournaledSnapshotEntry,
   type PendingSave,
   settleJournaledSnapshot,
@@ -123,10 +132,16 @@ import {
   deleteProvenSnapshot,
 } from "./snapshots.js";
 import { collectionPolicy } from "./collection-policy.js";
-import { isAbsent, lookupSandbox } from "./existence.js";
+import {
+  agent37AwakeMemoryGiB,
+  agent37DeleteRefusal,
+  agent37UnreadableReason,
+  isAbsent,
+  lookupSandbox,
+} from "./existence.js";
 import { connectionOf, journalFingerprint } from "./connections.js";
 import { captureVercelMeter } from "./billing/providers.js";
-import { recordStop, stopJournalFile } from "./stops.js";
+import { recordGone, recordStop, stopJournalFile } from "./stops.js";
 import { failureOutcome } from "./failure.js";
 import {
   attemptLabel,
@@ -311,12 +326,14 @@ const errorNote = (cause: unknown) =>
 /**
  * Credential shapes no environment variable names: Maritime's account and server keys (`mk_`, `mlk_`),
  * sandbox secrets (`mst_`) and URL tokens (`mut_`), Microsandbox's organization keys and personal
- * access tokens (`msb_`, `msb_pat_`), and any `token=` query value, such as a preview URL's.
+ * access tokens (`msb_`, `msb_pat_`), Agent 37's workspace keys (`sk_live_`), and any `token=` or
+ * `a37_token=` query value, such as a preview URL's.
  */
 const leakPatterns: [RegExp, string][] = [
   [/(?:mst|mut|mk|mlk)_[A-Za-z0-9_-]{8,}/g, "[REDACTED]"],
   [/msb_(?:pat_)?[A-Za-z0-9_-]+/g, "[REDACTED]"],
-  [/([?&;]token=)[^&#\s"'<>]+/gi, "$1[REDACTED]"],
+  [/sk_live_[A-Za-z0-9_-]{8,}/g, "[REDACTED]"],
+  [/([?&;](?:a37_)?token=)[^&#\s"'<>]+/gi, "$1[REDACTED]"],
   // Buddy's encrypted variable values and the Basic credentials of its private previews.
   [/!encrypted [^\s"'<>]+/g, "[REDACTED]"],
   [/\bBasic [A-Za-z0-9+/]{8,}={0,2}/g, "Basic [REDACTED]"],
@@ -654,6 +671,20 @@ export async function runV2(
   const watches = new Map<string, Promise<void>>();
   const stopWatching = new AbortController();
 
+  /**
+   * Journal when an Agent 37 instance, a snapshot fork included, was seen gone: it is metered until
+   * then, and billing reads its usage through that day (stops.jsonl). Other providers journal nothing.
+   */
+  const journalGone = (provider: string, id: string, snapshotOf?: string) =>
+    provider === "agent37"
+      ? recordGone({
+          path: join(runDir, stopJournalFile),
+          provider,
+          sandboxId: id,
+          snapshotOf,
+        }).catch(() => {})
+      : Promise.resolve();
+
   /** One exact lookup; records the sandbox gone, at the lookup's return, if it found it absent. */
   async function observeGone(p: ReadyProvider, id: string, timeoutMs: number) {
     const key = `${p.name}/${id}`;
@@ -663,7 +694,10 @@ export async function runV2(
 
     if (!isAbsent(evidence)) return false;
 
-    if (!gone.has(key)) gone.set(key, performance.now());
+    if (!gone.has(key)) {
+      gone.set(key, performance.now());
+      await journalGone(p.name, id);
+    }
 
     if (pendingDeletes.delete(key)) await persist();
 
@@ -736,6 +770,8 @@ export async function runV2(
     name?: string;
     /** Set and persisted only after live metadata verified this exact snapshot before issuing DELETE. */
     deleteVerified?: boolean;
+    /** An Agent 37 save of this source (or of this snapshot's): its window and, once known, its fork. */
+    agent37Save?: Agent37Save;
   }
 
   const owned = new Map<string, OwnedEntry>();
@@ -1084,7 +1120,11 @@ export async function runV2(
       evidence,
     );
 
-    if (!gone.has(`${p.name}/${id}`)) gone.set(`${p.name}/${id}`, performance.now());
+    if (!gone.has(`${p.name}/${id}`)) {
+      gone.set(`${p.name}/${id}`, performance.now());
+      await journalGone(p.name, id);
+    }
+
     restores.mark(p.name, id, "destroyed");
     owned.delete(`${p.name}/${id}`);
     await persist();
@@ -1155,6 +1195,13 @@ export async function runV2(
     if (restores.blocksSource(loaded.name, id))
       throw new Error("Restore cleanup unresolved; source retained");
 
+    const key = `${loaded.name}/${id}`;
+
+    if (answeredSandboxesOnly.has(loaded.name) && !owned.has(key) && !pendingDeletes.has(key)) {
+      review(loaded.name, id, labelOnlyReason);
+      throw new UnverifiedOwnershipError(id);
+    }
+
     const stepMs = () => Math.min(config["timeout-ms"], leftUntil(endBy));
 
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -1162,23 +1209,35 @@ export async function runV2(
         throw reserveExhausted(loaded, id);
       const verifyStart = performance.now();
       let verified: boolean;
+      let refused: string | undefined;
 
       try {
+        // Agent 37: a native copy is never deleted, and one unreadable here is not deleted unchecked.
+        refused = await deadline(stepMs(), () =>
+          agent37DeleteRefusal(loaded.provider, id, true, runOwnershipLabels(config.run)),
+        ).catch(() => agent37UnreadableReason);
+
         verified =
-          pendingOwned.has(`${loaded.name}/${id}`) ||
-          (await verifyRunOwnership(
-            loaded.provider,
-            id,
-            config.run,
-            stepMs(),
-            config["ownership-visibility-ms"] &&
-              Math.min(config["ownership-visibility-ms"], stepMs()),
-            { tier: microsandboxTier(loaded.name) },
-          ));
+          refused === undefined &&
+          (pendingOwned.has(`${loaded.name}/${id}`) ||
+            (await verifyRunOwnership(
+              loaded.provider,
+              id,
+              config.run,
+              stepMs(),
+              config["ownership-visibility-ms"] &&
+                Math.min(config["ownership-visibility-ms"], stepMs()),
+              { tier: microsandboxTier(loaded.name) },
+            )));
       } finally {
         if (measurement)
           measurement.phases.ownershipVerifyMs =
             (measurement.phases.ownershipVerifyMs ?? 0) + performance.now() - verifyStart;
+      }
+
+      if (refused !== undefined) {
+        review(loaded.name, id, refused);
+        throw new UnverifiedOwnershipError(id);
       }
 
       if (!verified) {
@@ -1662,6 +1721,20 @@ export async function runV2(
                 if (!verified) {
                   createEvidence.unverifiedSandboxId = info.id;
                   review(p.name, info.id, "Returned create ID lacks live run/SDK ownership proof");
+
+                  // Agent 37 deletes only IDs a create answered with, so this one is recorded as
+                  // such: its cleanup, the final sweep and `bench reap` still read it and retry the
+                  // live ownership check before any delete.
+                  if (answeredSandboxesOnly.has(p.name)) {
+                    owned.set(`${p.name}/${info.id}`, {
+                      provider: p.name,
+                      id: info.id,
+                      kind: "sandbox",
+                      parent: null,
+                    });
+                    await persist();
+                  }
+
                   throw new UnverifiedOwnershipError(info.id);
                 }
 
@@ -2481,7 +2554,16 @@ export async function runV2(
 
               if (undeletable) throw new Skip(undeletable);
               snapshotProof = await proveSource(setupPhases);
-              const nativeCleaner = await snapshotCleaner(p.name, p.provider, active.id);
+              const sourceKey = `${p.name}/snapshot-source/${active.id}`;
+
+              const nativeCleaner = await snapshotCleaner(
+                p.name,
+                p.provider,
+                active.id,
+                undefined,
+                () => owned.get(sourceKey)?.agent37Save,
+              );
+
               clean = (id) => {
                 if (restores.blocksSnapshot(p.name, id))
                   throw new Error("Restore cleanup unresolved; snapshot and source retained");
@@ -2516,11 +2598,13 @@ export async function runV2(
                       }
                     },
                   },
-                );
+                ).then(() => journalGone(p.name, id, active.id));
               };
 
               if (
-                ["daytona", "superserve", "maritime", "styne", "buddy"].includes(p.name) ||
+                ["daytona", "superserve", "maritime", "styne", "buddy", "agent37"].includes(
+                  p.name,
+                ) ||
                 microsandboxTier(p.name) !== undefined
               ) {
                 owned.set(`${p.name}/snapshot-source/${active.id}`, {
@@ -2606,6 +2690,14 @@ export async function runV2(
                 if (entry) entry.snapshotProof = snapshotProof;
               }
 
+              // Agent 37: the save's window, journaled before the fork request, so cleanup can tell the
+              // fork this save makes from any other instance carrying its source's marker.
+              if (p.name === "agent37" && sourceEntry)
+                sourceEntry.agent37Save = {
+                  startedAt: new Date().toISOString(),
+                  timeoutMs: timeout,
+                };
+
               if (snapshotId || sourceEntry) await persist();
               snapshotClock.begin();
               let snap: { id: string };
@@ -2672,6 +2764,19 @@ export async function runV2(
                   await persist().catch(() => {});
                 }
 
+                // Agent 37: a refused fork made nothing, or its fork was confirmed deleted before the
+                // adapter rethrew, so the save leaves nothing for cleanup to find. Any other failure
+                // keeps the save's window journaled.
+                if (
+                  p.name === "agent37" &&
+                  sourceEntry?.agent37Save &&
+                  error instanceof SandboxError &&
+                  isDefiniteRefusal(error.code)
+                ) {
+                  delete sourceEntry.agent37Save;
+                  await persist().catch(() => {});
+                }
+
                 throw error;
               } finally {
                 snapshotClock.finish();
@@ -2690,6 +2795,13 @@ export async function runV2(
               };
 
               if (buddySave) confirmed.name = buddySave.name;
+              const savedSource = owned.get(`${p.name}/snapshot-source/${active.id}`);
+
+              // Agent 37: the fork ID the SDK answered with is the save's, journaled with the snapshot.
+              if (p.name === "agent37" && savedSource?.agent37Save) {
+                savedSource.agent37Save = { ...savedSource.agent37Save, snapshotId: snap.id };
+                confirmed.agent37Save = savedSource.agent37Save;
+              }
 
               // Microsandbox: the confirmed managed ID replaces the capture's journaled name.
               const captured = captureNames.get(active.id);
@@ -3304,7 +3416,14 @@ export async function runV2(
               )
               .parse(source.snapshotProof);
 
-            const sourceCleaner = await snapshotCleaner(p.name, p.provider, source.id);
+            const sourceCleaner = await snapshotCleaner(
+              p.name,
+              p.provider,
+              source.id,
+              undefined,
+              () => source.agent37Save,
+            );
+
             const journaled = journaledSnapshots(owned.values(), p.name, source.id);
             const recoveryEnd = Date.now() + timeout;
             await deadline(timeout, async (signal) => {
@@ -3322,6 +3441,7 @@ export async function runV2(
                   source.id,
                   journaled,
                   signal,
+                  source.agent37Save,
                 );
 
                 checkExpired();
@@ -3362,6 +3482,9 @@ export async function runV2(
                       snapshot.name ? `${p.name}/snapshot/${snapshot.name}` : undefined,
                     );
                   } else {
+                    // Agent 37: the snapshot keeps its save, which its delete checks.
+                    if (source.agent37Save) entry.agent37Save = source.agent37Save;
+
                     owned.set(key, entry);
                     await persist();
                   }
@@ -3398,6 +3521,7 @@ export async function runV2(
                       },
                     },
                   );
+                  await journalGone(p.name, snapshot.id, source.id);
                   owned.delete(`${p.name}/snapshot/${snapshot.id}`);
 
                   if (snapshot.name) owned.delete(`${p.name}/snapshot/${snapshot.name}`);
@@ -3409,13 +3533,18 @@ export async function runV2(
             });
             owned.delete(`${p.name}/snapshot-source/${source.id}`);
             await persist();
-          } catch {
+          } catch (error) {
             review(
               p.name,
               source.id,
               "Recorded source snapshot recovery could not be verified/completed",
               "snapshot-source",
             );
+
+            // An unresolved Agent 37 save's candidate forks, none of them deleted.
+            if (error instanceof UnresolvedAgent37Save)
+              for (const id of error.candidates)
+                review(p.name, id, unresolvedForkReason, "snapshot");
           }
       }
 
@@ -3769,14 +3898,31 @@ export async function runV2(
       return;
     }
 
-    const account = accountCap(p.name, config["account-limits"]);
+    const cohortSize = config.size[p.name];
+    const cohortMemory = cohortSize ? requestedSize(p.name, cohortSize).memoryGiB : null;
+    const account = accountCap(p.name, config["account-limits"], cohortMemory);
 
     const existing = await deadline(config["timeout-ms"], () => p.provider.list({}))
       .then((v) => v.length)
       .catch(() => account);
 
-    if (k > Math.min(account - existing, config.concurrency)) {
-      const reason = `${kind === "burst" ? "Burst" : kind} ${k} admission stopped: account cap ${account}, ${existing} existing SDK sandboxes, global concurrency ${config.concurrency}`;
+    // Agent 37 caps the memory awake, whoever made it, so admission reads it; unreadable admits none.
+    const awakeGiB = capsAwakeMemory(p.name)
+      ? await deadline(config["timeout-ms"], (signal) =>
+          agent37AwakeMemoryGiB(p.provider, signal),
+        ).catch(() => null)
+      : null;
+
+    const room = accountRoom(p.name, config["account-limits"], cohortMemory, {
+      count: existing,
+      awakeGiB,
+    });
+
+    if (k > Math.min(room, config.concurrency)) {
+      const held =
+        awakeGiB === null ? `${existing} existing SDK sandboxes` : `${awakeGiB} GB awake`;
+
+      const reason = `${kind === "burst" ? "Burst" : kind} ${k} admission stopped: account cap ${account}, ${held}, room for ${room}, global concurrency ${config.concurrency}`;
       report.admissionStopped?.push({
         provider: p.name,
         scenario,
@@ -3787,7 +3933,7 @@ export async function runV2(
       const info = report.providers.find((v) => v.name === p.name);
 
       if (info)
-        info.note += `; ${kind} ${k} skipped: account cap ${account}, ${existing} existing SDK sandboxes, global concurrency ${config.concurrency}`;
+        info.note += `; ${kind} ${k} skipped: account cap ${account}, ${held}, room for ${room}, global concurrency ${config.concurrency}`;
 
       return;
     }
@@ -3973,9 +4119,15 @@ export async function runV2(
       }
     }
 
+    // Agent 37: only IDs the run recorded from a create answer; a review alone is no such record.
+    const recorded = (id: string) =>
+      !answeredSandboxesOnly.has(p.name) ||
+      owned.has(`${p.name}/${id}`) ||
+      pendingDeletes.has(`${p.name}/${id}`);
+
     const ids = new Set(
       [...owned.values(), ...(report.cleanupReview ?? [])].flatMap((v) =>
-        v.provider === p.name && v.kind === "sandbox" ? [v.id] : [],
+        v.provider === p.name && v.kind === "sandbox" && recorded(v.id) ? [v.id] : [],
       ),
     );
 
@@ -3994,6 +4146,11 @@ export async function runV2(
 
       for (const item of listed)
         if (hasRunOwnership(item, config.run, tier)) {
+          if (!recorded(item.id)) {
+            review(p.name, item.id, labelOnlyReason);
+            continue;
+          }
+
           ids.add(item.id);
           // A sandbox whose create response was lost joins its App's journal entry.
           reconcileDiscovered(journaled, p.name, item);
@@ -4105,7 +4262,13 @@ export async function runV2(
             confirmed.snapshotProof,
             config.run,
             config["timeout-ms"],
-            await snapshotCleaner(p.name, p.provider, confirmed.parent ?? ""),
+            await snapshotCleaner(
+              p.name,
+              p.provider,
+              confirmed.parent ?? "",
+              undefined,
+              () => confirmed.agent37Save,
+            ),
             confirmed.name,
             undefined,
             {
@@ -4125,6 +4288,7 @@ export async function runV2(
               },
             },
           );
+          await journalGone(p.name, confirmed.id, confirmed.parent ?? undefined);
           owned.delete(`${p.name}/snapshot/${confirmed.id}`);
         }
 
@@ -4151,11 +4315,19 @@ export async function runV2(
 
         if (proof.sourceId !== item.id || proof.runLabel !== config.run)
           throw new Error("Snapshot-source provenance mismatch");
-        const sourceCleaner = await snapshotCleaner(p.name, p.provider, item.id);
+
+        const sourceCleaner = await snapshotCleaner(
+          p.name,
+          p.provider,
+          item.id,
+          undefined,
+          () => item.agent37Save,
+        );
+
         const journaled = journaledSnapshots(owned.values(), p.name, item.id);
 
         for (const snapshot of await deadline(config["timeout-ms"], (signal) =>
-          snapshotsFromSource(p.name, p.provider, item.id, journaled, signal),
+          snapshotsFromSource(p.name, p.provider, item.id, journaled, signal, item.agent37Save),
         )) {
           const foundKey = `${p.name}/snapshot/${snapshot.id}`;
           const existing = owned.get(foundKey);
@@ -4181,6 +4353,9 @@ export async function runV2(
             )
               found.deleteVerified = true;
           }
+
+          // Agent 37: the snapshot keeps its save, which its delete checks.
+          if (item.agent37Save) found.agent37Save = item.agent37Save;
 
           // A Buddy snapshot under its ID replaces a pending entry under its name in one write.
           await persistConfirmedSnapshot(
@@ -4217,6 +4392,7 @@ export async function runV2(
               },
             },
           );
+          await journalGone(p.name, snapshot.id, item.id);
           owned.delete(`${p.name}/snapshot/${snapshot.id}`);
 
           if (snapshot.name) owned.delete(`${p.name}/snapshot/${snapshot.name}`);
@@ -4238,6 +4414,11 @@ export async function runV2(
         await persist();
       } catch (e) {
         review(p.name, item.id, errorNote(e), "snapshot-source");
+
+        // An unresolved Agent 37 save's candidate forks, none of them deleted.
+        if (e instanceof UnresolvedAgent37Save)
+          for (const id of e.candidates) review(p.name, id, unresolvedForkReason, "snapshot");
+
         errors.push(errorNote(e));
       }
     }

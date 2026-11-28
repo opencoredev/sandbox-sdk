@@ -41,6 +41,8 @@ import { describeIneligibility, eligibility } from "../cost/eligibility.js";
 import { captureUsage, savedCosts, usageFileSchema } from "./usage-file.js";
 import { pick, type Candidate } from "../cost/picks.js";
 import { reservationResources } from "../billed-resources.js";
+import { agent37DeleteRefusal, agent37UnreadableReason } from "../existence.js";
+import { runOwnershipLabels } from "../ownership.js";
 import { pendingForRun, prepareJournaledApps, reconcileDiscovered } from "../modal-apps.js";
 import { budgetUSD, computeHourly, estimateCost, pricing } from "../pricing.js";
 import { loadProvider, providerRegion, type FactoryOptions } from "../providers.js";
@@ -724,9 +726,25 @@ export async function sweepProviders(
       await note({ kind: "sweep-failed", provider: name, stage, error }).catch(() => {});
     };
 
-    const remove = async (id: string) => {
+    /** `answered`: the run recorded the ID, rather than only listing it by its labels. */
+    const remove = async (id: string, answered: boolean) => {
       if (options.retain?.has(id)) {
         await note({ kind: "retained", provider: name, id }).catch(() => {});
+
+        return;
+      }
+
+      const refused = await bounded(
+        `check ${id}`,
+        () => agent37DeleteRefusal(provider, id, answered, runOwnershipLabels(runId)),
+        callTimeoutMs,
+      ).catch(() => agent37UnreadableReason);
+
+      if (refused !== undefined) {
+        undeleted++;
+        await note({ kind: "leftover", provider: name, id, removed: false, reason: refused }).catch(
+          () => {},
+        );
 
         return;
       }
@@ -780,7 +798,7 @@ export async function sweepProviders(
 
     const listed = new Set((left ?? []).map((x) => x.id));
 
-    for (const id of listed) await remove(id);
+    for (const id of listed) await remove(id, false);
 
     // IDs the run knows that discovery did not show (or could not, when it failed): an attempt
     // whose deletion was never confirmed may have left something list() no longer shows (Baseten
@@ -798,7 +816,7 @@ export async function sweepProviders(
       }
     }
 
-    for (const id of known) if (!listed.has(id)) await remove(id);
+    for (const id of known) if (!listed.has(id)) await remove(id, true);
 
     // A sleeping machine (boxd) is out of list() and can't be checked without waking it.
     try {

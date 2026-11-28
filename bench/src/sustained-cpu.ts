@@ -39,6 +39,7 @@ import type { Labels, Provider } from "@opencoredev/sandbox-sdk/provider";
 import { z } from "zod";
 import { cmdlineFlags } from "./fairness/security-probe.js";
 import { isMissingFile } from "./files.js";
+import { destroyCheckedById, namedByFailedCreate } from "./ownership.js";
 import { loadProvider } from "./providers.js";
 import { collectMetadata } from "./publication.js";
 import { providerSetups, type ProviderSetup } from "./realistic/setup.js";
@@ -666,7 +667,8 @@ export interface BurnSession {
   create(signal: AbortSignal): Promise<BurnBox>;
   /** IDs of this run's sandboxes for this provider still listed. */
   leftovers(): Promise<string[]>;
-  destroyById(id: string): Promise<void>;
+  /** `answered`: the attempt holds the ID from its create, rather than only from the listing. */
+  destroyById(id: string, answered: boolean): Promise<void>;
 }
 
 /** One provider attempt: a run can hold several, and two invocations can share a run ID. */
@@ -788,7 +790,7 @@ export const openLiveSession: OpenSession = async (setup, plan) => {
         };
       },
       leftovers: () => listedLeftovers(provider, labels),
-      destroyById: (id) => provider.destroy(id),
+      destroyById: (id, answered) => destroyCheckedById(provider, id, answered, labels),
     },
   };
 };
@@ -1525,7 +1527,12 @@ const allocateBeforeRefusal: ReadonlySet<string> = new Set(["modal"]);
 type LateCreate =
   | { readonly kind: "created"; readonly box: BurnBox }
   | { readonly kind: "refused" }
-  | { readonly kind: "ambiguous"; readonly error: string }
+  | {
+      readonly kind: "ambiguous";
+      readonly error: string;
+      /** The sandbox the failed create named, for a provider whose listing may hide it (Agent 37). */
+      readonly named: string | undefined;
+    }
   | { readonly kind: "pending" };
 
 /** Waits a bounded time for a create the attempt got no sandbox from. Never throws. */
@@ -1539,7 +1546,11 @@ async function settleLate(provider: string, creating: Promise<BurnBox>): Promise
         refusalCodes.has(cause.code) &&
         !allocateBeforeRefusal.has(provider)
           ? { kind: "refused" }
-          : { kind: "ambiguous", error: errorText(cause) },
+          : {
+              kind: "ambiguous",
+              error: errorText(cause),
+              named: namedByFailedCreate(provider, cause instanceof SandboxError ? cause : null),
+            },
     ),
   ).catch((): LateCreate => ({ kind: "pending" }));
 }
@@ -1563,6 +1574,7 @@ async function cleanUp(input: {
   let box = input.box;
   let pending: string | null = null;
   let ambiguous: string | null = null;
+  let failedNamed: string | null = null;
 
   if (box === null && input.creating !== null) {
     const late = await settleLate(input.provider, input.creating);
@@ -1576,9 +1588,21 @@ async function cleanUp(input: {
 
     if (late.kind === "ambiguous")
       ambiguous = `The create failed without proving nothing was made (${late.error}), and the sweep destroyed nothing`;
+
+    // Agent 37: the sandbox the create named may be one no listing shows, so it is destroyed by ID.
+    if (late.kind === "ambiguous" && late.named !== undefined && session !== null) {
+      const named = late.named;
+      const outcome = await destroyWithRetry(() => session.destroyById(named, true), delay);
+
+      await log({ kind: "destroy", at: now(), sandboxId: named, ...outcome });
+      say(outcome.ok ? `destroyed ${named}` : `DESTROY FAILED ${named}: ${outcome.error}`);
+
+      if (outcome.ok) ambiguous = null;
+      else failedNamed = named;
+    }
   }
 
-  let failed: string | null = null;
+  let failed: string | null = failedNamed;
 
   if (box) {
     const target = box;
@@ -1640,7 +1664,7 @@ async function sweep(input: {
   const failures: string[] = [];
 
   for (const id of found) {
-    const outcome = await destroyWithRetry(() => session.destroyById(id), delay);
+    const outcome = await destroyWithRetry(() => session.destroyById(id, false), delay);
 
     if (outcome.ok) destroyed.push(id);
     else failures.push(`${id} (${outcome.error ?? "unknown error"})`);
