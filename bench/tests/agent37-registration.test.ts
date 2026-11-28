@@ -241,34 +241,46 @@ describe("Agent 37 snapshots are stopped forks marked with their source", () => 
     await expect(inspectSnapshot("agent37", p, "src", "odd")).rejects.toThrow(/unknown 404/);
   });
 
-  it("finds every live snapshot of a source by its marker", async () => {
+  const save = { startedAt: "2026-11-28T10:00:00.000Z", timeoutMs: 60_000 };
+
+  const forkOf = (id: string, status: string, source: string) => ({
+    id,
+    status,
+    metadata: marker(source),
+    name: "sandbox-sdk-snapshot",
+    created: Date.parse(save.startedAt) / 1000 + 5,
+  });
+
+  it("finds the live fork of a source's journaled save by its marker", async () => {
     const p = provider();
 
     fakeApi({
       [`GET ${api}/instances`]: () =>
         Response.json({
           data: [
-            { id: "s1", status: "stopped", metadata: marker("src") },
-            { id: "s2", status: "deleting", metadata: marker("src") },
-            { id: "s3", status: "stopped", metadata: marker("other") },
+            forkOf("s1", "stopped", "src"),
+            forkOf("s2", "deleting", "src"),
+            forkOf("s3", "stopped", "other"),
             { id: "src", status: "running", metadata: { "sandbox-bench-run": "r" } },
           ],
         }),
     });
 
-    expect(await snapshotsFromSource("agent37", p, "src")).toEqual([{ id: "s1" }]);
+    expect(await snapshotsFromSource("agent37", p, "src", [], undefined, save)).toEqual([
+      { id: "s1" },
+    ]);
   });
 
   it("deletes a snapshot only after a read shows its marker naming the source", async () => {
     const p = provider();
 
     const calls = fakeApi({
-      [`GET ${api}/instances/snap`]: () => instance("snap", "stopped", marker("src")),
+      [`GET ${api}/instances/snap`]: () => Response.json(forkOf("snap", "stopped", "src")),
       [`DELETE ${api}/instances/snap`]: () => Response.json({ id: "snap", deleted: true }),
-      [`GET ${api}/instances/foreign`]: () => instance("foreign", "stopped", marker("other")),
+      [`GET ${api}/instances/foreign`]: () => Response.json(forkOf("foreign", "stopped", "other")),
     });
 
-    const clean = await snapshotCleaner("agent37", p, "src");
+    const clean = await snapshotCleaner("agent37", p, "src", undefined, () => save);
 
     await clean("snap");
     await expect(clean("foreign")).rejects.toThrow(/no deletion attempted/);
@@ -290,35 +302,56 @@ describe("Agent 37 billing", () => {
 
   const entry = { id: "abc", compute_micros: 218, awake_minutes: 2 };
 
-  it("asks for the UTC days the run window touches", () => {
-    const query = agent37UsageQuery({
-      start: "2026-11-28T23:00:00.000Z",
-      end: "2026-11-29T01:00:00.000Z",
-    });
+  const stoppedAt = "2026-11-28T10:05:00.000Z";
+  const later = Date.parse("2026-11-28T13:00:00.000Z");
 
-    expect(Object.fromEntries(query)).toEqual({ from: "2026-11-28", to: "2026-11-29" });
+  it("asks for the UTC days the run touches, through the day after it stopped", () => {
+    const query = agent37UsageQuery(
+      [
+        {
+          startedAt: "2026-11-28T23:00:00.000Z",
+          finishedAt: "2026-11-29T01:00:00.000Z",
+          confirmedStopAt: null,
+        },
+      ],
+      Date.parse("2026-12-05T00:00:00.000Z"),
+    );
+
+    expect(Object.fromEntries(query ?? [])).toEqual({ from: "2026-11-28", to: "2026-11-30" });
   });
 
-  it("is final only once the instance is deleted and the window has settled", () => {
-    expect(decodeAgent37(usage([entry]), "abc", { deleted: true, settled: true })).toMatchObject({
+  it("is final only once the instance is deleted and an hour has passed since it stopped", () => {
+    expect(
+      decodeAgent37(usage([entry]), "abc", { deleted: true, stoppedAt, now: later }),
+    ).toMatchObject({
       kind: "metered",
       usd: 0.000218,
       scope: "sandbox-lifetime",
       complete: true,
     });
-    expect(decodeAgent37(usage([entry]), "abc", { deleted: false, settled: true })).toMatchObject({
+    expect(
+      decodeAgent37(usage([entry]), "abc", { deleted: false, stoppedAt, now: later }),
+    ).toMatchObject({
       complete: false,
       confidence: "low",
     });
-    expect(decodeAgent37(usage([entry]), "abc", { deleted: true, settled: false })).toMatchObject({
+    expect(
+      decodeAgent37(usage([entry]), "abc", {
+        deleted: true,
+        stoppedAt,
+        now: Date.parse(stoppedAt) + 60_000,
+      }),
+    ).toMatchObject({
       complete: false,
     });
   });
 
   it("never counts a missing usage entry as $0", () => {
-    expect(decodeAgent37(usage([]), "abc", { deleted: true, settled: true })).toMatchObject({
-      kind: "unavailable",
-    });
+    expect(decodeAgent37(usage([]), "abc", { deleted: true, stoppedAt, now: later })).toMatchObject(
+      {
+        kind: "unavailable",
+      },
+    );
   });
 
   it("reads usage once and each instance's deletion with the run's key", async () => {
@@ -341,7 +374,7 @@ describe("Agent 37 billing", () => {
       scenarios: new Set(["sandbox-lifetime"]),
       startedAt: "2026-11-28T10:00:00.000Z",
       finishedAt: "2026-11-28T10:05:00.000Z",
-      confirmedStopAt: null,
+      confirmedStopAt: stoppedAt,
       app: null,
     });
 

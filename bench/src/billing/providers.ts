@@ -219,11 +219,12 @@ const sources = new Map<string, BillingSource>(
       source: "https://api.agent37.com/v1/usage?from={day}&to={day} (instances[].compute_micros)",
       granularity: "per instance over whole UTC days: compute in micro-dollars and awake minutes",
       delay:
-        "within the hour (metered per minute, settled hourly); final an hour after the window once the instance is deleted",
+        "within the hour (metered per minute, settled hourly); final an hour after the bench saw the instance gone",
       key: "AGENT37_API_KEY",
       notes: [
         "Metered, not invoice: Agent 37's own per-minute meter of each instance, at $0.80/vCPU-month, $0.70/GB-month of memory and $0.09/GB-month of disk (monthly / 730 hours / 60; https://www.agent37.com/docs/agents-api/billing). Running time bills the full rate and stopped or sleeping time disk alone, both in compute_micros. Managed LLM, search and tool usage are not read; the bench uses none.",
-        "An adapter snapshot is a stopped fork, an instance of its own, so its disk is billed to its own ID and not to its source. An instance with no usage entry is unavailable, never $0.",
+        "An adapter snapshot is a stopped fork, an instance of its own, so its disk is billed to its own ID and not to its source; each fork the run journaled is read like a sandbox and counted in the provider's total. An instance with no usage entry is unavailable, never $0.",
+        "Complete only for an instance the bench saw gone, with that time journaled (stops.jsonl) and an hour past; the days read run from the first sample through the day after the last stop, never past today.",
       ],
     },
     microsandbox: microsandboxBilling("Standard"),
@@ -660,31 +661,56 @@ const agent37InstanceStatus = z.object({ status: z.string() });
  */
 export const agent37SettleMs = 3_600_000;
 
-/** The usage query for a run window: every UTC day it touches (Agent 37 keeps 90 days). */
-export function agent37UsageQuery(window: { start: string; end: string }) {
-  return new URLSearchParams({ from: window.start.slice(0, 10), to: window.end.slice(0, 10) });
+/**
+ * The usage query for a run's instances (Agent 37 keeps 90 days): from the first sample's UTC day
+ * through the day after the last journaled stop, or the last sample's end for an instance with no
+ * stop yet, and never past today. An instance that ran past its last sample is read to its stop.
+ */
+export function agent37UsageQuery(
+  rows: readonly Pick<OwnedSandbox, "startedAt" | "finishedAt" | "confirmedStopAt">[],
+  now: number,
+) {
+  const starts = rows.flatMap((row) => (row.startedAt ? [Date.parse(row.startedAt)] : []));
+
+  const ends = rows.flatMap((row) => {
+    const end = row.confirmedStopAt ?? row.finishedAt;
+
+    return end ? [Date.parse(end)] : [];
+  });
+
+  if (!starts.length || !ends.length) return null;
+
+  return new URLSearchParams({
+    from: new Date(Math.min(...starts)).toISOString().slice(0, 10),
+    to: new Date(Math.min(now, Math.max(...ends) + 86_400_000)).toISOString().slice(0, 10),
+  });
 }
 
 /**
- * One instance's cost from Agent 37's per-instance usage over the run's UTC days. Complete only once
- * the instance is deleted and the window has settled; no entry is unavailable, never $0, since an
- * instance that ran is listed only once its first minute settles.
+ * One instance's cost from Agent 37's per-instance usage over the days read. Complete only once the
+ * instance reads deleted, the bench journaled when it saw it gone, that day was read, and an hour
+ * has passed since; no entry is unavailable, never $0, since an instance that ran is listed only
+ * once its first minute settles.
  */
 export function decodeAgent37(
   usage: Agent37Usage,
   id: string,
-  state: { deleted: boolean; settled: boolean },
+  state: { deleted: boolean; stoppedAt: string | null; now: number },
 ): Cost {
+  const settled =
+    state.stoppedAt !== null && state.now - Date.parse(state.stoppedAt) >= agent37SettleMs;
+
   const entry = usage.instances.find((instance) => instance.id === id);
 
   if (!entry)
     return unavailable(
-      state.settled
+      settled
         ? "Agent 37 lists no usage for this instance in the run's days; not counted as $0"
         : "Agent 37 lists no usage for this instance yet; compute settles within the hour",
     );
 
-  const complete = state.deleted && state.settled;
+  const covered = state.stoppedAt !== null && state.stoppedAt.slice(0, 10) <= usage.to;
+  const complete = state.deleted && settled && covered;
 
   return {
     kind: "metered",
@@ -696,7 +722,11 @@ export function decodeAgent37(
       ? `Metered, not invoice: Agent 37's per-minute meter of this instance (${entry.awake_minutes} awake minutes, ${usage.from} to ${usage.to} UTC), its disk while stopped included; its snapshots are instances of their own`
       : !state.deleted
         ? "Partial: the instance is not deleted, so its meter is still running"
-        : "Partial: the run window has not settled for an hour yet",
+        : state.stoppedAt === null
+          ? "Partial: no journaled time the bench saw this instance gone, so its last days may be unread"
+          : !covered
+            ? `Partial: the instance was seen gone after the last day read (${usage.to})`
+            : "Partial: less than an hour since the instance was seen gone",
   };
 }
 
@@ -1392,9 +1422,10 @@ export async function collectProvider(
       const headers = { Authorization: `Bearer ${key}` };
       // From the same environment as the key, as the adapter resolves its host.
       const root = endpoint(env.AGENT37_API_URL ?? "https://api.agent37.com");
-      const window = windowFor(rows);
+      const now = extra.now ?? Date.now();
+      const query = agent37UsageQuery(rows, now);
 
-      if (!window) {
+      if (!query) {
         for (const row of rows)
           result.sandboxes.push({
             id: row.id,
@@ -1407,15 +1438,11 @@ export async function collectProvider(
         return result;
       }
 
-      const usage = agent37UsageSchema.parse(
-        await transport(`${root}/v1/usage?${agent37UsageQuery(window)}`, headers),
-      );
+      const usage = agent37UsageSchema.parse(await transport(`${root}/v1/usage?${query}`, headers));
 
-      const settled = (extra.now ?? Date.now()) - Date.parse(window.end) >= agent37SettleMs;
       result.account = {
-        window,
         days: { from: usage.from, to: usage.to },
-        note: "Per-instance usage over the run's UTC days, read once; final an hour after the window. Not a net invoice.",
+        note: "Per-instance usage over the run's UTC days through the day after its last stop, read once; final an hour after each instance was seen gone. Not a net invoice.",
       };
 
       for (const row of rows) {
@@ -1435,7 +1462,7 @@ export async function collectProvider(
         result.sandboxes.push({
           id: row.id,
           source: spec.source,
-          cost: decodeAgent37(usage, row.id, { deleted, settled }),
+          cost: decodeAgent37(usage, row.id, { deleted, stoppedAt: row.confirmedStopAt, now }),
         });
       }
 

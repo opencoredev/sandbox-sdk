@@ -20,7 +20,13 @@ import {
 import { isAbsent, lookupSandbox, lookupSchema } from "./existence.js";
 import { connectionOf, fingerprintSchema, reapConnection } from "./connections.js";
 import { DeadlineError, DeletionWork, deadline } from "./timing.js";
-import { snapshotsFromSource, deleteProvenSnapshot, settleJournaledSnapshot } from "./snapshots.js";
+import {
+  agent37SaveSchema,
+  deleteProvenSnapshot,
+  settleJournaledSnapshot,
+  snapshotCleaner,
+  snapshotsFromSource,
+} from "./snapshots.js";
 import { isMissingFile } from "./files.js";
 import {
   cleanService,
@@ -74,6 +80,8 @@ const resource = z.object({
   name: z.string().optional(),
   /** Set and persisted only after live metadata verified this exact snapshot before issuing DELETE. */
   deleteVerified: z.boolean().optional(),
+  /** An Agent 37 save of this source (or of this snapshot's): its window and, once known, its fork. */
+  agent37Save: agent37SaveSchema.optional(),
 });
 
 const settledSnapshotSchema = z.object({
@@ -784,7 +792,7 @@ export async function reapRun(
         );
 
         for (const snapshot of await deadline(config["timeout-ms"], (signal) =>
-          snapshotsFromSource(p.name, p.provider, entry.id, journaled, signal),
+          snapshotsFromSource(p.name, p.provider, entry.id, journaled, signal, entry.agent37Save),
         )) {
           // Entries already journaled for this snapshot, such as a Maritime save still pending with its
           // idempotency key, or a capture of this source journaled by its name. Replace them with the
@@ -831,6 +839,13 @@ export async function reapRun(
           if (p.name === "buddy" && snapshot.name !== undefined) item.name = snapshot.name;
 
           if (hadVerifiedDelete) item.deleteVerified = true;
+          const previousSave = entry.agent37Save;
+
+          // An Agent 37 fork found for its save is that save's, journaled with it before the delete.
+          if (p.name === "agent37" && entry.agent37Save) {
+            entry.agent37Save = { ...entry.agent37Save, snapshotId: snapshot.id };
+            item.agent37Save = entry.agent37Save;
+          }
 
           const previousResources = journal ? [...journal.resources] : null;
           const previousSettled = journal ? [...journal.settledSnapshots] : null;
@@ -854,6 +869,7 @@ export async function reapRun(
             if (journal && previousResources) journal.resources = previousResources;
 
             if (journal && previousSettled) journal.settledSnapshots = previousSettled;
+            entry.agent37Save = previousSave;
             throw error;
           }
 
@@ -881,7 +897,15 @@ export async function reapRun(
             proof,
             config.run,
             config["timeout-ms"],
-            undefined,
+            p.name === "agent37"
+              ? await snapshotCleaner(
+                  p.name,
+                  p.provider,
+                  entry.id,
+                  undefined,
+                  () => item.agent37Save,
+                )
+              : undefined,
             item.name,
             undefined,
             { deleteVerified: item.deleteVerified, onDeleteVerified: markItemDeleteVerified },
@@ -1036,7 +1060,15 @@ export async function reapRun(
             current.snapshotProof,
             config.run,
             config["timeout-ms"],
-            undefined,
+            p.name === "agent37"
+              ? await snapshotCleaner(
+                  p.name,
+                  p.provider,
+                  current.parent ?? "",
+                  undefined,
+                  () => current.agent37Save,
+                )
+              : undefined,
             current.name,
             undefined,
             {

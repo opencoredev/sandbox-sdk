@@ -456,12 +456,14 @@ export const styneEnded: ReadonlySet<string> = new Set([
 
 /**
  * The fields of an Agent 37 instance object (`GET /v1/instances/{id}`, and each entry of
- * `GET /v1/instances`) the bench reads: its ID, status and metadata.
+ * `GET /v1/instances`) the bench reads: its ID, status, metadata, name and `created` (epoch seconds).
  */
 export const agent37Instance = z.object({
   id: z.string(),
   status: z.string(),
   metadata: z.record(z.string(), z.unknown()).nullish(),
+  name: z.string().nullish(),
+  created: z.number().nullish(),
 });
 
 /** Agent 37's instance list: `{ data: [...] }`, the whole workspace in one page. */

@@ -31,6 +31,7 @@ import {
 } from "./fingerprint.js";
 import { estimateCost, budgetUSD, settledBudgetUSD } from "./pricing.js";
 import { pricedResources, reservationResources } from "./billed-resources.js";
+import { requestedSize } from "./allocation.js";
 import {
   accountCap,
   cohortAggregate,
@@ -116,6 +117,7 @@ import {
   createNamedBuddySnapshot,
   journaledSnapshotName,
   maritimeSnapshotName,
+  type Agent37Save,
   type JournaledSnapshotEntry,
   type PendingSave,
   settleJournaledSnapshot,
@@ -126,7 +128,7 @@ import { collectionPolicy } from "./collection-policy.js";
 import { isAbsent, lookupSandbox } from "./existence.js";
 import { connectionOf, journalFingerprint } from "./connections.js";
 import { captureVercelMeter } from "./billing/providers.js";
-import { recordStop, stopJournalFile } from "./stops.js";
+import { recordGone, recordStop, stopJournalFile } from "./stops.js";
 import { failureOutcome } from "./failure.js";
 import {
   attemptLabel,
@@ -656,6 +658,20 @@ export async function runV2(
   const watches = new Map<string, Promise<void>>();
   const stopWatching = new AbortController();
 
+  /**
+   * Journal when an Agent 37 instance, a snapshot fork included, was seen gone: it is metered until
+   * then, and billing reads its usage through that day (stops.jsonl). Other providers journal nothing.
+   */
+  const journalGone = (provider: string, id: string, snapshotOf?: string) =>
+    provider === "agent37"
+      ? recordGone({
+          path: join(runDir, stopJournalFile),
+          provider,
+          sandboxId: id,
+          snapshotOf,
+        }).catch(() => {})
+      : Promise.resolve();
+
   /** One exact lookup; records the sandbox gone, at the lookup's return, if it found it absent. */
   async function observeGone(p: ReadyProvider, id: string, timeoutMs: number) {
     const key = `${p.name}/${id}`;
@@ -665,7 +681,10 @@ export async function runV2(
 
     if (!isAbsent(evidence)) return false;
 
-    if (!gone.has(key)) gone.set(key, performance.now());
+    if (!gone.has(key)) {
+      gone.set(key, performance.now());
+      await journalGone(p.name, id);
+    }
 
     if (pendingDeletes.delete(key)) await persist();
 
@@ -738,6 +757,8 @@ export async function runV2(
     name?: string;
     /** Set and persisted only after live metadata verified this exact snapshot before issuing DELETE. */
     deleteVerified?: boolean;
+    /** An Agent 37 save of this source (or of this snapshot's): its window and, once known, its fork. */
+    agent37Save?: Agent37Save;
   }
 
   const owned = new Map<string, OwnedEntry>();
@@ -1086,7 +1107,11 @@ export async function runV2(
       evidence,
     );
 
-    if (!gone.has(`${p.name}/${id}`)) gone.set(`${p.name}/${id}`, performance.now());
+    if (!gone.has(`${p.name}/${id}`)) {
+      gone.set(`${p.name}/${id}`, performance.now());
+      await journalGone(p.name, id);
+    }
+
     restores.mark(p.name, id, "destroyed");
     owned.delete(`${p.name}/${id}`);
     await persist();
@@ -2483,7 +2508,16 @@ export async function runV2(
 
               if (undeletable) throw new Skip(undeletable);
               snapshotProof = await proveSource(setupPhases);
-              const nativeCleaner = await snapshotCleaner(p.name, p.provider, active.id);
+              const sourceKey = `${p.name}/snapshot-source/${active.id}`;
+
+              const nativeCleaner = await snapshotCleaner(
+                p.name,
+                p.provider,
+                active.id,
+                undefined,
+                () => owned.get(sourceKey)?.agent37Save,
+              );
+
               clean = (id) => {
                 if (restores.blocksSnapshot(p.name, id))
                   throw new Error("Restore cleanup unresolved; snapshot and source retained");
@@ -2518,7 +2552,7 @@ export async function runV2(
                       }
                     },
                   },
-                );
+                ).then(() => journalGone(p.name, id, active.id));
               };
 
               if (
@@ -2610,6 +2644,14 @@ export async function runV2(
                 if (entry) entry.snapshotProof = snapshotProof;
               }
 
+              // Agent 37: the save's window, journaled before the fork request, so cleanup can tell the
+              // fork this save makes from any other instance carrying its source's marker.
+              if (p.name === "agent37" && sourceEntry)
+                sourceEntry.agent37Save = {
+                  startedAt: new Date().toISOString(),
+                  timeoutMs: timeout,
+                };
+
               if (snapshotId || sourceEntry) await persist();
               snapshotClock.begin();
               let snap: { id: string };
@@ -2676,6 +2718,19 @@ export async function runV2(
                   await persist().catch(() => {});
                 }
 
+                // Agent 37: a refused fork made nothing, or its fork was confirmed deleted before the
+                // adapter rethrew, so the save leaves nothing for cleanup to find. Any other failure
+                // keeps the save's window journaled.
+                if (
+                  p.name === "agent37" &&
+                  sourceEntry?.agent37Save &&
+                  error instanceof SandboxError &&
+                  isDefiniteRefusal(error.code)
+                ) {
+                  delete sourceEntry.agent37Save;
+                  await persist().catch(() => {});
+                }
+
                 throw error;
               } finally {
                 snapshotClock.finish();
@@ -2694,6 +2749,13 @@ export async function runV2(
               };
 
               if (buddySave) confirmed.name = buddySave.name;
+              const savedSource = owned.get(`${p.name}/snapshot-source/${active.id}`);
+
+              // Agent 37: the fork ID the SDK answered with is the save's, journaled with the snapshot.
+              if (p.name === "agent37" && savedSource?.agent37Save) {
+                savedSource.agent37Save = { ...savedSource.agent37Save, snapshotId: snap.id };
+                confirmed.agent37Save = savedSource.agent37Save;
+              }
 
               // Microsandbox: the confirmed managed ID replaces the capture's journaled name.
               const captured = captureNames.get(active.id);
@@ -3308,7 +3370,14 @@ export async function runV2(
               )
               .parse(source.snapshotProof);
 
-            const sourceCleaner = await snapshotCleaner(p.name, p.provider, source.id);
+            const sourceCleaner = await snapshotCleaner(
+              p.name,
+              p.provider,
+              source.id,
+              undefined,
+              () => source.agent37Save,
+            );
+
             const journaled = journaledSnapshots(owned.values(), p.name, source.id);
             const recoveryEnd = Date.now() + timeout;
             await deadline(timeout, async (signal) => {
@@ -3326,6 +3395,7 @@ export async function runV2(
                   source.id,
                   journaled,
                   signal,
+                  source.agent37Save,
                 );
 
                 checkExpired();
@@ -3366,6 +3436,12 @@ export async function runV2(
                       snapshot.name ? `${p.name}/snapshot/${snapshot.name}` : undefined,
                     );
                   } else {
+                    // Agent 37: a fork found for its save is that save's, journaled before the delete.
+                    if (p.name === "agent37" && source.agent37Save) {
+                      source.agent37Save = { ...source.agent37Save, snapshotId: snapshot.id };
+                      entry.agent37Save = source.agent37Save;
+                    }
+
                     owned.set(key, entry);
                     await persist();
                   }
@@ -3402,6 +3478,7 @@ export async function runV2(
                       },
                     },
                   );
+                  await journalGone(p.name, snapshot.id, source.id);
                   owned.delete(`${p.name}/snapshot/${snapshot.id}`);
 
                   if (snapshot.name) owned.delete(`${p.name}/snapshot/${snapshot.name}`);
@@ -3773,7 +3850,13 @@ export async function runV2(
       return;
     }
 
-    const account = accountCap(p.name, config["account-limits"]);
+    const cohortSize = config.size[p.name];
+
+    const account = accountCap(
+      p.name,
+      config["account-limits"],
+      cohortSize ? requestedSize(p.name, cohortSize).memoryGiB : null,
+    );
 
     const existing = await deadline(config["timeout-ms"], () => p.provider.list({}))
       .then((v) => v.length)
@@ -4109,7 +4192,13 @@ export async function runV2(
             confirmed.snapshotProof,
             config.run,
             config["timeout-ms"],
-            await snapshotCleaner(p.name, p.provider, confirmed.parent ?? ""),
+            await snapshotCleaner(
+              p.name,
+              p.provider,
+              confirmed.parent ?? "",
+              undefined,
+              () => confirmed.agent37Save,
+            ),
             confirmed.name,
             undefined,
             {
@@ -4129,6 +4218,7 @@ export async function runV2(
               },
             },
           );
+          await journalGone(p.name, confirmed.id, confirmed.parent ?? undefined);
           owned.delete(`${p.name}/snapshot/${confirmed.id}`);
         }
 
@@ -4155,11 +4245,19 @@ export async function runV2(
 
         if (proof.sourceId !== item.id || proof.runLabel !== config.run)
           throw new Error("Snapshot-source provenance mismatch");
-        const sourceCleaner = await snapshotCleaner(p.name, p.provider, item.id);
+
+        const sourceCleaner = await snapshotCleaner(
+          p.name,
+          p.provider,
+          item.id,
+          undefined,
+          () => item.agent37Save,
+        );
+
         const journaled = journaledSnapshots(owned.values(), p.name, item.id);
 
         for (const snapshot of await deadline(config["timeout-ms"], (signal) =>
-          snapshotsFromSource(p.name, p.provider, item.id, journaled, signal),
+          snapshotsFromSource(p.name, p.provider, item.id, journaled, signal, item.agent37Save),
         )) {
           const foundKey = `${p.name}/snapshot/${snapshot.id}`;
           const existing = owned.get(foundKey);
@@ -4184,6 +4282,12 @@ export async function runV2(
               existing.deleteVerified === true
             )
               found.deleteVerified = true;
+          }
+
+          // Agent 37: a fork found for its save is that save's, journaled before the delete.
+          if (p.name === "agent37" && item.agent37Save) {
+            item.agent37Save = { ...item.agent37Save, snapshotId: snapshot.id };
+            found.agent37Save = item.agent37Save;
           }
 
           // A Buddy snapshot under its ID replaces a pending entry under its name in one write.
@@ -4221,6 +4325,7 @@ export async function runV2(
               },
             },
           );
+          await journalGone(p.name, snapshot.id, item.id);
           owned.delete(`${p.name}/snapshot/${snapshot.id}`);
 
           if (snapshot.name) owned.delete(`${p.name}/snapshot/${snapshot.name}`);

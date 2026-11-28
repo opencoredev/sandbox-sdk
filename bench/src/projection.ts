@@ -2,6 +2,7 @@ import type { ReportV2 } from "./v2-model.js";
 import { pricedResources } from "./billed-resources.js";
 import { estimateCost, pricing } from "./pricing.js";
 import { accountCap, selectsScenario } from "./scenarios.js";
+import { requestedSize } from "./allocation.js";
 
 /** Planning estimate only: extrapolates pilot durations, including failures, with no rate-limit prediction. */
 export function projectCosts(report: Pick<ReportV2, "config" | "providers" | "samples">) {
@@ -122,7 +123,13 @@ export function projectCosts(report: Pick<ReportV2, "config" | "providers" | "sa
       // own, so per-sandbox minimums, rounding and creation fees apply to every one, then the
       // mean price is multiplied by the number of sandboxes.
       const cohorts = report.config["burst-cohorts"] ?? 1;
-      const cap = accountCap(p.name, report.config["account-limits"] ?? {});
+      const requested = p.requestedSize ?? report.config.size[p.name] ?? null;
+
+      const cap = accountCap(
+        p.name,
+        report.config["account-limits"] ?? {},
+        requested ? requestedSize(p.name, requested).memoryGiB : null,
+      );
 
       const meanPrice = (lifetimesMs: readonly number[]) => {
         const prices = lifetimesMs.map((ms) => estimateCost(p.name, ms, allocation, region));

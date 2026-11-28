@@ -151,14 +151,36 @@ const defaultAccountCaps = new Map([
   ["maritime", 25],
   // Buddy's Pro plan has no published sandbox cap; the bench keeps bursts modest.
   ["buddy", 10],
-  // Agent 37's tier 2 (top-ups of $50 or more): 200 GB of memory awake at once, 50 of its smallest
-  // size, 2 vCPU / 4 GB (GET /v1/billing, 2026-11-28). A 4/8 cohort fits 25.
+  // Agent 37's tier 2 (top-ups of $50 or more): 50 instances (GET /v1/billing, 2026-11-28), and
+  // memory below (accountMemory).
   ["agent37", 50],
 ]);
 
-/** The most sandboxes one cohort may hold on a provider's account; boxd never above 50. */
-export function accountCap(provider: string, overrides: Readonly<Record<string, number>>) {
-  const configured = overrides[provider] ?? defaultAccountCaps.get(provider) ?? 10;
+/**
+ * Accounts that also cap the memory awake at once, in GiB, with the memory a sandbox gets when the run
+ * asks for no size. Agent 37's tier 2 allows 200 GB (GET /v1/billing, 2026-11-28); its default size is
+ * 2 vCPU / 4 GB.
+ */
+const accountMemory = new Map([["agent37", { awakeGiB: 200, defaultGiB: 4 }]]);
+
+/**
+ * The most sandboxes one cohort may hold on a provider's account; boxd never above 50. Where the
+ * account caps memory too, the default cap is also bounded by how many sandboxes of the requested
+ * memory (`memoryGiB`, null for the provider's default size) fit in it: 25 of 4/8 on Agent 37.
+ */
+export function accountCap(
+  provider: string,
+  overrides: Readonly<Record<string, number>>,
+  memoryGiB: number | null = null,
+) {
+  const memory = accountMemory.get(provider);
+  const instances = defaultAccountCaps.get(provider) ?? 10;
+
+  const configured =
+    overrides[provider] ??
+    (memory
+      ? Math.min(instances, Math.floor(memory.awakeGiB / (memoryGiB ?? memory.defaultGiB)))
+      : instances);
 
   return provider === "boxd" ? Math.min(configured, 50) : configured;
 }
