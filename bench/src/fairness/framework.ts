@@ -1045,21 +1045,35 @@ async function cleanUp(input: {
 
   if (listError !== null) problems.push(listError);
 
-  // A named sandbox a sweep deleted is settled, and one a sweep could not delete is reported with
-  // the sweep's failures below; any other is settled only by an exact lookup that reads it gone.
-  for (const [id, problem] of unresolved) {
-    if (swept.has(id) || stuck.has(id)) continue;
+  // A named sandbox a sweep deleted is settled. Any other whose delete failed, by ID or in a sweep
+  // (a stale listing can offer one Agent 37 is already deleting), is settled only by an exact lookup
+  // that reads it gone, and reported once when none does.
+  for (const id of named) {
+    if (swept.has(id) || (!unresolved.has(id) && !stuck.has(id))) continue;
 
     const evidence = await session.lookupById?.(id, lookupTimeoutMs).catch(() => undefined);
 
-    if (evidence === undefined || !isAbsent(evidence)) problems.push(problem);
+    if (evidence !== undefined && isAbsent(evidence)) continue;
+
+    const sweepFailure = stuck.has(id)
+      ? `a sweep could not destroy it (${stuck.get(id)})`
+      : undefined;
+
+    problems.push(
+      [
+        unresolved.get(id) ?? `${id}, named by a failed create, was still listed after its delete`,
+        sweepFailure,
+      ]
+        .filter((part) => part !== undefined)
+        .join("; "),
+    );
   }
 
   // A listing can miss a sandbox whose destroy failed (a paused one may not show its labels), and a
   // delete can fail on a sandbox already going, so each destroy that failed, directly or in a
   // sweep, is settled by the provider's exact lookup.
   for (const id of new Set([...failed, ...stuck.keys()])) {
-    if (swept.has(id)) continue;
+    if (swept.has(id) || named.has(id)) continue;
     const box = byId.get(id);
 
     const failure = stuck.has(id)
