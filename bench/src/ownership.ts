@@ -196,12 +196,23 @@ export function namedByFailedCreate(provider: string, failed: SandboxError | nul
  * (`answered`). An Agent 37 instance {@link agent37DeleteRefusal} keeps is never deleted: its
  * refusal is the error.
  */
-export async function destroyCheckedById(provider: Provider, id: string, answered: boolean) {
-  const refused = await agent37DeleteRefusal(provider, id, answered);
+export async function destroyCheckedById(
+  provider: Provider,
+  id: string,
+  answered: boolean,
+  labels: Readonly<Record<string, string>>,
+) {
+  const refused = await agent37DeleteRefusal(provider, id, answered, labels);
 
   if (refused !== undefined) throw new Error(refused);
   await provider.destroy(id);
 }
+
+/** The labels every bench create sets for `run`, which {@link hasRunOwnership} checks. */
+export const runOwnershipLabels = (run: string) => ({
+  "sandbox-bench-run": run,
+  "sandbox-sdk": "1",
+});
 
 /**
  * The run's labels on a listed sandbox. With `tier` (a Microsandbox tier), its bench tier label must

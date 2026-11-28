@@ -21,11 +21,12 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { join } from "node:path";
-import { createSandbox, type CreateOptions } from "@opencoredev/sandbox-sdk";
+import { createSandbox, SandboxError, type CreateOptions } from "@opencoredev/sandbox-sdk";
 import type { Provider } from "@opencoredev/sandbox-sdk/provider";
 import { z } from "zod";
 import { isAbsent, lookupSandbox, type LookupEvidence } from "../existence.js";
 import { isMissingFile } from "../files.js";
+import { destroyCheckedById, namedByFailedCreate } from "../ownership.js";
 import { loadProvider } from "../providers.js";
 import { collectMetadata } from "../publication.js";
 import { managedIdleCapabilities } from "../realistic/idle.js";
@@ -107,7 +108,10 @@ export interface Session {
   create(signal: AbortSignal): Promise<Box>;
   /** IDs of this attempt's sandboxes the provider still lists. */
   leftovers(): Promise<string[]>;
-  destroyById(id: string): Promise<void>;
+  /** `answered`: a failed create named the ID, rather than the listing showing it. */
+  destroyById(id: string, answered: boolean): Promise<void>;
+  /** The provider's exact, read-only lookup by ID; without it, no named sandbox is confirmed gone. */
+  lookupById?(id: string, timeoutMs: number): Promise<LookupEvidence>;
 }
 
 export type OpenSession = (
@@ -179,7 +183,8 @@ export const openLiveSession: OpenSession = async (setup, plan) => {
         };
       },
       leftovers: () => listedLeftovers(provider, labels),
-      destroyById: (id) => provider.destroy(id),
+      destroyById: (id, answered) => destroyCheckedById(provider, id, answered, labels),
+      lookupById: (id, timeoutMs) => lookupSandbox(provider, id, timeoutMs),
     },
   };
 };
@@ -849,6 +854,7 @@ async function attempt<R>(input: {
     say(`stopped: ${reason}`);
   } finally {
     cleanup = await cleanUp({
+      provider: name,
       boxes: created,
       pendingCreates,
       createFailed: createFailures.length > 0,
@@ -906,6 +912,7 @@ type QuietLog = (line: LogLine) => Promise<void>;
  * or late create, sweeps again `lateSweepDelayMs` later. Never throws.
  */
 async function cleanUp(input: {
+  readonly provider: string;
   readonly boxes: readonly CreatedBox[];
   readonly pendingCreates: readonly Promise<Box>[];
   readonly createFailed: boolean;
@@ -937,6 +944,8 @@ async function cleanUp(input: {
   // in flight never holds up (or hides) another's sandbox.
   let late = false;
   let stillPending = 0;
+  /** Sandboxes failed creates named (Agent 37): one whose mark never landed shows in no listing. */
+  const named = new Set<string>();
 
   const reclaims = input.pendingCreates.map((call) => {
     const state = { done: false };
@@ -955,7 +964,13 @@ async function cleanUp(input: {
 
         state.done = true;
       },
-      () => {
+      (cause: unknown) => {
+        const id = namedByFailedCreate(
+          input.provider,
+          cause instanceof SandboxError ? cause : null,
+        );
+
+        if (id !== undefined && !known.has(id)) named.add(id);
         state.done = true;
       },
     );
@@ -971,8 +986,31 @@ async function cleanUp(input: {
   if (stillPending > 0)
     problems.push(`${stillPending} create(s) still in flight after ${lateCreateWaitMs / 1000}s`);
 
+  // Each is deleted by its ID after its exact read shows it is this attempt's (destroyCheckedById),
+  // and one left is a problem unless an exact lookup finds it gone.
+  for (const id of named) {
+    if (session === null) {
+      problems.push(`${id}, named by a failed create, was never checked`);
+      continue;
+    }
+
+    const live = session;
+    const outcome = await destroyWithRetry(() => live.destroyById(id, true), delay);
+
+    await log({ kind: "destroy", sandboxId: id, ...outcome, at: now() });
+
+    if (outcome.ok) continue;
+
+    const evidence = await live.lookupById?.(id, lookupTimeoutMs).catch(() => undefined);
+
+    if (evidence === undefined || !isAbsent(evidence))
+      problems.push(
+        `${id}, named by a failed create, was not deleted (${outcome.error ?? "unknown error"}) and no exact lookup found it gone`,
+      );
+  }
+
   if (session === null)
-    return failed.length === 0 && stillPending === 0
+    return failed.length === 0 && stillPending === 0 && problems.length === 0
       ? { destroyed: true, error: null }
       : {
           destroyed: false,
@@ -1073,7 +1111,7 @@ async function sweep(input: {
   const undestroyed: { id: string; error: string }[] = [];
 
   for (const id of found) {
-    const outcome = await destroyWithRetry(() => session.destroyById(id), delay);
+    const outcome = await destroyWithRetry(() => session.destroyById(id, false), delay);
 
     if (outcome.ok) destroyed.push(id);
     else undestroyed.push({ id, error: outcome.error ?? "unknown error" });

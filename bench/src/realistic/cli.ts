@@ -42,6 +42,7 @@ import { captureUsage, savedCosts, usageFileSchema } from "./usage-file.js";
 import { pick, type Candidate } from "../cost/picks.js";
 import { reservationResources } from "../billed-resources.js";
 import { agent37DeleteRefusal, agent37UnreadableReason } from "../existence.js";
+import { runOwnershipLabels } from "../ownership.js";
 import { pendingForRun, prepareJournaledApps, reconcileDiscovered } from "../modal-apps.js";
 import { budgetUSD, computeHourly, estimateCost, pricing } from "../pricing.js";
 import { loadProvider, providerRegion, type FactoryOptions } from "../providers.js";
@@ -735,7 +736,7 @@ export async function sweepProviders(
 
       const refused = await bounded(
         `check ${id}`,
-        () => agent37DeleteRefusal(provider, id, answered),
+        () => agent37DeleteRefusal(provider, id, answered, runOwnershipLabels(runId)),
         callTimeoutMs,
       ).catch(() => agent37UnreadableReason);
 

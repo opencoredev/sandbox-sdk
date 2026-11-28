@@ -515,6 +515,9 @@ export async function agent37AwakeMemoryGiB(provider: Provider, signal?: AbortSi
  */
 export const agent37IdLabel = "sandbox_sdk_id";
 
+/** The metadata entry naming the one adapter `create()` call that made an instance (`allocLabel` in its api.ts). */
+const agent37AllocLabel = "sandbox_sdk_alloc";
+
 /**
  * Why the bench must not delete this Agent 37 instance, or undefined when it may. A stamp naming
  * another instance marks a native copy, which carries every label its source has, so it is never
@@ -529,6 +532,31 @@ export function agent37Refusal(instance: z.infer<typeof agent37Instance>, answer
 
   if (!answered && stamp !== instance.id)
     return `Found by its labels without its own ID as ${agent37IdLabel}; no deletion attempted`;
+
+  return undefined;
+}
+
+/**
+ * {@link agent37Refusal}, and then why an instance is not the run's own to delete: its metadata
+ * lacks one of `labels` (the run's, as its creates set them), or the adapter's allocation marker
+ * that every create of its writes. A create error names the instance involved, not always one the
+ * call made, so a named ID proves nothing until this read shows both.
+ */
+export function agent37RunRefusal(
+  instance: z.infer<typeof agent37Instance>,
+  answered: boolean,
+  labels: Readonly<Record<string, string>>,
+) {
+  const refused = agent37Refusal(instance, answered);
+
+  if (refused !== undefined) return refused;
+  const metadata = instance.metadata ?? {};
+
+  if (Object.entries(labels).some(([key, value]) => metadata[key] !== value))
+    return "Does not carry this run's labels; no deletion attempted";
+
+  if (!z.string().min(1).safeParse(metadata[agent37AllocLabel]).success)
+    return "Carries no allocation marker of the adapter's create; no deletion attempted";
 
   return undefined;
 }
@@ -566,24 +594,22 @@ async function readAgent37Instance(provider: Provider, id: string, signal?: Abor
 }
 
 /**
- * {@link agent37Refusal} for `id`, read just before its delete (one GET, which never wakes it).
- * Undefined for any other provider and for an instance already gone; a failed read throws, so no
- * delete goes out unchecked.
+ * {@link agent37RunRefusal} for `id`, read just before its delete (one GET, which never wakes it),
+ * against the run's `labels`. Undefined for any other provider and for an instance already gone; a
+ * failed read throws, so no delete goes out unchecked.
  */
 export async function agent37DeleteRefusal(
   provider: Provider,
   id: string,
   answered: boolean,
+  labels: Readonly<Record<string, string>>,
   signal?: AbortSignal,
 ) {
   if (provider.name !== "agent37") return undefined;
   const instance = await readAgent37Instance(provider, id, signal);
 
-  return instance === undefined ? undefined : agent37Refusal(instance, answered);
+  return instance === undefined ? undefined : agent37RunRefusal(instance, answered, labels);
 }
-
-/** The metadata entry naming the one adapter `create()` call that made an instance (`allocLabel` in its api.ts). */
-const agent37AllocLabel = "sandbox_sdk_alloc";
 
 /**
  * The labels an Agent 37 instance's ownership is proven by, from a native read of its exact ID. The

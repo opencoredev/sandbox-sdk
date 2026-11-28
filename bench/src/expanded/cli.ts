@@ -55,6 +55,7 @@ import {
   assertJournalFree,
   hasRunOwnership,
   labelOnlyReason,
+  runOwnershipLabels,
   verifyRunOwnership,
   writeOwnership,
 } from "../ownership.js";
@@ -454,7 +455,7 @@ class LiveSandboxes {
       } else {
         // Agent 37: a native copy is never deleted; its refusal is what the run reports.
         const refused = await deadline(deleteLeft(), () =>
-          agent37DeleteRefusal(provider.provider, id, true),
+          agent37DeleteRefusal(provider.provider, id, true, runOwnershipLabels(this.runId)),
         );
 
         if (refused !== undefined) {

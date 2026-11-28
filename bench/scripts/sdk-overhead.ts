@@ -1549,6 +1549,7 @@ async function measureProvider(name: string): Promise<ProviderReport> {
           const named = namedCreateCleanup(
             provider,
             error instanceof sdk.SandboxError ? error : null,
+            label,
           );
 
           if (named !== undefined) {
@@ -1710,7 +1711,7 @@ async function sweep(provider: Provider): Promise<number | null> {
     for (const info of await sdk.listSandboxes(provider, { labels: label })) {
       const refused =
         provider.name === "agent37"
-          ? await agent37ReadRefusal(info.id, false).catch(() => agent37UnreadableReason)
+          ? await agent37ReadRefusal(info.id, false, label).catch(() => agent37UnreadableReason)
           : undefined;
 
       if (refused !== undefined) {

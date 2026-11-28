@@ -35,6 +35,9 @@ async function scratch() {
   return dir;
 }
 
+/** The labels the unit checks below expect: one run's. */
+const mine = { "sandbox-bench-run": "r1", "sandbox-sdk": "1" };
+
 const runLabels = (run: string) => ({ "sandbox-bench-run": run, "sandbox-sdk": "1" });
 
 /** A memory sandbox provider named agent37, bound with test credentials as `loadProvider` binds one. */
@@ -140,9 +143,12 @@ describe("Agent 37 copies in the realistic sweep", () => {
       [legacy.id, null],
     ]);
 
-    fakeReads(async (id) =>
-      (await base.list({})).some((s) => s.id === id) ? stamps.get(id) : undefined,
+    // Every instance reads natively with the run's labels, as Agent 37 keeps them.
+    fakeReads(
+      async (id) => ((await base.list({})).some((s) => s.id === id) ? stamps.get(id) : undefined),
+      async () => runLabels(run),
     );
+
     const notes: object[] = [];
 
     const result = await sweepProviders(
@@ -194,14 +200,22 @@ describe("Agent 37 copies in the sustained-CPU and sdk-overhead sweeps", () => {
       [unstamped.id, null],
     ]);
 
-    fakeReads(async (id) => stamps.get(id));
+    fakeReads(
+      async (id) => stamps.get(id),
+      async () => mine,
+    );
 
-    await expect(destroyCheckedById(p, copy.id, false)).rejects.toThrow(copyReason);
-    await expect(destroyCheckedById(p, copy.id, true)).rejects.toThrow(copyReason);
-    await expect(destroyCheckedById(p, unstamped.id, false)).rejects.toThrow(/without its own ID/);
-    await destroyCheckedById(p, own.id, false);
-    await destroyCheckedById(p, "gone", false);
-    await destroyCheckedById(p, unstamped.id, true);
+    await expect(destroyCheckedById(p, copy.id, false, mine)).rejects.toThrow(copyReason);
+    await expect(destroyCheckedById(p, copy.id, true, mine)).rejects.toThrow(copyReason);
+    await expect(destroyCheckedById(p, unstamped.id, false, mine)).rejects.toThrow(
+      /without its own ID/,
+    );
+    await destroyCheckedById(p, own.id, false, mine);
+    await destroyCheckedById(p, "gone", false, mine);
+    await expect(
+      destroyCheckedById(p, unstamped.id, true, { ...mine, "sandbox-bench-run": "r2" }),
+    ).rejects.toThrow(/this run's labels/);
+    await destroyCheckedById(p, unstamped.id, true, mine);
     expect(destroyed).toEqual([own.id, "gone", unstamped.id]);
   });
 
@@ -215,14 +229,20 @@ describe("Agent 37 copies in the sustained-CPU and sdk-overhead sweeps", () => {
       ["bare", null],
     ]);
 
-    fakeReads(async (id) => stamps.get(id));
+    fakeReads(
+      async (id) => stamps.get(id),
+      async () => mine,
+    );
 
-    await expect(agent37ReadRefusal("copy", false)).resolves.toMatch(copyReason);
-    await expect(agent37ReadRefusal("bare", false)).resolves.toMatch(/without its own ID/);
-    await expect(agent37ReadRefusal("own", false)).resolves.toBeUndefined();
-    await expect(agent37ReadRefusal("gone", false)).resolves.toBeUndefined();
-    await expect(agent37ReadRefusal("bare", true)).resolves.toBeUndefined();
-    await expect(agent37ReadRefusal("copy", true)).resolves.toMatch(copyReason);
+    await expect(agent37ReadRefusal("copy", false, mine)).resolves.toMatch(copyReason);
+    await expect(agent37ReadRefusal("bare", false, mine)).resolves.toMatch(/without its own ID/);
+    await expect(agent37ReadRefusal("own", false, mine)).resolves.toBeUndefined();
+    await expect(agent37ReadRefusal("gone", false, mine)).resolves.toBeUndefined();
+    await expect(agent37ReadRefusal("bare", true, mine)).resolves.toBeUndefined();
+    await expect(agent37ReadRefusal("copy", true, mine)).resolves.toMatch(copyReason);
+    await expect(
+      agent37ReadRefusal("bare", true, { ...mine, "sandbox-bench-run": "r2" }),
+    ).resolves.toMatch(/this run's labels/);
   });
 });
 
@@ -232,12 +252,18 @@ describe("sdk-overhead's cleanup of a failed Agent 37 create", () => {
     vi.stubEnv("AGENT37_API_URL", undefined);
     const destroyed: string[] = [];
 
+    // `other-run-1` is another run's instance, stamped with its own ID: an error naming it proves
+    // nothing about who made it.
     const stamps = new Map<string, string | null>([
       ["named-1", null],
       ["copy-1", "named-1"],
+      ["other-run-1", "other-run-1"],
     ]);
 
-    fakeReads(async (id) => stamps.get(id));
+    fakeReads(
+      async (id) => stamps.get(id),
+      async (id) => (id === "other-run-1" ? { ...mine, "sandbox-bench-run": "r2" } : mine),
+    );
 
     const failed = (sandboxId: string, provider = "agent37") =>
       new SandboxError("stamp unverified", { code: "outcome_unknown", provider, sandboxId });
@@ -249,15 +275,18 @@ describe("sdk-overhead's cleanup of a failed Agent 37 create", () => {
       },
     });
 
-    const named = namedCreateCleanup(target("agent37"), failed("named-1"));
+    const named = namedCreateCleanup(target("agent37"), failed("named-1"), mine);
 
     expect(named?.id).toBe("named-1");
     await named?.destroy();
     await expect(
-      namedCreateCleanup(target("agent37"), failed("copy-1"))?.destroy(),
+      namedCreateCleanup(target("agent37"), failed("copy-1"), mine)?.destroy(),
     ).rejects.toThrow(copyReason);
-    expect(namedCreateCleanup(target("styne"), failed("named-2", "styne"))).toBeUndefined();
-    expect(namedCreateCleanup(target("agent37"), null)).toBeUndefined();
+    await expect(
+      namedCreateCleanup(target("agent37"), failed("other-run-1"), mine)?.destroy(),
+    ).rejects.toThrow(/this run's labels/);
+    expect(namedCreateCleanup(target("styne"), failed("named-2", "styne"), mine)).toBeUndefined();
+    expect(namedCreateCleanup(target("agent37"), null, mine)).toBeUndefined();
     expect(destroyed).toEqual(["named-1"]);
   });
 });

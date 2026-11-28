@@ -21,6 +21,7 @@ import { z } from "zod";
 import type { AttemptApp } from "./apps.js";
 import { lifecycleOf } from "../cost/attempt-input.js";
 import { agent37DeleteRefusal, agent37UnreadableReason } from "../existence.js";
+import { runOwnershipLabels } from "../ownership.js";
 import { providerMember } from "../providers.js";
 import { runAttempt, SlotTimeout, type AttemptEnvironment, type AttemptPlan } from "./attempt.js";
 import type { Clock } from "./gaps.js";
@@ -802,7 +803,9 @@ export async function runRound(plan: RoundPlan): Promise<RoundReport> {
         const answered = plan.created.has(id) || unconfirmed.includes(id);
 
         const refusal = await within(
-          agent37DeleteRefusal(entry.provider, id, answered).catch(() => agent37UnreadableReason),
+          agent37DeleteRefusal(entry.provider, id, answered, runOwnershipLabels(plan.runId)).catch(
+            () => agent37UnreadableReason,
+          ),
           destroyTimeoutMs,
         );
 

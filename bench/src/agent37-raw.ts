@@ -12,6 +12,7 @@ import {
   agent37Instance,
   agent37InstanceList,
   agent37Refusal,
+  agent37RunRefusal,
 } from "./existence.js";
 import { rawOwnerLabel, rawReadyMs, rawRequestMs } from "./maritime-raw.js";
 import { namedByFailedCreate } from "./ownership.js";
@@ -225,12 +226,14 @@ const agent37Gone = z.object({ status: z.literal(404) });
 
 /**
  * For `scripts/sdk-overhead.ts`: the instance a failed create named ({@link namedByFailedCreate}),
- * with the delete that reads it first and refuses a native copy. Undefined for any other provider,
- * or when the error names none.
+ * with the delete that reads it first and refuses one that lacks the run's `labels`, the
+ * adapter's allocation marker, or its own stamp ({@link agent37RunRefusal}). Undefined for any
+ * other provider, or when the error names none.
  */
 export function namedCreateCleanup(
   provider: Pick<Provider, "name" | "destroy">,
   failed: SandboxError | null,
+  labels: Readonly<Record<string, string>>,
 ) {
   const id = namedByFailedCreate(provider.name, failed);
 
@@ -239,7 +242,7 @@ export function namedCreateCleanup(
   return {
     id,
     destroy: async () => {
-      const refused = await agent37ReadRefusal(id, true);
+      const refused = await agent37ReadRefusal(id, true, labels);
 
       if (refused !== undefined) throw new Error(refused);
       await provider.destroy(id);
@@ -248,11 +251,15 @@ export function namedCreateCleanup(
 }
 
 /**
- * {@link agent37Refusal} for an instance a sweep found by the run's labels, or one the run recorded
- * (`answered`), read with the run's key just before its delete; undefined once it is gone. A failed
- * read throws.
+ * {@link agent37RunRefusal} for an instance a sweep found by the run's `labels`, or one the run
+ * recorded (`answered`), read with the run's key just before its delete; undefined once it is
+ * gone. A failed read throws.
  */
-export async function agent37ReadRefusal(id: string, answered: boolean) {
+export async function agent37ReadRefusal(
+  id: string,
+  answered: boolean,
+  labels: Readonly<Record<string, string>>,
+) {
   try {
     const instance = agent37Instance.parse(
       await (await agent37Call(`/instances/${encodeURIComponent(id)}`)).json(),
@@ -260,7 +267,7 @@ export async function agent37ReadRefusal(id: string, answered: boolean) {
 
     if (instance.id !== id) throw new Error("Agent 37 instance read answered another ID");
 
-    return agent37Refusal(instance, answered);
+    return agent37RunRefusal(instance, answered, labels);
   } catch (error) {
     if (agent37Gone.safeParse(error).success) return undefined;
     throw error;

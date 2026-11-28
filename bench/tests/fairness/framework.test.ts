@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
+import { SandboxError } from "@opencoredev/sandbox-sdk";
 import { exitCodeOf, parseCli } from "../../src/fairness/cli.js";
 import {
   CheckStop,
@@ -401,6 +402,72 @@ describe("runCheck", () => {
     );
 
     expect(asideLogs).toHaveLength(1);
+  });
+});
+
+describe("an Agent 37 create that failed naming its sandbox", () => {
+  /**
+   * One attempt on agent37 whose only create fails after allocating `named-1`, which no listing
+   * shows. `deletes`: the exact-read delete by ID succeeds; `absent`: an exact lookup reads it gone.
+   */
+  async function attempt(input: { readonly deletes: boolean; readonly absent?: boolean }) {
+    const out = await outDir();
+    const byId: [string, boolean][] = [];
+
+    const session: Session = {
+      create: async () => {
+        throw new SandboxError("mark unconfirmed", {
+          code: "outcome_unknown",
+          provider: "agent37",
+          sandboxId: "named-1",
+        });
+      },
+      leftovers: async () => [],
+      destroyById: async (id, answered) => {
+        byId.push([id, answered]);
+
+        if (!input.deletes) throw new Error("not this run's");
+      },
+      lookupById: async () => ({
+        result: input.absent ? "not-found" : "present",
+        checkedAt: new Date().toISOString(),
+        method: "fake",
+      }),
+    };
+
+    const outcome = await runCheck(
+      check(),
+      [providerSetup("agent37")],
+      { runId: "r1", out, concurrency: 1 },
+      dependencies(async () => ({ kind: "ready", session })),
+    );
+
+    return { byId, outcome, entry: outcome.report.providers[0] };
+  }
+
+  it("deletes it by its ID, as answered", async () => {
+    const { byId, entry, outcome } = await attempt({ deletes: true });
+
+    expect(byId).toEqual([["named-1", true]]);
+    expect(entry).toMatchObject({ destroyed: true });
+    expect(outcome.cleanupProblems).toEqual([]);
+  });
+
+  it("reports one it could not delete and no exact lookup found gone, never destroyed", async () => {
+    const { entry, outcome } = await attempt({ deletes: false });
+
+    expect(entry).toMatchObject({ destroyed: false });
+    expect(outcome.cleanupProblems).toEqual([
+      expect.objectContaining({
+        error: expect.stringContaining("named-1, named by a failed create"),
+      }),
+    ]);
+  });
+
+  it("settles one whose delete failed once an exact lookup reads it gone", async () => {
+    const { entry } = await attempt({ deletes: false, absent: true });
+
+    expect(entry).toMatchObject({ destroyed: true });
   });
 });
 

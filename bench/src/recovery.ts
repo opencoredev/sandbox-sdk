@@ -17,6 +17,7 @@ import {
   type CleanupResolution,
   answeredSandboxesOnly,
   labelOnlyReason,
+  runOwnershipLabels,
   snapshotProvenanceSchema,
 } from "./ownership.js";
 import {
@@ -641,7 +642,7 @@ export async function reapRun(
     const deleteCandidate = async (id: string) => {
       // Agent 37: a native copy is never deleted, and one unreadable here is not deleted unchecked.
       const refused = await deadline(config["timeout-ms"], () =>
-        agent37DeleteRefusal(p.provider, id, recorded(id)),
+        agent37DeleteRefusal(p.provider, id, recorded(id), runOwnershipLabels(config.run)),
       ).catch(() => agent37UnreadableReason);
 
       if (refused !== undefined) {

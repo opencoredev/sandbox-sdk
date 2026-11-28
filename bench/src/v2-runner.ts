@@ -108,6 +108,7 @@ import {
   type CleanupReview,
   answeredSandboxesOnly,
   labelOnlyReason,
+  runOwnershipLabels,
   proveSnapshotSource,
   type SnapshotProvenance,
   snapshotProvenanceSchema,
@@ -1213,7 +1214,7 @@ export async function runV2(
       try {
         // Agent 37: a native copy is never deleted, and one unreadable here is not deleted unchecked.
         refused = await deadline(stepMs(), () =>
-          agent37DeleteRefusal(loaded.provider, id, true),
+          agent37DeleteRefusal(loaded.provider, id, true, runOwnershipLabels(config.run)),
         ).catch(() => agent37UnreadableReason);
 
         verified =

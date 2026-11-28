@@ -790,7 +790,7 @@ export const openLiveSession: OpenSession = async (setup, plan) => {
         };
       },
       leftovers: () => listedLeftovers(provider, labels),
-      destroyById: (id, answered) => destroyCheckedById(provider, id, answered),
+      destroyById: (id, answered) => destroyCheckedById(provider, id, answered, labels),
     },
   };
 };
