@@ -76,6 +76,13 @@ workspace, template `agent37-base`, default `2x4` size, `default` type).
 - `find(key)` lists instances whose metadata holds the key and skips `failed`
   ones. `connect` is a read and never wakes a sleeping instance.
 
+- Trust boundary: identity is the metadata the adapter writes. A bare native
+  fork made with the workspace key copies an instance's name and metadata, so
+  it is indistinguishable from the original by any field the API returns. A
+  reconcile that finds more than one instance with a call's allocation ID
+  adopts none (`outcome_unknown`); a native fork made while a create or
+  snapshot is still settling, with the original gone, is out of scope.
+
 ## Commands
 
 - Each user command runs as `set -- wrapper cwd command tag stdin` followed by

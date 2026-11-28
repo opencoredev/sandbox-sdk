@@ -425,10 +425,19 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
   ): Promise<ExecAnswer> {
     let lost = 0;
     let refused = 0;
+    // The last moment the command was known not to have ended: Agent 37 remembers its name until at
+    // least 5 minutes after that.
     let anchor = Date.now();
 
     for (;;) {
       if (signal?.aborted) throw fail("the command was cancelled", "aborted", { sandboxId: id });
+
+      if (lost > 0 && Date.now() - anchor >= replayWindowMs)
+        throw fail(
+          "the exec answer was lost too late to send the command again safely; it may have run",
+          "outcome_unknown",
+          { sandboxId: id },
+        );
 
       try {
         return parseExec(
@@ -453,17 +462,13 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
 
         if (execRefused(error) && refused < 8) {
           await delay(backoffMs(refused++), signal);
-          anchor = Date.now();
+
+          // A refused resend says nothing about an earlier send whose answer was lost.
+          if (lost === 0) anchor = Date.now();
           continue;
         }
 
         if (isUnknown(error) && lost < 3) {
-          if (Date.now() - anchor >= replayWindowMs)
-            throw fail(
-              "the exec answer was lost too late to send the command again safely; it may have run",
-              "outcome_unknown",
-              { sandboxId: id },
-            );
           lost++;
           continue;
         }
@@ -646,7 +651,7 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
     const rest = decoder.decode();
 
     if (rest) onChunk({ stream, text: rest });
-    await shell(id, `rm -f -- ${quote(path)}`).catch(() => {});
+    await shell(id, `rm -f -- ${quote(path)}`, signal).catch(() => {});
   }
 
   const timedOut: ExecResult = { exitCode: null, timedOut: true };

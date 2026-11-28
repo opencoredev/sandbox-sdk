@@ -76,6 +76,41 @@ describe("Agent 37 review regressions", () => {
     expect(await readFile(join(root, "workspace/count"), "utf8")).toBe("once\n");
   });
 
+  test("a refused resend after a lost answer does not extend the window for sending again", async () => {
+    let skew = 0;
+    const now = Date.now.bind(Date);
+    vi.spyOn(Date, "now").mockImplementation(() => now() + skew);
+    let calls = 0;
+
+    await using box = await createSandbox(
+      provider(async (url, init, next) => {
+        if (!url.endsWith("/exec") || !bodyOf(init).includes("echo twice")) return next(url, init);
+        calls++;
+
+        if (calls === 1) {
+          await next(url, init);
+          skew += 200_000;
+          throw new TypeError("fetch failed");
+        }
+
+        if (calls === 2) {
+          skew += 110_000;
+          throw new TypeError("fetch failed", { cause: { code: "ECONNREFUSED" } });
+        }
+
+        return next(url, init);
+      }),
+    );
+
+    await expect(Promise.resolve(box.run("echo twice >> /workspace/count2"))).rejects.toMatchObject(
+      {
+        code: "outcome_unknown",
+      },
+    );
+    const root = fake.instances.get(box.id)?.root ?? "";
+    expect(await readFile(join(root, "workspace/count2"), "utf8")).toBe("twice\n");
+  });
+
   test("a create answered with an unreadable body is found by its allocation marker", async () => {
     const before = new Set(fake.instances.keys());
 
