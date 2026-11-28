@@ -6,7 +6,13 @@
  */
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { createSandbox, type CreateOptions, type Sandbox } from "@opencoredev/sandbox-sdk";
+import {
+  createSandbox,
+  SandboxError,
+  type CreateOptions,
+  type Sandbox,
+} from "@opencoredev/sandbox-sdk";
+import { namedByFailedCreate } from "../ownership.js";
 import type { Provider } from "@opencoredev/sandbox-sdk/provider";
 import { ProviderTrace, traceProvider, type Clock } from "./gaps.js";
 import {
@@ -312,6 +318,14 @@ export async function runAttempt(plan: AttemptPlan, environment: AttemptEnvironm
 
       if (!box) await environment.onCreateFailed?.(plan.provider.name, error).catch(() => {});
 
+      // Agent 37: the sandbox a failed create named stays recorded and unconfirmed, so cleanup
+      // deletes it by its exact ID or counts it as left over.
+      const named = box
+        ? undefined
+        : namedByFailedCreate(plan.provider.name, error instanceof SandboxError ? error : null);
+
+      if (named !== undefined) sandboxIds.push(named);
+
       completion = {
         kind: "incomplete",
         reason: signal.aborted ? "slot-timeout" : box ? "error" : "create-failed",
@@ -402,7 +416,7 @@ export async function runAttempt(plan: AttemptPlan, environment: AttemptEnvironm
     endedAt: clock.now(),
     startOffsetMs: startedAt - plan.slotStartedAt,
     completion,
-    deletionConfirmed: box ? deletionConfirmed : true,
+    deletionConfirmed: box ? deletionConfirmed : sandboxIds.length === 0,
     phases,
     steps,
     downloads,

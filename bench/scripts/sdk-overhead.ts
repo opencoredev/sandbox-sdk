@@ -27,7 +27,12 @@ import {
 } from "../src/microsandbox-raw.js";
 import { adapterSpec } from "../src/providers.js";
 import { buddyRun, buddyWrite, createRawBuddy } from "../src/buddy-raw.js";
-import { agent37ListedRefusal, agent37Run, createRawAgent37 } from "../src/agent37-raw.js";
+import {
+  agent37ReadRefusal,
+  agent37Run,
+  createRawAgent37,
+  namedCreateCleanup,
+} from "../src/agent37-raw.js";
 import { agent37UnreadableReason } from "../src/existence.js";
 
 type Sdk = typeof Core;
@@ -1507,6 +1512,7 @@ async function measureProvider(name: string): Promise<ProviderReport> {
   }
 
   const nativeBoxes: NativeBox[] = [];
+  const namedByCreates = new Set<string>();
   let createMs = 0;
 
   // Adapters are plain objects whose methods close over their own state, so a copy
@@ -1533,7 +1539,27 @@ async function measureProvider(name: string): Promise<ProviderReport> {
 
       const ours = async () => {
         const start = performance.now();
-        const box = await sdk.createSandbox(tracked, { labels: label });
+        let box: Core.Sandbox;
+
+        try {
+          box = await sdk.createSandbox(tracked, { labels: label });
+        } catch (error) {
+          // Agent 37: the instance a failed create named may be one no listing shows, so it is
+          // destroyed by ID after the exact-read check, or counted as left over.
+          const named = namedCreateCleanup(
+            provider,
+            error instanceof sdk.SandboxError ? error : null,
+          );
+
+          if (named !== undefined) {
+            report.sdkIds.push(named.id);
+            namedByCreates.add(named.id);
+            live.set(named.id, named.destroy);
+          }
+
+          throw error;
+        }
+
         const totalMs = performance.now() - start;
         report.sandboxesCreated++;
         report.sdkIds.push(box.id);
@@ -1610,7 +1636,11 @@ async function measureProvider(name: string): Promise<ProviderReport> {
     }
   }
 
-  report.leftover = await sweep(provider);
+  // A failed create's named instance whose delete failed is one the sweep's listing may not show.
+  const unlisted = [...namedByCreates].filter((id) => live.has(id)).length;
+  const swept = await sweep(provider);
+
+  report.leftover = swept === null ? null : swept + unlisted;
 
   try {
     report.nativeLeftover = (
@@ -1672,7 +1702,7 @@ async function measureProvider(name: string): Promise<ProviderReport> {
 }
 
 // Destroys anything still labelled with this run and returns how many remain afterwards. An Agent 37
-// instance agent37ListedRefusal keeps (or cannot read) is never deleted, and counts as remaining.
+// instance agent37ReadRefusal keeps (or cannot read) is never deleted, and counts as remaining.
 async function sweep(provider: Provider): Promise<number | null> {
   try {
     let kept = 0;
@@ -1680,7 +1710,7 @@ async function sweep(provider: Provider): Promise<number | null> {
     for (const info of await sdk.listSandboxes(provider, { labels: label })) {
       const refused =
         provider.name === "agent37"
-          ? await agent37ListedRefusal(info.id).catch(() => agent37UnreadableReason)
+          ? await agent37ReadRefusal(info.id, false).catch(() => agent37UnreadableReason)
           : undefined;
 
       if (refused !== undefined) {

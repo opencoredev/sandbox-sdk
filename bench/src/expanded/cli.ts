@@ -451,7 +451,8 @@ class LiveSandboxes {
         await deadline(deleteLeft(), () =>
           this.deletions.start(provider.name, id, () => box.destroy()),
         );
-      } else if (await verifyRunOwnership(provider.provider, id, this.runId, deleteLeft())) {
+      } else {
+        // Agent 37: a native copy is never deleted; its refusal is what the run reports.
         const refused = await deadline(deleteLeft(), () =>
           agent37DeleteRefusal(provider.provider, id, true),
         );
@@ -462,10 +463,12 @@ class LiveSandboxes {
           return false;
         }
 
-        await deadline(deleteLeft(), () =>
-          this.deletions.start(provider.name, id, () => provider.provider.destroy(id)),
-        );
-      } else deleteError = "no delete sent: the exact ID does not list with this run's labels";
+        if (await verifyRunOwnership(provider.provider, id, this.runId, deleteLeft()))
+          await deadline(deleteLeft(), () =>
+            this.deletions.start(provider.name, id, () => provider.provider.destroy(id)),
+          );
+        else deleteError = "no delete sent: the exact ID does not show this run's labels";
+      }
     } catch (error) {
       deleteError =
         error instanceof DeadlineError

@@ -538,17 +538,11 @@ export const agent37UnreadableReason =
   "Agent 37 instance unreadable before its delete; no deletion attempted";
 
 /**
- * {@link agent37Refusal} for `id`, read just before its delete (one GET, which never wakes it).
- * Undefined for any other provider and for an instance already gone; a failed read throws, so no
- * delete goes out unchecked.
+ * One Agent 37 instance read natively by its exact ID through the adapter instance's connection (one
+ * GET, which never wakes it); undefined on Agent 37's own `404 not_found`. Any other failed read
+ * throws.
  */
-export async function agent37DeleteRefusal(
-  provider: Provider,
-  id: string,
-  answered: boolean,
-  signal?: AbortSignal,
-) {
-  if (provider.name !== "agent37") return undefined;
+async function readAgent37Instance(provider: Provider, id: string, signal?: AbortSignal) {
   const { apiKey, baseUrl } = connectionOf(provider, "agent37");
 
   const response = await fetch(
@@ -568,7 +562,60 @@ export async function agent37DeleteRefusal(
 
   if (instance.id !== id) throw new Error("Agent 37 instance read answered another ID");
 
-  return agent37Refusal(instance, answered);
+  return instance;
+}
+
+/**
+ * {@link agent37Refusal} for `id`, read just before its delete (one GET, which never wakes it).
+ * Undefined for any other provider and for an instance already gone; a failed read throws, so no
+ * delete goes out unchecked.
+ */
+export async function agent37DeleteRefusal(
+  provider: Provider,
+  id: string,
+  answered: boolean,
+  signal?: AbortSignal,
+) {
+  if (provider.name !== "agent37") return undefined;
+  const instance = await readAgent37Instance(provider, id, signal);
+
+  return instance === undefined ? undefined : agent37Refusal(instance, answered);
+}
+
+/** The metadata entry naming the one adapter `create()` call that made an instance (`allocLabel` in its api.ts). */
+const agent37AllocLabel = "sandbox_sdk_alloc";
+
+/**
+ * The labels an Agent 37 instance's ownership is proven by, from a native read of its exact ID. The
+ * SDK's listing hides an instance until its stamp lands, after setup, so a create that failed after
+ * allocating leaves one only this read shows. Undefined when the instance is gone or going, is a
+ * snapshot fork, carries no adapter allocation marker, or is a native copy ({@link agent37Refusal});
+ * otherwise its string metadata, for the run's labels to be checked against.
+ */
+export async function agent37OwnershipLabels(
+  provider: Provider,
+  id: string,
+  signal?: AbortSignal,
+): Promise<Record<string, string> | undefined> {
+  const instance = await readAgent37Instance(provider, id, signal);
+  const metadata = instance?.metadata ?? {};
+
+  if (
+    instance === undefined ||
+    agent37Ending.has(instance.status) ||
+    metadata[agent37SnapshotLabel] !== undefined ||
+    !z.string().min(1).safeParse(metadata[agent37AllocLabel]).success ||
+    agent37Refusal(instance, true) !== undefined
+  )
+    return undefined;
+
+  return Object.fromEntries(
+    Object.entries(metadata).flatMap(([key, value]) => {
+      const label = z.string().safeParse(value);
+
+      return label.success ? [[key, label.data]] : [];
+    }),
+  );
 }
 
 /**

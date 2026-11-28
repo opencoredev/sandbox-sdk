@@ -3,14 +3,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
+import { SandboxError } from "@opencoredev/sandbox-sdk";
 import { memory } from "@opencoredev/sandbox-sdk/memory";
-import type { Provider } from "@opencoredev/sandbox-sdk/provider";
-import { agent37ListedRefusal, createRawAgent37 } from "../src/agent37-raw.js";
+import type { CreateInput, Labels, Provider } from "@opencoredev/sandbox-sdk/provider";
+import { agent37ReadRefusal, createRawAgent37, namedCreateCleanup } from "../src/agent37-raw.js";
 import { fingerprintOf } from "../src/connections.js";
 import { agent37IdLabel, agent37Refusal } from "../src/existence.js";
 import { expandedCommand } from "../src/expanded/cli.js";
 import { rawOwnerLabel } from "../src/maritime-raw.js";
-import { destroyListed, labelOnlyReason } from "../src/ownership.js";
+import { destroyCheckedById, labelOnlyReason } from "../src/ownership.js";
 import { sweepProviders } from "../src/realistic/cli.js";
 import { attributionFor } from "../src/realistic/slots.js";
 import { reapRun } from "../src/recovery.js";
@@ -53,11 +54,19 @@ function memoryAgent37() {
   return { base, p, destroyed };
 }
 
+/** The labels of a sandbox `base` still holds, as Agent 37 reads them back. */
+const memoryLabels = (base: Provider) => async (id: string) =>
+  (await base.list({})).find((s) => s.id === id)?.labels ?? {};
+
 /**
- * Agent 37's instance reads: an ID `stampOf` answers for reads running with that SDK stamp in its
- * metadata (null: no stamp); undefined answers `404 not_found`. Returns every call.
+ * Agent 37's instance reads: an ID `stampOf` answers for reads running with `labelsOf` and the
+ * adapter's allocation marker in its metadata, and that SDK stamp (null: no stamp); undefined answers
+ * `404 not_found`. Returns every call.
  */
-function fakeReads(stampOf: (id: string) => Promise<string | null | undefined>) {
+function fakeReads(
+  stampOf: (id: string) => Promise<string | null | undefined>,
+  labelsOf: (id: string) => Promise<Record<string, string>> = async () => ({}),
+) {
   const calls: string[] = [];
 
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
@@ -72,10 +81,12 @@ function fakeReads(stampOf: (id: string) => Promise<string | null | undefined>) 
     if (stamp === undefined)
       return Response.json({ error: { code: "not_found" } }, { status: 404 });
 
+    const metadata = { ...(await labelsOf(id)), sandbox_sdk_alloc: "a" };
+
     return Response.json({
       id,
       status: "running",
-      metadata: stamp === null ? {} : { [agent37IdLabel]: stamp },
+      metadata: stamp === null ? metadata : { ...metadata, [agent37IdLabel]: stamp },
     });
   });
 
@@ -170,7 +181,7 @@ describe("Agent 37 copies in the realistic sweep", () => {
 });
 
 describe("Agent 37 copies in the sustained-CPU and sdk-overhead sweeps", () => {
-  it("destroyListed deletes only an instance stamped with its own ID, or one already gone", async () => {
+  it("destroyCheckedById deletes its own, an answered unstamped one, or one gone; never a copy", async () => {
     vi.stubEnv("AGENT37_API_KEY", "sk_live_testkey0123456789");
     const { base, p, destroyed } = memoryAgent37();
     const own = await base.create({ labels: {} });
@@ -185,14 +196,16 @@ describe("Agent 37 copies in the sustained-CPU and sdk-overhead sweeps", () => {
 
     fakeReads(async (id) => stamps.get(id));
 
-    await expect(destroyListed(p, copy.id)).rejects.toThrow(copyReason);
-    await expect(destroyListed(p, unstamped.id)).rejects.toThrow(/without its own ID/);
-    await destroyListed(p, own.id);
-    await destroyListed(p, "gone");
-    expect(destroyed).toEqual([own.id, "gone"]);
+    await expect(destroyCheckedById(p, copy.id, false)).rejects.toThrow(copyReason);
+    await expect(destroyCheckedById(p, copy.id, true)).rejects.toThrow(copyReason);
+    await expect(destroyCheckedById(p, unstamped.id, false)).rejects.toThrow(/without its own ID/);
+    await destroyCheckedById(p, own.id, false);
+    await destroyCheckedById(p, "gone", false);
+    await destroyCheckedById(p, unstamped.id, true);
+    expect(destroyed).toEqual([own.id, "gone", unstamped.id]);
   });
 
-  it("agent37ListedRefusal, the sdk-overhead sweep's read, refuses a copy and an unstamped one", async () => {
+  it("agent37ReadRefusal, the sdk-overhead read, refuses a copy, and an unstamped one found by labels", async () => {
     vi.stubEnv("AGENT37_API_KEY", "sk_live_testkey0123456789");
     vi.stubEnv("AGENT37_API_URL", undefined);
 
@@ -204,10 +217,48 @@ describe("Agent 37 copies in the sustained-CPU and sdk-overhead sweeps", () => {
 
     fakeReads(async (id) => stamps.get(id));
 
-    await expect(agent37ListedRefusal("copy")).resolves.toMatch(copyReason);
-    await expect(agent37ListedRefusal("bare")).resolves.toMatch(/without its own ID/);
-    await expect(agent37ListedRefusal("own")).resolves.toBeUndefined();
-    await expect(agent37ListedRefusal("gone")).resolves.toBeUndefined();
+    await expect(agent37ReadRefusal("copy", false)).resolves.toMatch(copyReason);
+    await expect(agent37ReadRefusal("bare", false)).resolves.toMatch(/without its own ID/);
+    await expect(agent37ReadRefusal("own", false)).resolves.toBeUndefined();
+    await expect(agent37ReadRefusal("gone", false)).resolves.toBeUndefined();
+    await expect(agent37ReadRefusal("bare", true)).resolves.toBeUndefined();
+    await expect(agent37ReadRefusal("copy", true)).resolves.toMatch(copyReason);
+  });
+});
+
+describe("sdk-overhead's cleanup of a failed Agent 37 create", () => {
+  it("deletes the instance the error named after its exact read, never a copy or another provider's", async () => {
+    vi.stubEnv("AGENT37_API_KEY", "sk_live_testkey0123456789");
+    vi.stubEnv("AGENT37_API_URL", undefined);
+    const destroyed: string[] = [];
+
+    const stamps = new Map<string, string | null>([
+      ["named-1", null],
+      ["copy-1", "named-1"],
+    ]);
+
+    fakeReads(async (id) => stamps.get(id));
+
+    const failed = (sandboxId: string, provider = "agent37") =>
+      new SandboxError("stamp unverified", { code: "outcome_unknown", provider, sandboxId });
+
+    const target = (name: string) => ({
+      name,
+      destroy: async (id: string) => {
+        destroyed.push(id);
+      },
+    });
+
+    const named = namedCreateCleanup(target("agent37"), failed("named-1"));
+
+    expect(named?.id).toBe("named-1");
+    await named?.destroy();
+    await expect(
+      namedCreateCleanup(target("agent37"), failed("copy-1"))?.destroy(),
+    ).rejects.toThrow(copyReason);
+    expect(namedCreateCleanup(target("styne"), failed("named-2", "styne"))).toBeUndefined();
+    expect(namedCreateCleanup(target("agent37"), null)).toBeUndefined();
+    expect(destroyed).toEqual(["named-1"]);
   });
 });
 
@@ -300,9 +351,15 @@ describe("Agent 37 copies in a v2 run and its reap", () => {
     const { base, p } = memoryAgent37();
     const { runV2 } = await import("../src/v2-runner.js");
 
-    fakeReads(async (id) =>
-      (await base.list({})).some((s) => s.id === id) ? "elsewhere" : undefined,
-    );
+    // Each sandbox reads as its own at the create's ownership check, then as a copy of another.
+    const reads = new Map<string, number>();
+
+    fakeReads(async (id) => {
+      if (!(await base.list({})).some((s) => s.id === id)) return undefined;
+      reads.set(id, (reads.get(id) ?? 0) + 1);
+
+      return reads.get(id) === 1 ? id : "elsewhere";
+    }, memoryLabels(base));
     vi.spyOn(process.stdout, "write").mockImplementation(() => true);
     vi.spyOn(process.stderr, "write").mockImplementation(() => true);
 
@@ -350,7 +407,10 @@ describe("Agent 37 copies in a v2 run and its reap", () => {
     const own = await base.create({ labels: runLabels("test") });
     const copy = await base.create({ labels: runLabels("test") });
 
-    fakeReads(async (id) => (id === own.id ? own.id : id === copy.id ? own.id : undefined));
+    fakeReads(
+      async (id) => (id === own.id ? own.id : id === copy.id ? own.id : undefined),
+      memoryLabels(base),
+    );
 
     await writeFile(
       join(out, "ownership.json"),
@@ -385,6 +445,147 @@ describe("Agent 37 copies in a v2 run and its reap", () => {
         reason: expect.stringMatching(copyReason),
       }),
     );
+  }, 30_000);
+});
+
+describe("Agent 37 instances the SDK's listing hides because their stamp never landed", () => {
+  /**
+   * Reaps run "test", its journal holding one instance a create made before it failed, unstamped:
+   * the adapter lists it nowhere, as the SDK's listing hides an instance until its stamp lands.
+   * `deletable`: its delete succeeds.
+   */
+  async function reap(deletable: boolean) {
+    vi.stubEnv("AGENT37_API_KEY", "sk_live_testkey0123456789");
+    const out = await scratch();
+    const base = memory();
+    const lost = await base.create({ labels: runLabels("test") });
+    const deletes: string[] = [];
+
+    const p = boundFake({
+      ...base,
+      name: "agent37",
+      async list(labels: Labels) {
+        return (await base.list(labels)).filter((s) => s.id !== lost.id);
+      },
+      async destroy(id: string) {
+        deletes.push(id);
+
+        if (!deletable) throw new Error("delete refused");
+        await base.destroy(id);
+      },
+    });
+
+    fakeReads(
+      async (id) => ((await base.list({})).some((s) => s.id === id) ? null : undefined),
+      memoryLabels(base),
+    );
+
+    await writeFile(
+      join(out, "ownership.json"),
+      JSON.stringify({
+        runId: "test",
+        connectionFingerprints: { agent37: await fingerprintOf(p) },
+        resources: [{ provider: "agent37", id: lost.id, kind: "sandbox", parent: null }],
+      }),
+    );
+
+    const printed: string[] = [];
+
+    vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+      printed.push(String(chunk));
+
+      return true;
+    });
+    vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+
+    await reapRun(
+      [{ kind: "ready", name: "agent37", cloud: true, region: null, provider: p }],
+      parseV2(["--providers", "agent37", "--run", "test", "--timeout-ms", "2000", "--out", out]),
+      (s) => s,
+    );
+
+    return {
+      lost: lost.id,
+      deletes,
+      left: (await base.list({})).map((s) => s.id),
+      printed: printed.join(""),
+    };
+  }
+
+  it("reap proves a journaled instance by its exact read and deletes it", async () => {
+    const { lost, deletes, left, printed } = await reap(true);
+
+    expect(deletes).toEqual([lost]);
+    expect(left).toEqual([]);
+    expect(printed).toContain("agent37: 0 leftovers for test");
+  }, 30_000);
+
+  it("reap counts a journaled instance it could not delete as a leftover, never 0", async () => {
+    const { lost, deletes, left, printed } = await reap(false);
+
+    expect(deletes).toEqual([lost]);
+    expect(left).toEqual([lost]);
+    expect(printed).toContain("agent37: 1 leftovers for test");
+  }, 30_000);
+
+  it("the expanded run deletes the instance a failed create named", async () => {
+    vi.stubEnv("AGENT37_API_KEY", "sk_live_testkey0123456789");
+    const out = await scratch();
+    const { base, p, destroyed } = memoryAgent37();
+    let named: string | undefined;
+
+    const failing = boundFake({
+      ...p,
+      async create(input: CreateInput) {
+        const info = await base.create(input);
+
+        named = info.id;
+        throw new SandboxError("stamp unverified", {
+          code: "outcome_unknown",
+          provider: "agent37",
+          sandboxId: info.id,
+        });
+      },
+      // As the SDK's listing does, the unstamped instance is hidden.
+      async list(labels: Labels) {
+        return (await base.list(labels)).filter((s) => s.id !== named);
+      },
+    });
+
+    fakeReads(
+      async (id) => ((await base.list({})).some((s) => s.id === id) ? null : undefined),
+      memoryLabels(base),
+    );
+    vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+
+    await expandedCommand(
+      ["--providers", "agent37", "--scenarios", "file-io", "--timeout-ms", "5000", "--out", out],
+      {
+        load: async (name) =>
+          name === "agent37"
+            ? { kind: "ready", name, cloud: true, region: null, provider: failing }
+            : { kind: "skipped", name, note: "no credentials" },
+        catalog: [
+          {
+            id: "file-io",
+            category: "filesystem",
+            label: "One write",
+            description: "Writes one file.",
+            unit: "files/s",
+            better: "higher",
+            verifyOutput: () => ({ ok: true, value: 1, proof: "written-a.txt" }),
+            async run() {
+              return { value: 1, proof: "written-a.txt" };
+            },
+          },
+        ],
+      },
+    );
+
+    expect(named).toBeDefined();
+    expect(destroyed).toEqual([named]);
+    expect(await base.list({})).toEqual([]);
   }, 30_000);
 });
 

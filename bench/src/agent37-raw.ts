@@ -4,6 +4,8 @@
  * floor is the same API without it.
  */
 import { z } from "zod";
+import type { SandboxError } from "@opencoredev/sandbox-sdk";
+import type { Provider } from "@opencoredev/sandbox-sdk/provider";
 import { agent37Config, credentialedEndpoint } from "./connections.js";
 import {
   agent37IdLabel,
@@ -12,6 +14,7 @@ import {
   agent37Refusal,
 } from "./existence.js";
 import { rawOwnerLabel, rawReadyMs, rawRequestMs } from "./maritime-raw.js";
+import { namedByFailedCreate } from "./ownership.js";
 
 /** The exec host, as the adapter resolves it: AGENT37_EXEC_URL, else Agent 37's own. */
 function execRoot() {
@@ -221,10 +224,35 @@ async function untilRunning(id: string, owner: string) {
 const agent37Gone = z.object({ status: z.literal(404) });
 
 /**
- * {@link agent37Refusal} for an instance a sweep found by the run's labels, read with the run's key
- * just before its delete; undefined once it is gone. A failed read throws.
+ * For `scripts/sdk-overhead.ts`: the instance a failed create named ({@link namedByFailedCreate}),
+ * with the delete that reads it first and refuses a native copy. Undefined for any other provider,
+ * or when the error names none.
  */
-export async function agent37ListedRefusal(id: string) {
+export function namedCreateCleanup(
+  provider: Pick<Provider, "name" | "destroy">,
+  failed: SandboxError | null,
+) {
+  const id = namedByFailedCreate(provider.name, failed);
+
+  if (id === undefined) return undefined;
+
+  return {
+    id,
+    destroy: async () => {
+      const refused = await agent37ReadRefusal(id, true);
+
+      if (refused !== undefined) throw new Error(refused);
+      await provider.destroy(id);
+    },
+  };
+}
+
+/**
+ * {@link agent37Refusal} for an instance a sweep found by the run's labels, or one the run recorded
+ * (`answered`), read with the run's key just before its delete; undefined once it is gone. A failed
+ * read throws.
+ */
+export async function agent37ReadRefusal(id: string, answered: boolean) {
   try {
     const instance = agent37Instance.parse(
       await (await agent37Call(`/instances/${encodeURIComponent(id)}`)).json(),
@@ -232,7 +260,7 @@ export async function agent37ListedRefusal(id: string) {
 
     if (instance.id !== id) throw new Error("Agent 37 instance read answered another ID");
 
-    return agent37Refusal(instance, false);
+    return agent37Refusal(instance, answered);
   } catch (error) {
     if (agent37Gone.safeParse(error).success) return undefined;
     throw error;

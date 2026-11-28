@@ -77,12 +77,13 @@ const fork = (
 
 /**
  * Agent 37's control plane: every listing answers `listed`, each instance answers its own read and a
- * DELETE removes it. Any other ID reads running while `present` says so, else `404 not_found`.
- * Returns every call.
+ * DELETE removes it. Any other ID `labelsOf` answers for reads running, made by the SDK: those labels
+ * with the adapter's allocation marker and its own ID as its stamp; else `404 not_found`. Returns
+ * every call.
  */
 function fakeApi(
   listed: ReturnType<typeof fork>[],
-  present: (id: string) => Promise<boolean> = async () => false,
+  labelsOf: (id: string) => Promise<Record<string, string> | undefined> = async () => undefined,
 ) {
   const calls: string[] = [];
   const live = new Map(listed.map((instance) => [instance.id, instance]));
@@ -99,8 +100,15 @@ function fakeApi(
     const id = decodeURIComponent(url.pathname.split("/").at(-1) ?? "");
     const instance = live.get(id);
 
-    if (url.pathname.startsWith("/v1/instances/") && !instance && (await present(id)))
-      return Response.json({ id, status: "running" });
+    const labels =
+      url.pathname.startsWith("/v1/instances/") && !instance ? await labelsOf(id) : undefined;
+
+    if (labels !== undefined)
+      return Response.json({
+        id,
+        status: "running",
+        metadata: { ...labels, sandbox_sdk_alloc: "a", sandbox_sdk_id: id },
+      });
 
     if (!url.pathname.startsWith("/v1/instances/") || !instance)
       return Response.json({ error: { code: "not_found" } }, { status: 404 });
@@ -314,6 +322,12 @@ async function memoryAgent37(live: Map<string, ReturnType<typeof fork>>, answere
   return { base, p };
 }
 
+/** The labels of a sandbox `base` still holds, as Agent 37 reads them back. */
+const memoryLabels =
+  (base: Provider) =>
+  async (id: string): Promise<Record<string, string> | undefined> =>
+    (await base.list({})).find((s) => s.id === id)?.labels;
+
 /** One `runV2` on `p` named agent37, its stdout and stderr silenced. */
 async function runAgent37(p: Provider, args: string[]) {
   const { runV2 } = await import("../src/v2-runner.js");
@@ -332,8 +346,12 @@ describe("Agent 37 snapshot cleanup in a run", () => {
   async function run(answered: boolean) {
     vi.stubEnv("AGENT37_API_KEY", key);
     const out = await scratch();
-    const { calls, live } = fakeApi([]);
-    const { p } = await memoryAgent37(live, answered);
+    // The memory sandboxes the run creates read back through the fake API once `made` holds them.
+    let made: Provider | undefined;
+    const { calls, live } = fakeApi([], async (id) => (made ? memoryLabels(made)(id) : undefined));
+    const { base, p } = await memoryAgent37(live, answered);
+
+    made = base;
 
     const report = await runAgent37(p, [
       "--scenarios",
@@ -384,8 +402,7 @@ describe("Agent 37 sandboxes found by run labels alone are never deleted", () =>
     vi.stubEnv("AGENT37_API_KEY", key);
     const out = await scratch();
     const { base, p } = await memoryAgent37(new Map(), true);
-    const inMemory = async (id: string) => (await base.list({})).some((s) => s.id === id);
-    fakeApi([], inMemory);
+    fakeApi([], memoryLabels(base));
     const clone = await base.create({ labels: runLabels("agent37-clone") });
 
     const report = await runAgent37(p, [
@@ -409,7 +426,7 @@ describe("Agent 37 sandboxes found by run labels alone are never deleted", () =>
     vi.stubEnv("AGENT37_API_KEY", key);
     const out = await scratch();
     const { base, p } = await memoryAgent37(new Map(), true);
-    fakeApi([], async (id) => (await base.list({})).some((s) => s.id === id));
+    fakeApi([], memoryLabels(base));
     const recorded = await base.create({ labels: runLabels("test") });
     const clone = await base.create({ labels: runLabels("test") });
 

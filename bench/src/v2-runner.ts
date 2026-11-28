@@ -1211,24 +1211,23 @@ export async function runV2(
       let refused: string | undefined;
 
       try {
-        verified =
-          pendingOwned.has(`${loaded.name}/${id}`) ||
-          (await verifyRunOwnership(
-            loaded.provider,
-            id,
-            config.run,
-            stepMs(),
-            config["ownership-visibility-ms"] &&
-              Math.min(config["ownership-visibility-ms"], stepMs()),
-            { tier: microsandboxTier(loaded.name) },
-          ));
-
         // Agent 37: a native copy is never deleted, and one unreadable here is not deleted unchecked.
-        refused = verified
-          ? await deadline(stepMs(), () => agent37DeleteRefusal(loaded.provider, id, true)).catch(
-              () => agent37UnreadableReason,
-            )
-          : undefined;
+        refused = await deadline(stepMs(), () =>
+          agent37DeleteRefusal(loaded.provider, id, true),
+        ).catch(() => agent37UnreadableReason);
+
+        verified =
+          refused === undefined &&
+          (pendingOwned.has(`${loaded.name}/${id}`) ||
+            (await verifyRunOwnership(
+              loaded.provider,
+              id,
+              config.run,
+              stepMs(),
+              config["ownership-visibility-ms"] &&
+                Math.min(config["ownership-visibility-ms"], stepMs()),
+              { tier: microsandboxTier(loaded.name) },
+            )));
       } finally {
         if (measurement)
           measurement.phases.ownershipVerifyMs =

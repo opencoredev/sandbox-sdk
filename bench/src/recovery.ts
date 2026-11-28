@@ -639,6 +639,17 @@ export async function reapRun(
         reviews.splice(reviews.indexOf(item), 1);
 
     const deleteCandidate = async (id: string) => {
+      // Agent 37: a native copy is never deleted, and one unreadable here is not deleted unchecked.
+      const refused = await deadline(config["timeout-ms"], () =>
+        agent37DeleteRefusal(p.provider, id, recorded(id)),
+      ).catch(() => agent37UnreadableReason);
+
+      if (refused !== undefined) {
+        review(p.name, id, "sandbox", refused);
+
+        return;
+      }
+
       if (!(await owned(id))) {
         if (!(await resolveAbsent(id)))
           review(
@@ -647,17 +658,6 @@ export async function reapRun(
             "sandbox",
             "Live run label and SDK ownership marker unverified; no deletion attempted",
           );
-
-        return;
-      }
-
-      // Agent 37: a native copy is never deleted, and one unreadable here is not deleted unchecked.
-      const refused = await deadline(config["timeout-ms"], () =>
-        agent37DeleteRefusal(p.provider, id, recorded(id)),
-      ).catch(() => agent37UnreadableReason);
-
-      if (refused !== undefined) {
-        review(p.name, id, "sandbox", refused);
 
         return;
       }
@@ -1230,6 +1230,7 @@ export async function reapRun(
     for (const item of Array.from(reviews))
       if (item.provider === p.name && item.kind === "sandbox") await resolveAbsent(item.id);
     let count = 0;
+    let listedLeft = new Set<string>();
 
     try {
       await deadline(config["timeout-ms"], async (signal) => {
@@ -1245,6 +1246,7 @@ export async function reapRun(
           const left = [...listed.filter((s) => hasRunOwnership(s, config.run, tier)), ...pending];
 
           count = left.length;
+          listedLeft = new Set(left.map((s) => s.id));
 
           if (
             !count ||
@@ -1260,6 +1262,21 @@ export async function reapRun(
     } catch (error) {
       errors.push(sanitize(error instanceof Error ? error.message : "Final list failed"));
     }
+
+    // Agent 37's listing hides an instance whose SDK stamp never landed, so every journaled or
+    // reviewed ID it did not show is read by its exact ID: one still there, or unreadable, is a
+    // leftover too.
+    if (answeredSandboxesOnly.has(p.name))
+      for (const id of new Set(
+        [...(journal?.resources ?? []), ...reviews].flatMap((r) =>
+          r.provider === p.name &&
+          (r.kind === "sandbox" || r.kind === "snapshot-source") &&
+          !listedLeft.has(r.id)
+            ? [r.id]
+            : [],
+        ),
+      ))
+        if (!isAbsent(await lookupSandbox(p.provider, id, config["timeout-ms"]))) count++;
 
     // A sleeping machine whose labels are only in its guest is invisible to list(), and reading
     // it would wake it, billed, whoever owns it. It may be this run's, so it is never counted as

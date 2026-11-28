@@ -2,11 +2,13 @@ import { z } from "zod";
 import { open, readFile, rm } from "node:fs/promises";
 import { isMissingFile, journalFiles } from "./files.js";
 import { dirname } from "node:path";
+import { SandboxError } from "@opencoredev/sandbox-sdk";
 import type { Provider, SandboxInfo } from "@opencoredev/sandbox-sdk/provider";
 import { deadline } from "./timing.js";
 import {
   adapterComputeTier,
   agent37DeleteRefusal,
+  agent37OwnershipLabels,
   isAbsent,
   type LookupEvidence,
 } from "./existence.js";
@@ -178,11 +180,24 @@ export function recordVerifiedRelease(
 }
 
 /**
- * Deletes a sandbox a sweep found by listing the run's labels. An Agent 37 instance
- * {@link agent37DeleteRefusal} keeps is never deleted: its refusal is the error.
+ * The sandbox a failed create named, for a provider {@link answeredSandboxesOnly} keeps. An Agent 37
+ * create can allocate and then fail before the SDK's stamp lands, which leaves an instance the SDK's
+ * listing hides, so only this ID finds it: it is recorded as answered and unconfirmed. Undefined for
+ * every other provider, and when the error names none.
  */
-export async function destroyListed(provider: Provider, id: string) {
-  const refused = await agent37DeleteRefusal(provider, id, false);
+export function namedByFailedCreate(provider: string, failed: SandboxError | null) {
+  return answeredSandboxesOnly.has(provider) && failed?.provider === provider
+    ? failed.sandboxId
+    : undefined;
+}
+
+/**
+ * Deletes a sandbox by ID: one a sweep found by the run's labels, or one the run recorded
+ * (`answered`). An Agent 37 instance {@link agent37DeleteRefusal} keeps is never deleted: its
+ * refusal is the error.
+ */
+export async function destroyCheckedById(provider: Provider, id: string, answered: boolean) {
+  const refused = await agent37DeleteRefusal(provider, id, answered);
 
   if (refused !== undefined) throw new Error(refused);
   await provider.destroy(id);
@@ -223,8 +238,19 @@ export async function verifyRunOwnership(
 
   for (;;) {
     try {
-      const matches = await deadline(Math.max(1, end - performance.now()), () =>
-        provider.list(visibilityBudgetMs ? {} : { "sandbox-bench-run": run, "sandbox-sdk": "1" }),
+      const matches = await deadline(
+        Math.max(1, end - performance.now()),
+        async (signal): Promise<Pick<SandboxInfo, "id" | "labels">[]> => {
+          if (provider.name !== "agent37")
+            return provider.list(
+              visibilityBudgetMs ? {} : { "sandbox-bench-run": run, "sandbox-sdk": "1" },
+            );
+
+          // Agent 37's listing hides an instance until the SDK's stamp lands; its exact read shows it.
+          const labels = await agent37OwnershipLabels(provider, id, signal);
+
+          return labels === undefined ? [] : [{ id, labels }];
+        },
       );
 
       const exact = matches.find((info) => info.id === id);
