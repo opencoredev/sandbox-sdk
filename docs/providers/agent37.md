@@ -76,12 +76,17 @@ workspace, template `agent37-base`, default `2x4` size, `default` type).
 - `find(key)` lists instances whose metadata holds the key and skips `failed`
   ones. `connect` is a read and never wakes a sleeping instance.
 
-- Trust boundary: identity is the metadata the adapter writes. A bare native
-  fork made with the workspace key copies an instance's name and metadata, so
-  it is indistinguishable from the original by any field the API returns. A
-  reconcile that finds more than one instance with a call's allocation ID
-  adopts none (`outcome_unknown`); a native fork made while a create or
-  snapshot is still settling, with the original gone, is out of scope.
+- Ownership mark: once an instance is ready (a snapshot fork once stopped),
+  `PATCH /v1/instances/{id}` writes the whole metadata back with
+  `sandbox_sdk_id` set to the instance's own ID (Agent 37 replaces metadata
+  wholesale, so a repeat is harmless). A bare native fork copies metadata, so
+  its mark names the original: `list`, `find`, `connect`, `from` and
+  `deleteSnapshot` ignore any instance whose mark is not its own ID. A lost
+  PATCH answer is read back; an unreadable result is `outcome_unknown` and the
+  instance is not deleted. A reconcile after a lost create answer adopts only
+  an unmarked instance with the call's allocation ID, and none when there are
+  several. A key holder natively forking an instance before its mark lands,
+  with the original gone, is out of scope.
 
 ## Commands
 
