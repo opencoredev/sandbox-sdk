@@ -282,16 +282,20 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
   const natives = new Map<string, Agent37Native>();
   /** Public preview URLs, whose slug is their only credential. */
   const previews = new Map<string, string>();
-  /** Signed-URL tokens answers carried, each kept until it can no longer grant access. */
+  /** Signed-URL tokens and deleted instances' public hosts, each kept until it can no longer grant access. */
   const tokens = new Map<string, number>();
   /** Public preview hosts by instance ID: a public port lives as long as its instance, so only a delete drops one. */
   const publicHosts = new Map<string, string>();
 
-  const remember = (token: string) => {
+  const prune = () => {
     const now = Date.now();
 
     for (const [old, until] of tokens) if (until <= now) tokens.delete(old);
-    tokens.set(token, now + previewTtlSeconds * 1000 + tokenGraceMs);
+  };
+
+  const keep = (value: string, forMs: number) => {
+    prune();
+    tokens.set(value, Date.now() + forMs);
   };
 
   if (!Number.isFinite(previewTtlSeconds) || previewTtlSeconds < 60 || previewTtlSeconds > 604_800)
@@ -330,12 +334,15 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
     defaultPlane: "control",
     fetch: options.fetch,
     timeoutMs: requestTimeoutMs,
-    // A public URL the client still hands out stays redacted however many tokens came since.
-    secrets: () => [
-      options.apiKey ?? process.env.AGENT37_API_KEY,
-      ...tokens.keys(),
-      ...publicHosts.keys(),
-    ],
+    secrets: () => {
+      prune();
+
+      return [
+        options.apiKey ?? process.env.AGENT37_API_KEY,
+        ...tokens.keys(),
+        ...publicHosts.keys(),
+      ];
+    },
     credentialPatterns: leakPatterns,
     authHint: "Set AGENT37_API_KEY to a valid Agent 37 workspace key (sk_live_...).",
     mapError,
@@ -447,7 +454,7 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
     for (const [host, owner] of publicHosts) {
       if (owner !== id) continue;
       publicHosts.delete(host);
-      tokens.set(host, Date.now() + deletedRouteMs);
+      keep(host, deletedRouteMs);
     }
   }
 
@@ -1257,7 +1264,8 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
           }),
         );
 
-        for (const token of tokensIn(signed.url)) remember(token);
+        for (const token of tokensIn(signed.url))
+          keep(token, previewTtlSeconds * 1000 + tokenGraceMs);
 
         return signed.expiresAt === undefined
           ? { url: signed.url }

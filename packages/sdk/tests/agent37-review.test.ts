@@ -619,8 +619,11 @@ describe("Agent 37 review regressions", () => {
     expect(String(error?.cause)).not.toContain(host);
   });
 
-  test("a public preview host stays redacted right after its instance is deleted", async () => {
+  test("a deleted instance's public host stays redacted for five minutes, then drops out", async () => {
     let echo = "";
+    let skew = 0;
+    const now = Date.now.bind(Date);
+    vi.spyOn(Date, "now").mockImplementation(() => now() + skew);
 
     const fetchVia: typeof fetch = (input, init) => {
       const url = String(input instanceof Request ? input.url : input);
@@ -645,13 +648,22 @@ describe("Agent 37 review regressions", () => {
     await first.destroy();
     echo = `bare ${host}`;
 
-    const error = await open.previewUrl(second.id, 3000).then(
-      () => undefined,
-      (cause: SandboxError) => cause,
-    );
+    const causeAt = async (port: number) =>
+      String(
+        await open.previewUrl(second.id, port).then(
+          () => undefined,
+          (cause: SandboxError) => cause.cause,
+        ),
+      );
 
-    expect(String(error?.cause)).toContain("bare ");
-    expect(String(error?.cause)).not.toContain(host);
+    expect(await causeAt(3000)).not.toContain(host);
+
+    skew = 299_000;
+    expect(await causeAt(3001)).not.toContain(host);
+
+    // Past the window nothing is retained, so no other call has to come first to prune it.
+    skew = 301_000;
+    expect(await causeAt(3002)).toContain(`bare ${host}`);
   });
 
   test("the fake refuses a fixed key, since its exec route runs host commands", async () => {
