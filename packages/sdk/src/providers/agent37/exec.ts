@@ -155,7 +155,7 @@ const writer = [
   `printf %s "$2" | base64 -d > "$1"`,
   `[ -n "$3" ] || exit 0`,
   `[ -z "$4" ] || chmod "$4" -- "$1"`,
-  `mv -f -- "$1" "$3"`,
+  `mv -fT -- "$1" "$3" || { rm -f -- "$1"; exit 1; }`,
 ].join("\n");
 
 /** The exec `command` that writes one upload chunk to `file`; `target` moves it into place. */
@@ -185,7 +185,7 @@ const joiner = [
   `i=0`,
   `while [ "$i" -lt "$2" ]; do cat -- "$1.$i" >> "$1"; rm -f -- "$1.$i"; i=$((i + 1)); done`,
   `[ -z "$4" ] || chmod "$4" -- "$1"`,
-  `mv -f -- "$1" "$3"`,
+  `mv -fT -- "$1" "$3" || { rm -f -- "$1"; exit 1; }`,
 ].join("\n");
 
 /** The exec `command` that joins `parts` upload chunks staged at `staging.N` and moves them to `target`. */

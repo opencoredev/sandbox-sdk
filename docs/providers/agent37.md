@@ -61,9 +61,11 @@ workspace, template `agent37-base`, default `2x4` size, `default` type).
   at most 100 entries), and `metadata` with your labels, the key and a
   per-call allocation ID. `keyMode` is `best-effort`.
 - A create's answer is trusted only when its metadata carries this call's
-  allocation ID. A lost or unreadable answer is settled by listing the
-  workspace and taking the instance with that ID; none found is
-  `outcome_unknown`.
+  allocation ID. A lost answer, or a success whose body is not JSON, is
+  settled by listing the workspace (up to four reads in 30 seconds, since the
+  list can lag) and taking the one instance with that ID; none found, or more
+  than one, is `outcome_unknown`. Caller labels that start with
+  `sandbox_sdk_` are refused, so no create can forge the adapter's markers.
 - Readiness: `running`, then a root setup command that makes `/workspace` and
   `/tmp/.sandbox-sdk/exec` and checks `python3`, `setsid`, `base64`, `tail`,
   `head` and `wc`. A failure or abort after the create deletes the instance on
@@ -83,6 +85,12 @@ workspace, template `agent37-base`, default `2x4` size, `default` type).
   exits asks the kernel (`kill -0 -PGID`, from outside the group) whether the
   group still has members; only "No such process" removes the PID record.
   Per-run `env` becomes `exec env K=V ... sh -c <command>`.
+- Each exec carries the command's tag as `name`. Agent 37 runs a named
+  command once and answers a resend with that run's result while it runs and
+  for 5 minutes after. A `504 try_again` (still running) or a refusal is sent
+  again; a lost answer is sent again only within 4 minutes of the last moment
+  the command was known not to have ended, else the group is killed and the
+  call is `outcome_unknown`.
 - The wrapper records its PID before it checks for a cancel marker. The killer
   writes the marker before it reads the PID, kills the group, and exits 0 only
   when `kill -0` answers "No such process". A timeout or abort runs it on a
@@ -91,14 +99,18 @@ workspace, template `agent37-base`, default `2x4` size, `default` type).
   removed; a bigger one stays in its file and is read back in chunks of
   368,640 bytes, then removed. The answer ends with a trailer line naming the
   tag, the exit status and both stream sizes; an answer without it is a
-  provider error.
+  provider error. Each read-back chunk goes to the caller as it arrives and is
+  bound to the run's signal, so a timeout or abort during the read-back stops
+  it, kills the group and removes the command's files.
 
 ## Files, previews, lifecycle
 
 - Paths resolve against `/workspace`. Reads and writes go through commands in
   base64 chunks (368,640 bytes per read, 524,288 per write, four in flight),
   so every request stays under the 1 MB body cap and every answer under the
-  512 KB output cap. A 10 MB write took 5.4 s and a read 5.1 s live.
+  512 KB output cap. A 10 MB write took 5.4 s and a read 5.1 s live. The
+  final move is `mv -fT`, so a write over a directory fails instead of
+  landing inside it.
 - Previews are signed URLs by default (`previewTtlMs`, default one hour); the
   token is registered for redaction. `public: true` makes a public port, one
   URL per port, cached per client.
@@ -107,7 +119,7 @@ workspace, template `agent37-base`, default `2x4` size, `default` type).
 - `snapshot` forks the instance into a stopped instance with
   `metadata.sandbox_sdk_snapshot` and returns its ID. `from` forks that
   snapshot again; `env` and `network` are refused there, since a fork keeps the
-  source's. `deleteSnapshot` deletes the snapshot instance; a missing one is
+  source's, and `idleTimeoutMs` sets the fork's auto-sleep. `deleteSnapshot` deletes the snapshot instance; a missing one is
   `false`. `expiresInMs` is refused. `list` leaves snapshots out.
 - Errors carry the HTTP status and a documented Agent 37 error code; the key
   and preview tokens are redacted.

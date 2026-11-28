@@ -1,0 +1,168 @@
+import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "vitest";
+import { readdir, readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { createSandbox, deleteSnapshot, SandboxError } from "../src/index.js";
+import { agent37 } from "../src/providers/agent37/index.js";
+import { agent37Fake, type Agent37Fake } from "./agent37-fake.js";
+
+let fake: Agent37Fake;
+
+beforeAll(async () => {
+  fake = await agent37Fake();
+});
+
+afterAll(async () => {
+  await fake.close();
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+type FetchArgs = Parameters<typeof fetch>;
+
+// The adapter sends every JSON body as a string.
+const bodyOf = (init: FetchArgs[1]) => String(init?.body ?? "");
+
+/** The adapter against the fake, with each request passed through `intercept` first. */
+function provider(
+  intercept?: (url: string, init: FetchArgs[1], next: typeof fetch) => Promise<Response>,
+) {
+  const fetchVia: typeof fetch = (input, init) => {
+    const url = String(input instanceof Request ? input.url : input);
+
+    return intercept ? intercept(url, init, fetch) : fetch(input, init);
+  };
+
+  return agent37({
+    apiKey: "fake-key",
+    baseUrl: fake.url,
+    execUrl: `${fake.url}/exec`,
+    fetch: fetchVia,
+  });
+}
+
+const posts = (path: string) =>
+  fake.requests
+    .filter((r) => r.method === "POST" && r.path === path)
+    .map((r) => JSON.parse(r.body));
+
+describe("Agent 37 review regressions", () => {
+  test("a lost exec answer past Agent 37's name window is outcome_unknown, never a second run", async () => {
+    let skew = 0;
+    const now = Date.now.bind(Date);
+    vi.spyOn(Date, "now").mockImplementation(() => now() + skew);
+    let lost = false;
+
+    await using box = await createSandbox(
+      provider(async (url, init, next) => {
+        const answer = await next(url, init);
+
+        if (!lost && url.endsWith("/exec") && bodyOf(init).includes("echo once")) {
+          lost = true;
+          // The answer goes missing, and arrives as a failure after Agent 37 forgot the name.
+          skew += 300_000;
+          throw new TypeError("fetch failed");
+        }
+
+        return answer;
+      }),
+    );
+
+    await expect(Promise.resolve(box.run("echo once >> /workspace/count"))).rejects.toMatchObject({
+      code: "outcome_unknown",
+    });
+    const root = fake.instances.get(box.id)?.root ?? "";
+    expect(await readFile(join(root, "workspace/count"), "utf8")).toBe("once\n");
+  });
+
+  test("a create answered with an unreadable body is found by its allocation marker", async () => {
+    const before = new Set(fake.instances.keys());
+
+    await using box = await createSandbox(
+      provider(async (url, init, next) => {
+        const answer = await next(url, init);
+
+        if (init?.method === "POST" && url.endsWith("/v1/instances") && answer.status === 201)
+          return new Response("{not json", { status: 201 });
+
+        return answer;
+      }),
+    );
+
+    const made = [...fake.instances.keys()].filter((id) => !before.has(id));
+    expect(made).toEqual([box.id]);
+    expect((await box.run("echo ok")).stdout).toBe("ok\n");
+  });
+
+  test("a timeout while big output is read back stops the read and cleans up the command", async () => {
+    let readSignal: AbortSignal | undefined;
+
+    await using box = await createSandbox(
+      provider(async (url, init, next) => {
+        // The first read of the kept stdout file hangs until it is cancelled.
+        if (!readSignal && url.endsWith("/exec") && /\.out' '0' '\d+'/.test(bodyOf(init))) {
+          readSignal = init?.signal ?? undefined;
+
+          return new Promise<Response>((_resolve, reject) =>
+            init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), {
+              once: true,
+            }),
+          );
+        }
+
+        return next(url, init);
+      }),
+    );
+
+    const result = await box.run("head -c 700000 /dev/zero | tr '\\0' a", {
+      timeoutMs: 3000,
+      maxOutputBytes: 2_000_000,
+    });
+
+    expect(result.timedOut).toBe(true);
+    expect(readSignal?.aborted).toBe(true);
+    const root = fake.instances.get(box.id)?.root ?? "";
+    expect(await readdir(join(root, "tmp/.sandbox-sdk/exec"))).toEqual([]);
+  });
+
+  test.each([
+    ["one chunk", "x"],
+    ["several chunks", "y".repeat(1_200_000)],
+  ])(
+    "a write over a directory fails and leaves nothing inside it (%s)",
+    async (_label, content) => {
+      await using box = await createSandbox(provider());
+      await box.run("mkdir -p /workspace/target");
+
+      await expect(box.files.write("target", content)).rejects.toBeInstanceOf(SandboxError);
+      const root = fake.instances.get(box.id)?.root ?? "";
+      expect(await readdir(join(root, "workspace/target"))).toEqual([]);
+    },
+  );
+
+  test("a restore from a snapshot takes idleTimeoutMs", async () => {
+    const adapter = provider();
+    await using box = await createSandbox(adapter);
+    const { id } = await box.snapshot();
+
+    try {
+      await using restored = await createSandbox(adapter, { from: id, idleTimeoutMs: 600_000 });
+      const [fork] = posts(`/v1/instances/${id}/fork`).slice(-1);
+
+      expect(restored.id).not.toBe(id);
+      expect(fork).toMatchObject({ auto_sleep: true, idle_timeout_seconds: 600 });
+    } finally {
+      await deleteSnapshot(adapter, id);
+    }
+  });
+
+  test("labels named like the adapter's own markers are refused before a create", async () => {
+    const creates = posts("/v1/instances").length;
+
+    await expect(
+      createSandbox(provider(), { labels: { sandbox_sdk_snapshot: "someone" } }),
+    ).rejects.toMatchObject({ code: "invalid_argument" });
+    expect(posts("/v1/instances").length).toBe(creates);
+  });
+});

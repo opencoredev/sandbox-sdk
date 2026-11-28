@@ -9,6 +9,8 @@ description: Use Agent 37 cloud sandboxes from TypeScript through Agent 37's San
 
 With `@opencoredev/sandbox-sdk` you call `createSandbox(agent37())` and then `box.run`, `box.files`, `box.preview`, `box.pause` and `box.snapshot`, and the same code runs on E2B or Daytona when you swap the factory. Agent 37 has no hard lifetime and no terminal through this API. The [capability matrix](/reference/capabilities) lists what differs per provider, and [`box.native`](/reference/native) gives you an authenticated request to Agent 37's API when you need the rest.
 
+**Not released yet.** The Agent 37 adapter is not in a published version of `@opencoredev/sandbox-sdk`. Until the next release, `@opencoredev/sandbox-sdk/agent37` is available only from a build of the repository's main branch.
+
 ## Install
 
 <Tabs hash={false}>
@@ -117,7 +119,7 @@ console.log(response.status);
 
 `box.pause()` sleeps the instance: Agent 37 checkpoints its memory and disk and releases the CPU, so a sleeping instance bills its disk alone. `box.resume()` starts it again, and running processes carry on where they were. If Agent 37 cannot save the memory, the instance sleeps without it and boots fresh on the next start, with its files kept.
 
-`box.snapshot()` forks the instance into a new, stopped instance that the adapter marks as a snapshot, and returns its ID. Pass it as `from` to create a sandbox from it: that forks the snapshot again, which took about 24 seconds live. A sandbox made from a snapshot keeps the snapshot's environment and network policy, so `env` and `network` fail there. A snapshot bills its disk until you delete it with `deleteSnapshot(provider, id)`, so `expiresInMs` fails with `unsupported`. Snapshots never show up in `listSandboxes`.
+`box.snapshot()` forks the instance into a new, stopped instance that the adapter marks as a snapshot, and returns its ID. Pass it as `from` to create a sandbox from it: that forks the snapshot again, which took about 24 seconds live. A sandbox made from a snapshot keeps the snapshot's environment and network policy, so `env` and `network` fail there; `size`, `labels`, `key` and `idleTimeoutMs` apply. A snapshot bills its disk until you delete it with `deleteSnapshot(provider, id)`, so `expiresInMs` fails with `unsupported`. Snapshots never show up in `listSandboxes`.
 
 ## Size and timeouts
 
@@ -160,8 +162,8 @@ Agent 37 has no hard lifetime, so `timeoutMs` fails with `unsupported`. `idleTim
 ## How it works
 
 - Instances are created, read, slept, started, forked and deleted under `/v1/instances` on `api.agent37.com` with `Authorization: Bearer`. Commands run through `POST /v1/instances/{id}/exec` on `sandbox.agent37.app` with `X-Agent37-Key`. Both take the same `sk_live_` workspace key.
-- Every create writes your labels, the key and an allocation ID into the instance's metadata. When a create's answer is lost, the adapter lists the workspace and returns only the instance whose metadata carries this call's allocation ID. An instance is returned once it is running and a setup command has made `/workspace`; if setup fails, the adapter deletes it before it throws.
-- Each command runs under a small supervisor as `setsid -w sh -c wrapper`, so it leads a process group of its own. The wrapper records its PID before it checks for a cancel marker, and the killer writes the marker before it reads the PID, so a timeout or abort either stops the command before it starts or kills its whole group. Agent 37's exec does not stop a command when the request goes away, so the adapter always kills the group itself.
+- Every create writes your labels, the key and an allocation ID into the instance's metadata; labels that start with `sandbox_sdk_` are the adapter's own and fail with `invalid_argument`. When a create's answer is lost or unreadable, the adapter lists the workspace, a few times over 30 seconds since the list can lag, and returns only the instance whose metadata carries this call's allocation ID. An instance is returned once it is running and a setup command has made `/workspace`; if setup fails, the adapter deletes it before it throws.
+- Each command runs under a small supervisor as `setsid -w sh -c wrapper`, so it leads a process group of its own. The wrapper records its PID before it checks for a cancel marker, and the killer writes the marker before it reads the PID, so a timeout or abort either stops the command before it starts or kills its whole group. Agent 37's exec does not stop a command when the request goes away, so the adapter always kills the group itself. Agent 37 runs a named command once and answers a resend with that run's result for 5 minutes after it ends, so a lost answer is sent again only within 4 minutes; later, `run` fails with `outcome_unknown` and the command is never sent twice.
 - Files are read and written through commands in chunks (about 360 KiB per read and 512 KiB per write, four at a time), which keeps every request under Agent 37's 1 MB body limit and every answer under its 512 KB output cap.
 - `box.native` calls Agent 37's API on the planes `control` (`/v1` on the API host, `{id}` bound to the sandbox) and `exec` (`/v1` on the exec host). The provider's `api` property makes account-level calls, such as `api.request("GET", "/billing")`.
 - Errors keep Agent 37's HTTP status, and its error code when Agent 37 documents it, never the key or a preview token.

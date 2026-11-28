@@ -54,6 +54,7 @@ import {
 import { fail, mapError, provider as name } from "./errors.js";
 import {
   discardCommand,
+  execDir,
   inlineBytes,
   joinCommand,
   killCommand,
@@ -173,6 +174,13 @@ const runningWaitMs = 600_000;
  * the exec host, and the same request sent again with the same `name` waits for that same run.
  */
 const execRequestMs = 910_000;
+
+/**
+ * How long after the last moment a command was known not to have ended a lost exec answer may be sent
+ * again under the same `name`. Agent 37 remembers a name while the command runs and for 5 minutes after
+ * it ends, and a command can end the moment it starts.
+ */
+const replayWindowMs = 240_000;
 
 /** Deadline for one of the adapter's own guest commands (setup, a file chunk, a kill). */
 const shellMs = 120_000;
@@ -417,6 +425,7 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
   ): Promise<ExecAnswer> {
     let lost = 0;
     let refused = 0;
+    let anchor = Date.now();
 
     for (;;) {
       if (signal?.aborted) throw fail("the command was cancelled", "aborted", { sandboxId: id });
@@ -437,14 +446,24 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
       } catch (error) {
         if (signal?.aborted) throw error;
 
-        if (stillRunning(error)) continue;
+        if (stillRunning(error)) {
+          anchor = Date.now();
+          continue;
+        }
 
         if (execRefused(error) && refused < 8) {
           await delay(backoffMs(refused++), signal);
+          anchor = Date.now();
           continue;
         }
 
         if (isUnknown(error) && lost < 3) {
+          if (Date.now() - anchor >= replayWindowMs)
+            throw fail(
+              "the exec answer was lost too late to send the command again safely; it may have run",
+              "outcome_unknown",
+              { sandboxId: id },
+            );
           lost++;
           continue;
         }
@@ -493,8 +512,14 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
   }
 
   /** One chunk read: the file's size and the bytes from `offset`. */
-  async function readChunk(id: string, path: string, offset: number, length: number) {
-    const text = await shell(id, readCommand(path, offset, length));
+  async function readChunk(
+    id: string,
+    path: string,
+    offset: number,
+    length: number,
+    signal?: AbortSignal,
+  ) {
+    const text = await shell(id, readCommand(path, offset, length), signal);
     const newline = text.indexOf("\n");
     const head = (newline < 0 ? text : text.slice(0, newline)).trim();
 
@@ -592,12 +617,36 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
   }
 
   /** Reads one leftover output file of a command, then removes it. */
-  async function drain(id: string, path: string) {
-    const bytes = await readFile(id, path);
+  /**
+   * Hands a stream the supervisor kept in its file to `onChunk` one read at a time, then removes the
+   * file. Each read is bound to `signal`, so a cancel stops it.
+   */
+  async function drain(
+    id: string,
+    tag: string,
+    stream: "stdout" | "stderr",
+    onChunk: ExecInput["onChunk"],
+    signal: AbortSignal,
+  ) {
+    const path = `${execDir}/${tag}.${stream === "stdout" ? "out" : "err"}`;
+    const decoder = new TextDecoder();
+    let offset = 0;
 
+    for (;;) {
+      const chunk = await readChunk(id, path, offset, readChunkBytes, signal);
+
+      offset += chunk.bytes.byteLength;
+      const text = decoder.decode(chunk.bytes, { stream: true });
+
+      if (text) onChunk({ stream, text });
+
+      if (offset >= chunk.size || !chunk.bytes.byteLength) break;
+    }
+
+    const rest = decoder.decode();
+
+    if (rest) onChunk({ stream, text: rest });
     await shell(id, `rm -f -- ${quote(path)}`).catch(() => {});
-
-    return Buffer.from(bytes).toString("utf8");
   }
 
   const timedOut: ExecResult = { exitCode: null, timedOut: true };
@@ -661,21 +710,25 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
       }
 
       const [, status = "", outSize = "", errSize = ""] = trailer;
-      let stdout = answer.stdout.slice(0, trailer.index);
-      let stderr = answer.stderr;
+      const stdout = answer.stdout.slice(0, trailer.index);
 
-      if (Number(outSize) > inlineBytes)
-        stdout = await drain(id, `/tmp/.sandbox-sdk/exec/${tag}.out`);
+      try {
+        if (Number(outSize) > inlineBytes)
+          await drain(id, tag, "stdout", input.onChunk, stop.signal);
+        else if (stdout) input.onChunk({ stream: "stdout", text: stdout });
 
-      if (Number(errSize) > inlineBytes)
-        stderr = await drain(id, `/tmp/.sandbox-sdk/exec/${tag}.err`);
-
-      if (stdout) input.onChunk({ stream: "stdout", text: stdout });
-
-      if (stderr) input.onChunk({ stream: "stderr", text: stderr });
+        if (Number(errSize) > inlineBytes)
+          await drain(id, tag, "stderr", input.onChunk, stop.signal);
+        else if (answer.stderr) input.onChunk({ stream: "stderr", text: answer.stderr });
+      } catch (error) {
+        if (!stop.signal.aborted) throw error;
+      }
 
       if (stop.signal.aborted) {
         await killGroup(id, tag);
+        // A cancel during the read-back leaves the kept output, which the killer does not remove once
+        // the group has ended.
+        await shell(id, discardCommand(`${execDir}/${tag}`)).catch(() => {});
 
         return timedOut;
       }
@@ -688,11 +741,13 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
   }
 
   /** A short root command for the adapter itself, outside the supervisor: its stdout, or a failure. */
-  async function shell(id: string, command: string) {
+  async function shell(id: string, command: string, signal?: AbortSignal) {
+    const deadline = createDeadline(shellMs).signal;
+
     const answer = await execRequest(
       id,
       { command, user: "root", name: randomUUID() },
-      createDeadline(shellMs).signal,
+      signal ? AbortSignal.any([deadline, signal]) : deadline,
     );
 
     if (answer.truncated)
@@ -763,7 +818,7 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
         "Agent 37 instances have no time limit; omit timeoutMs and destroy the sandbox when done",
         "unsupported",
       );
-    const metadata: Labels = { ...input.labels, [allocLabel]: alloc };
+    const metadata = metadataOf(input, alloc);
 
     if (input.key !== undefined) metadata[keyLabel] = input.key;
 
@@ -782,16 +837,34 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
 
     if (input.network !== undefined) body.network = networkOf(input.network);
 
-    if (input.idleTimeoutMs !== undefined) {
-      const seconds = Math.ceil(input.idleTimeoutMs / 1000);
-
-      if (!Number.isFinite(seconds) || seconds < 300 || seconds > 86_400)
-        throw fail("idleTimeoutMs must be between 5 minutes and 1 day", "unsupported");
-      body.auto_sleep = true;
-      body.idle_timeout_seconds = seconds;
-    }
+    if (input.idleTimeoutMs !== undefined) Object.assign(body, autoSleepOf(input.idleTimeoutMs));
 
     return body;
+  }
+
+  /**
+   * An instance's metadata: the caller's labels, the key and this call's allocation ID. Labels named
+   * `sandbox_sdk_...` are the adapter's own markers, so a caller cannot set them.
+   */
+  function metadataOf(input: CreateInput, alloc: string): Labels {
+    for (const label of Object.keys(input.labels ?? {}))
+      if (label.startsWith("sandbox_sdk_"))
+        throw fail(`the label ${label} is reserved for the SDK`, "invalid_argument");
+    const metadata: Labels = { ...input.labels, [allocLabel]: alloc };
+
+    if (input.key !== undefined) metadata[keyLabel] = input.key;
+
+    return metadata;
+  }
+
+  /** Agent 37's auto-sleep fields for `idleTimeoutMs`: whole seconds, from 5 minutes to 1 day. */
+  function autoSleepOf(idleTimeoutMs: number): JsonObject {
+    const seconds = Math.ceil(idleTimeoutMs / 1000);
+
+    if (!Number.isFinite(seconds) || seconds < 300 || seconds > 86_400)
+      throw fail("idleTimeoutMs must be between 5 minutes and 1 day", "unsupported");
+
+    return { auto_sleep: true, idle_timeout_seconds: seconds };
   }
 
   /** The body of a create from a snapshot: a fork of the stopped instance the snapshot is. */
@@ -808,13 +881,11 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
         "unsupported",
       );
     // The fork's metadata is this body's alone: the snapshot's marker does not carry over.
-    const metadata: Labels = { ...input.labels, [allocLabel]: alloc };
-
-    if (input.key !== undefined) metadata[keyLabel] = input.key;
-
-    const body: JsonObject = { name: "sandbox-sdk", metadata };
+    const body: JsonObject = { name: "sandbox-sdk", metadata: metadataOf(input, alloc) };
 
     if (input.size !== undefined) body.resources = resourcesOf(input.size);
+
+    if (input.idleTimeoutMs !== undefined) Object.assign(body, autoSleepOf(input.idleTimeoutMs));
 
     return body;
   }
@@ -824,21 +895,34 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
    * the instance by this call's allocation marker. Only one instance carrying it is returned.
    */
   async function reconcile(alloc: string, unknown: SandboxError): Promise<Agent37Instance> {
-    let found: Agent37Instance[];
+    const end = Date.now() + cleanupMs;
 
-    try {
-      found = (await listInstances({ [allocLabel]: alloc }, { timeoutMs: cleanupMs }, true)).filter(
-        (instance) => instance.metadata[allocLabel] === alloc,
-      );
-    } catch {
-      throw unknown;
+    // The list can lag a create, so a miss is read again before it counts.
+    for (const wait of [0, 2000, 4000, 8000]) {
+      if (Date.now() + wait >= end) break;
+      await delay(wait);
+      let found: Agent37Instance[];
+
+      try {
+        found = (
+          await listInstances(
+            { [allocLabel]: alloc },
+            { timeoutMs: Math.max(1000, end - Date.now()) },
+            true,
+          )
+        ).filter((instance) => instance.metadata[allocLabel] === alloc);
+      } catch {
+        continue;
+      }
+
+      if (found.length > 1) throw unknown;
+
+      const [first] = found;
+
+      if (first) return first;
     }
 
-    const [first] = found;
-
-    if (!first || found.length !== 1) throw unknown;
-
-    return first;
+    throw unknown;
   }
 
   /** Sends one create or fork, retrying capacity refusals, and settles which instance it made. */
@@ -850,7 +934,14 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
 
       try {
         // Not the caller's signal: once sent, the answer names the instance to delete.
-        answer = parseInstanceAnswer(await http.json(request));
+        const response = await http.request(request);
+
+        try {
+          answer = parseInstanceAnswer(response.json());
+        } catch {
+          // A success whose body is not JSON: the instance may exist all the same.
+          answer = { kind: "unreadable" };
+        }
       } catch (error) {
         const wait = backoffMs(attempt);
         const code = httpStatus(error)?.code;
