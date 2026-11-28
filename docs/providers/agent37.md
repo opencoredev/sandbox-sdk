@@ -122,17 +122,19 @@ workspace, template `agent37-base`, default `2x4` size, `default` type).
   so every request stays under the 1 MB body cap and every answer under the
   512 KB output cap. Listings, `stat`, `mkdir` and `remove` answer in one
   command, so a listing whose metadata passes 512 KB fails rather than
-  returning part of it. A 10 MB write took 5.4 s and a read 5.1 s live. The
+  returning part of it. Directory uploads and downloads copy file by file
+  through these chunks, never through a tar the guest builds. A 10 MB write
+  took 5.4 s and a read 5.1 s live. The
   final move is `mv -fT`, so a write over a directory fails instead of
   landing inside it. When a write's part fails, no other part starts, and the
   staging files are removed once the parts in flight land; the first failure
   is the one reported.
-- Previews are signed URLs by default (`previewTtlMs`, default one hour); the
+- Previews are signed URLs by default (`previewTtlMs`, default one hour), and a
+  preview URL that is not https (or loopback http) is refused; the
   tokens stay redacted until their TTL plus five minutes has passed, and a
   public preview host stays redacted until five minutes after its instance is
-  deleted; an
-  `a37_token=` value is redacted by pattern too. `public: true` makes a public port, one
-  URL per port, cached per client.
+  deleted; an `a37_token=` value is redacted by pattern too. `public: true`
+  makes a public port, one URL per port, cached per client.
 - `pause` is `POST /sleep` (an instance already asleep is fine; `try_again` is
   retried); `resume` is `POST /start` and waits for `running`.
 - `snapshot` forks the instance into a stopped instance with

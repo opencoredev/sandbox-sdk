@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "vitest";
-import { readdir, readFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   connectSandbox,
@@ -664,6 +665,48 @@ describe("Agent 37 review regressions", () => {
     // Past the window nothing is retained, so no other call has to come first to prune it.
     skew = 301_000;
     expect(await causeAt(3002)).toContain(`bare ${host}`);
+  });
+
+  test("a signed preview URL over plain http is refused unless it is loopback", async () => {
+    let answer = "";
+
+    const p = provider(async (url, init, next) =>
+      url.endsWith("/signed-url")
+        ? new Response(JSON.stringify({ url: answer, domain_urls: [], port: 3000 }), {
+            status: 201,
+            headers: { "content-type": "application/json" },
+          })
+        : next(url, init),
+    );
+
+    await using box = await createSandbox(p);
+
+    answer = "http://sb.agent37.app/?a37_token=a37tok_plain";
+    await expect(p.previewUrl(box.id, 3000)).rejects.toMatchObject({
+      message: expect.stringContaining("unexpected URL"),
+    });
+
+    answer = "http://127.0.0.1:3000/?a37_token=a37tok_local";
+    expect((await p.previewUrl(box.id, 3000)).url).toBe(answer);
+  });
+
+  test("a directory download copies file by file, never through a guest-built tar", async () => {
+    const target = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "agent37-download-"));
+
+    try {
+      await using box = await createSandbox(provider());
+      await box.files.write("out/a.txt", "alpha");
+      await box.files.write("out/sub/b.txt", "beta");
+      const sent = fake.requests.length;
+
+      await box.files.download("out", join(target, "out"));
+
+      expect(await readFile(join(target, "out/a.txt"), "utf8")).toBe("alpha");
+      expect(await readFile(join(target, "out/sub/b.txt"), "utf8")).toBe("beta");
+      expect(fake.requests.slice(sent).some((r) => /\btar\b/.test(r.body))).toBe(false);
+    } finally {
+      await rm(target, { recursive: true, force: true });
+    }
   });
 
   test("the fake refuses a fixed key, since its exec route runs host commands", async () => {

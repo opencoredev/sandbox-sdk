@@ -163,14 +163,19 @@ export function parseExec(raw: JsonValue | undefined): ExecAnswer {
   return { exitCode, stdout, stderr, truncated: truncated === true };
 }
 
-/** A URL Agent 37 handed back: absolute https, no credentials in the userinfo. */
+const loopbackHosts = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+/** A URL Agent 37 handed back: absolute https (http only on loopback), no credentials in the userinfo. */
 function urlOf(raw: JsonValue | undefined): string {
   if (isString(raw))
     try {
       const parsed = new URL(raw);
 
-      if (parsed.protocol === "https:" || parsed.protocol === "http:")
-        if (!parsed.username && !parsed.password) return raw;
+      const secure =
+        parsed.protocol === "https:" ||
+        (parsed.protocol === "http:" && loopbackHosts.has(parsed.hostname));
+
+      if (secure && !parsed.username && !parsed.password) return raw;
     } catch {
       // Falls through to the failure below.
     }
