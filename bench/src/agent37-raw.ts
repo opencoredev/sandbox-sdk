@@ -11,6 +11,7 @@ import {
   agent37IdLabel,
   agent37Instance,
   agent37InstanceList,
+  agent37ErrorCode,
   agent37Refusal,
   agent37RunRefusal,
 } from "./existence.js";
@@ -52,12 +53,13 @@ export async function agent37Call(
   });
 
   if (!response.ok) {
-    await response.body?.cancel();
+    // A 404's code tells Agent 37's own `not_found` from a route-level or foreign answer.
+    const code = response.status === 404 ? await agent37ErrorCode(response) : undefined;
+
+    if (response.status !== 404) await response.body?.cancel();
     throw Object.assign(
       new Error(`Agent 37 ${path.split("/")[1]} failed: HTTP ${response.status}`),
-      {
-        status: response.status,
-      },
+      { status: response.status, code },
     );
   }
 
@@ -222,7 +224,7 @@ async function untilRunning(id: string, owner: string) {
 }
 
 /** Agent 37's answer for an instance that is gone. */
-const agent37Gone = z.object({ status: z.literal(404) });
+const agent37Gone = z.object({ status: z.literal(404), code: z.literal("not_found") });
 
 /**
  * For `scripts/sdk-overhead.ts`: the instance a failed create named ({@link namedByFailedCreate}),
@@ -242,10 +244,12 @@ export function namedCreateCleanup(
   return {
     id,
     destroy: async () => {
-      const refused = await agent37ReadRefusal(id, true, labels);
+      const read = await agent37ReadForDelete(id, true, labels);
 
-      if (refused !== undefined) throw new Error(refused);
-      await provider.destroy(id);
+      if (read.refused !== undefined) throw new Error(read.refused);
+
+      // Already gone: no DELETE goes out.
+      if (!read.gone) await provider.destroy(id);
     },
   };
 }
@@ -260,6 +264,18 @@ export async function agent37ReadRefusal(
   answered: boolean,
   labels: Readonly<Record<string, string>>,
 ) {
+  return (await agent37ReadForDelete(id, answered, labels)).refused;
+}
+
+/**
+ * The read behind {@link agent37ReadRefusal}: `gone` only on Agent 37's own `404 not_found`, as the
+ * native existence check reads it, else the instance's refusal. Any other failed read throws.
+ */
+async function agent37ReadForDelete(
+  id: string,
+  answered: boolean,
+  labels: Readonly<Record<string, string>>,
+): Promise<{ readonly gone: boolean; readonly refused?: string }> {
   try {
     const instance = agent37Instance.parse(
       await (await agent37Call(`/instances/${encodeURIComponent(id)}`)).json(),
@@ -267,9 +283,9 @@ export async function agent37ReadRefusal(
 
     if (instance.id !== id) throw new Error("Agent 37 instance read answered another ID");
 
-    return agent37RunRefusal(instance, answered, labels);
+    return { gone: false, refused: agent37RunRefusal(instance, answered, labels) };
   } catch (error) {
-    if (agent37Gone.safeParse(error).success) return undefined;
+    if (agent37Gone.safeParse(error).success) return { gone: true };
     throw error;
   }
 }

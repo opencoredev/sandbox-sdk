@@ -289,6 +289,54 @@ describe("sdk-overhead's cleanup of a failed Agent 37 create", () => {
     expect(namedCreateCleanup(target("agent37"), null, mine)).toBeUndefined();
     expect(destroyed).toEqual(["named-1"]);
   });
+
+  it("sends no delete for a named instance Agent 37 reads as not_found", async () => {
+    vi.stubEnv("AGENT37_API_KEY", "sk_live_testkey0123456789");
+    vi.stubEnv("AGENT37_API_URL", undefined);
+    const destroyed: string[] = [];
+    const calls = fakeReads(async () => undefined);
+
+    const failed = new SandboxError("stamp unverified", {
+      code: "outcome_unknown",
+      provider: "agent37",
+      sandboxId: "gone-1",
+    });
+
+    await namedCreateCleanup(
+      { name: "agent37", destroy: async (id) => void destroyed.push(id) },
+      failed,
+      mine,
+    )?.destroy();
+
+    expect(calls).toEqual(["GET /v1/instances/gone-1"]);
+    expect(destroyed).toEqual([]);
+  });
+
+  it("never reads a 404 without Agent 37's not_found code as gone", async () => {
+    vi.stubEnv("AGENT37_API_KEY", "sk_live_testkey0123456789");
+    vi.stubEnv("AGENT37_API_URL", undefined);
+    const destroyed: string[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      Response.json({ error: { code: "route_not_found" } }, { status: 404 }),
+    );
+
+    const failed = new SandboxError("stamp unverified", {
+      code: "outcome_unknown",
+      provider: "agent37",
+      sandboxId: "named-1",
+    });
+
+    await expect(
+      namedCreateCleanup(
+        { name: "agent37", destroy: async (id) => void destroyed.push(id) },
+        failed,
+        mine,
+      )?.destroy(),
+    ).rejects.toThrow(/HTTP 404/);
+    await expect(agent37ReadRefusal("named-1", false, mine)).rejects.toThrow(/HTTP 404/);
+    expect(destroyed).toEqual([]);
+  });
 });
 
 describe("Agent 37 copies in the expanded run", () => {

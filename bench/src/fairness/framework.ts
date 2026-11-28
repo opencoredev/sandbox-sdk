@@ -986,11 +986,14 @@ async function cleanUp(input: {
   if (stillPending > 0)
     problems.push(`${stillPending} create(s) still in flight after ${lateCreateWaitMs / 1000}s`);
 
-  // Each is deleted by its ID after its exact read shows it is this attempt's (destroyCheckedById),
-  // and one left is a problem unless an exact lookup finds it gone.
+  // Each is deleted by its ID after its exact read shows it is this attempt's (destroyCheckedById).
+  // One whose delete failed and no exact lookup found gone stays unresolved, by ID, until a sweep
+  // deletes it or a lookup after the sweeps reads it gone.
+  const unresolved = new Map<string, string>();
+
   for (const id of named) {
     if (session === null) {
-      problems.push(`${id}, named by a failed create, was never checked`);
+      unresolved.set(id, `${id}, named by a failed create, was never checked`);
       continue;
     }
 
@@ -1004,17 +1007,25 @@ async function cleanUp(input: {
     const evidence = await live.lookupById?.(id, lookupTimeoutMs).catch(() => undefined);
 
     if (evidence === undefined || !isAbsent(evidence))
-      problems.push(
+      unresolved.set(
+        id,
         `${id}, named by a failed create, was not deleted (${outcome.error ?? "unknown error"}) and no exact lookup found it gone`,
       );
   }
 
   if (session === null)
-    return failed.length === 0 && stillPending === 0 && problems.length === 0
+    return failed.length === 0 &&
+      stillPending === 0 &&
+      problems.length === 0 &&
+      unresolved.size === 0
       ? { destroyed: true, error: null }
       : {
           destroyed: false,
-          error: [...problems, ...failed.map((id) => `${id} did not destroy`)].join("; "),
+          error: [
+            ...problems,
+            ...unresolved.values(),
+            ...failed.map((id) => `${id} did not destroy`),
+          ].join("; "),
         };
 
   const first = await sweep({ session, failed, log, say, delay });
@@ -1033,6 +1044,16 @@ async function cleanUp(input: {
   }
 
   if (listError !== null) problems.push(listError);
+
+  // A named sandbox a sweep deleted is settled, and one a sweep could not delete is reported with
+  // the sweep's failures below; any other is settled only by an exact lookup that reads it gone.
+  for (const [id, problem] of unresolved) {
+    if (swept.has(id) || stuck.has(id)) continue;
+
+    const evidence = await session.lookupById?.(id, lookupTimeoutMs).catch(() => undefined);
+
+    if (evidence === undefined || !isAbsent(evidence)) problems.push(problem);
+  }
 
   // A listing can miss a sandbox whose destroy failed (a paused one may not show its labels), and a
   // delete can fail on a sandbox already going, so each destroy that failed, directly or in a

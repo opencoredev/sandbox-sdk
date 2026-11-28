@@ -408,11 +408,20 @@ describe("runCheck", () => {
 describe("an Agent 37 create that failed naming its sandbox", () => {
   /**
    * One attempt on agent37 whose only create fails after allocating `named-1`, which no listing
-   * shows. `deletes`: the exact-read delete by ID succeeds; `absent`: an exact lookup reads it gone.
+   * shows. `deletes`: the exact-read delete by ID succeeds; `absent`: an exact lookup reads it gone;
+   * `goneLater`: only lookups after the first read it gone; `swept`: the first sweep lists it and
+   * its delete there succeeds.
    */
-  async function attempt(input: { readonly deletes: boolean; readonly absent?: boolean }) {
+  async function attempt(input: {
+    readonly deletes: boolean;
+    readonly absent?: boolean;
+    readonly goneLater?: boolean;
+    readonly swept?: boolean;
+  }) {
     const out = await outDir();
     const byId: [string, boolean][] = [];
+    let listings = 0;
+    let lookups = 0;
 
     const session: Session = {
       create: async () => {
@@ -422,14 +431,14 @@ describe("an Agent 37 create that failed naming its sandbox", () => {
           sandboxId: "named-1",
         });
       },
-      leftovers: async () => [],
+      leftovers: async () => (input.swept && listings++ === 0 ? ["named-1"] : []),
       destroyById: async (id, answered) => {
         byId.push([id, answered]);
 
-        if (!input.deletes) throw new Error("not this run's");
+        if (!input.deletes && answered) throw new Error("not this run's");
       },
       lookupById: async () => ({
-        result: input.absent ? "not-found" : "present",
+        result: input.absent || (input.goneLater && lookups++ > 0) ? "not-found" : "present",
         checkedAt: new Date().toISOString(),
         method: "fake",
       }),
@@ -467,6 +476,21 @@ describe("an Agent 37 create that failed naming its sandbox", () => {
   it("settles one whose delete failed once an exact lookup reads it gone", async () => {
     const { entry } = await attempt({ deletes: false, absent: true });
 
+    expect(entry).toMatchObject({ destroyed: true });
+  });
+
+  it("settles one whose delete by ID failed once a sweep deletes it", async () => {
+    const { byId, entry, outcome } = await attempt({ deletes: false, swept: true });
+
+    expect(byId).toContainEqual(["named-1", false]);
+    expect(outcome.cleanupProblems).toEqual([]);
+    expect(entry).toMatchObject({ destroyed: true });
+  });
+
+  it("settles one still there after its failed delete once a lookup after the sweeps reads it gone", async () => {
+    const { entry, outcome } = await attempt({ deletes: false, goneLater: true });
+
+    expect(outcome.cleanupProblems).toEqual([]);
     expect(entry).toMatchObject({ destroyed: true });
   });
 });
