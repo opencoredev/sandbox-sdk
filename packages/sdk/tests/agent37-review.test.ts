@@ -198,6 +198,95 @@ describe("Agent 37 review regressions", () => {
     }
   });
 
+  test("the mark is written only once setup has run, and a lost answer to it is read back, not deleted", async () => {
+    const before = fake.requests.length;
+    let lost = false;
+
+    await using box = await createSandbox(
+      provider(async (url, init, next) => {
+        const answer = await next(url, init);
+
+        if (!lost && init?.method === "PATCH") {
+          lost = true;
+          throw new TypeError("fetch failed");
+        }
+
+        return answer;
+      }),
+    );
+
+    const mine = fake.requests.slice(before).filter((r) => r.path.includes(box.id));
+    const setup = mine.findIndex((r) => r.path.endsWith("/exec"));
+    const patch = mine.findIndex((r) => r.method === "PATCH");
+
+    expect(setup).toBeGreaterThanOrEqual(0);
+    expect(patch).toBeGreaterThan(setup);
+    expect(mine.some((r) => r.method === "DELETE")).toBe(false);
+    expect(fake.instances.get(box.id)?.metadata.sandbox_sdk_id).toBe(box.id);
+  });
+
+  test("a mark that cannot be confirmed leaves the sandbox for the caller as outcome_unknown", async () => {
+    const before = new Set(fake.instances.keys());
+    let patched = false;
+
+    const outcome = createSandbox(
+      provider(async (url, init, next) => {
+        if (init?.method === "PATCH") {
+          await next(url, init);
+          patched = true;
+          throw new TypeError("fetch failed");
+        }
+
+        if (patched && (init?.method ?? "GET") === "GET") throw new TypeError("fetch failed");
+
+        return next(url, init);
+      }),
+    );
+
+    await expect(outcome).rejects.toMatchObject({ code: "outcome_unknown" });
+    const [left] = [...fake.instances.keys()].filter((id) => !before.has(id));
+    expect(left).toBeDefined();
+    expect(fake.requests.some((r) => r.method === "DELETE" && r.path.includes(String(left)))).toBe(
+      false,
+    );
+    await fetch(`${fake.url}/v1/instances/${left}`, {
+      method: "DELETE",
+      headers: { authorization: "Bearer fake-key" },
+    });
+  });
+
+  test("a rate-limited read-back is read again, and one that keeps failing says the command ran", async () => {
+    const rateLimited = () =>
+      Response.json({ error: { code: "rate_limited", message: "rate_limited" } }, { status: 429 });
+
+    let refusals = 0;
+    let budget = 1;
+
+    await using box = await createSandbox(
+      provider(async (url, init, next) => {
+        if (url.endsWith("/exec") && /\.out' '\d+' '\d+'/.test(bodyOf(init)) && refusals < budget) {
+          refusals++;
+
+          return rateLimited();
+        }
+
+        return next(url, init);
+      }),
+    );
+
+    const command = "echo run >> /workspace/ran; head -c 300000 /dev/zero | tr '\\0' a";
+    const once = await box.run(command, { maxOutputBytes: 2_000_000 });
+
+    expect(once.stdout).toBe("a".repeat(300_000));
+    budget = refusals + 100;
+
+    await expect(
+      Promise.resolve(box.run(command, { maxOutputBytes: 2_000_000 })),
+    ).rejects.toMatchObject({ code: "provider", retryable: false });
+    const root = fake.instances.get(box.id)?.root ?? "";
+    expect(await readFile(join(root, "workspace/ran"), "utf8")).toBe("run\nrun\n");
+  });
+
   test("a create answered with an unreadable body is found by its allocation marker", async () => {
     const before = new Set(fake.instances.keys());
 

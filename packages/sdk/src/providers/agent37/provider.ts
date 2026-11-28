@@ -353,19 +353,43 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
    * 37 replaces the whole metadata object, so the write sends it all; sending it twice is harmless.
    */
   async function stamp(instance: Agent37Instance) {
-    const marked = parseInstance(
-      await http.json({
-        method: "PATCH",
-        ...instancePath(instance.id),
-        body: { metadata: { ...instance.metadata, [idLabel]: instance.id } },
-        readOnly: true,
-      }),
-    );
+    const id = instance.id;
+    const alloc = instance.metadata[allocLabel];
+    const ours = (read: Agent37Instance) => isOwned(read) && read.metadata[allocLabel] === alloc;
 
-    if (!isOwned(marked))
-      throw fail("the instance did not keep the SDK's mark", "provider", {
-        sandboxId: instance.id,
-      });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const marked = parseInstance(
+          await http.json({
+            method: "PATCH",
+            ...instancePath(id),
+            body: { metadata: { ...instance.metadata, [idLabel]: id } },
+            readOnly: true,
+          }),
+        );
+
+        if (ours(marked)) return;
+      } catch {
+        // The answer may be lost after the write landed: read the instance back before deciding.
+      }
+
+      let read: Agent37Instance;
+
+      try {
+        read = await readInstance(id);
+      } catch {
+        // Marked or not is unknown, so another client may already hold it: it is not deleted.
+        throw fail(
+          `sandbox ${id} is ready, but whether it took the SDK's mark could not be confirmed. It was not deleted; delete it before retrying`,
+          "outcome_unknown",
+          { sandboxId: id },
+        );
+      }
+
+      if (ours(read)) return;
+    }
+
+    throw fail("the instance did not take the SDK's mark", "provider", { sandboxId: id });
   }
 
   function forget(id: string) {
@@ -680,7 +704,22 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
     let offset = 0;
 
     for (;;) {
-      const chunk = await readChunk(id, path, offset, readChunkBytes, signal);
+      let chunk: { size: number; bytes: Uint8Array } | undefined;
+
+      // A read is safe to repeat: a refused or rate-limited one is tried again, never the command.
+      for (let attempt = 0; !chunk; attempt++)
+        try {
+          chunk = await readChunk(id, path, offset, readChunkBytes, signal);
+        } catch (error) {
+          if (
+            signal.aborted ||
+            !(error instanceof SandboxError) ||
+            !error.retryable ||
+            attempt >= 3
+          )
+            throw error;
+          await delay(backoffMs(attempt), signal);
+        }
 
       offset += chunk.bytes.byteLength;
       const text = decoder.decode(chunk.bytes, { stream: true });
@@ -768,7 +807,12 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
           await drain(id, tag, "stderr", input.onChunk, stop.signal);
         else if (answer.stderr) input.onChunk({ stream: "stderr", text: answer.stderr });
       } catch (error) {
-        if (!stop.signal.aborted) throw error;
+        if (!stop.signal.aborted)
+          throw fail(
+            `the command ran and exited ${status}, but its output could not be read back; do not run it again to get it`,
+            "provider",
+            { sandboxId: id, retryable: false, cause: error },
+          );
       }
 
       if (stop.signal.aborted) {
@@ -1085,16 +1129,21 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
       try {
         if (input.signal?.aborted) throw fail("creation aborted", "aborted", { sandboxId: id });
 
-        await Promise.all([
-          stamp(instance),
-          (async () => {
-            if (instance.status !== "running") await untilRunning(id, input.signal);
-            await shell(id, setupCommand);
-          })(),
-        ]);
+        if (instance.status !== "running") await untilRunning(id, input.signal);
+        await shell(id, setupCommand);
 
         if (input.signal?.aborted) throw fail("creation aborted", "aborted", { sandboxId: id });
       } catch (error) {
+        return abandon(id, error);
+      }
+
+      // Last: only a ready instance is marked, so no other client can find one that is then deleted.
+      // A mark that could not be confirmed may be on it, so that instance is left for the caller.
+      try {
+        await stamp(instance);
+      } catch (error) {
+        if (isUnknown(error)) throw error;
+
         return abandon(id, error);
       }
 
@@ -1258,12 +1307,18 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
       );
 
       try {
-        await Promise.all([
-          stamp(fork),
-          fork.status === "running" ? undefined : untilRunning(fork.id),
-        ]);
+        if (fork.status !== "running") await untilRunning(fork.id);
         await http.request({ method: "POST", ...instancePath(fork.id, "/stop"), readOnly: true });
       } catch (error) {
+        return abandon(fork.id, error);
+      }
+
+      // Last: only a stopped fork is marked, so nothing restores from one that is then deleted.
+      try {
+        await stamp(fork);
+      } catch (error) {
+        if (isUnknown(error)) throw error;
+
         return abandon(fork.id, error);
       }
 
