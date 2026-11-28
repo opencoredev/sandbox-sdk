@@ -579,6 +579,46 @@ describe("Agent 37 review regressions", () => {
     expect(String(error?.cause)).not.toContain(tokens[256]);
   });
 
+  test("a public preview host stays redacted after its handle closes and the token TTL passes", async () => {
+    let echo = "";
+    let skew = 0;
+    const now = Date.now.bind(Date);
+    vi.spyOn(Date, "now").mockImplementation(() => now() + skew);
+
+    const fetchVia: typeof fetch = (input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+
+      return echo && url.endsWith("/public-ports")
+        ? Promise.reject(new TypeError(`fetch failed: ${echo}`))
+        : fetch(input, init);
+    };
+
+    const open = agent37({
+      apiKey: fake.apiKey,
+      baseUrl: fake.url,
+      execUrl: `${fake.url}/exec`,
+      public: true,
+      fetch: fetchVia,
+    });
+
+    await using first = await createSandbox(open);
+    await using second = await createSandbox(open);
+    const host = new URL((await open.previewUrl(first.id, 3000)).url).host;
+
+    await open.close?.(first.id);
+    skew = 7_200_000;
+    await open.previewUrl(second.id, 3000);
+    echo = `bare ${host}`;
+
+    const error = await open.previewUrl(second.id, 3001).then(
+      () => undefined,
+      (cause: SandboxError) => cause,
+    );
+
+    expect(String(error?.cause)).toContain("bare ");
+    expect(String(error?.cause)).not.toContain(host);
+  });
+
   test("the fake refuses a fixed key, since its exec route runs host commands", async () => {
     const answer = await fetch(`${fake.url}/v1/instances`, {
       headers: { authorization: "Bearer fake-key" },

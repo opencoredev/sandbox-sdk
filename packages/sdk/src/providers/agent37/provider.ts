@@ -279,8 +279,10 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
   const natives = new Map<string, Agent37Native>();
   /** Public preview URLs, whose slug is their only credential. */
   const previews = new Map<string, string>();
-  /** Signed-URL tokens and public preview hosts answers carried, each kept until it can no longer grant access. */
+  /** Signed-URL tokens answers carried, each kept until it can no longer grant access. */
   const tokens = new Map<string, number>();
+  /** Public preview hosts by instance ID: a public port lives as long as its instance, so only a delete drops one. */
+  const publicHosts = new Map<string, string>();
 
   const remember = (token: string) => {
     const now = Date.now();
@@ -329,7 +331,7 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
     secrets: () => [
       options.apiKey ?? process.env.AGENT37_API_KEY,
       ...tokens.keys(),
-      ...[...previews.values()].map((url) => new URL(url).host),
+      ...publicHosts.keys(),
     ],
     credentialPatterns: leakPatterns,
     authHint: "Set AGENT37_API_KEY to a valid Agent 37 workspace key (sk_live_...).",
@@ -437,6 +439,12 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
    * With `budgetMs`, every try, the waits between them and that read share one deadline.
    */
   async function destroy(id: string, budgetMs?: number) {
+    await deleteInstance(id, budgetMs);
+
+    for (const [host, owner] of publicHosts) if (owner === id) publicHosts.delete(host);
+  }
+
+  async function deleteInstance(id: string, budgetMs?: number) {
     const deadline = budgetMs === undefined ? undefined : createDeadline(budgetMs);
     const request: Partial<HttpRequest<Agent37Plane>> = deadline ? { deadline } : {};
 
@@ -1270,7 +1278,7 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
         url = found.url;
       }
 
-      remember(new URL(url).host);
+      publicHosts.set(new URL(url).host, id);
       previews.set(`${id}:${port}`, url);
 
       return { url };

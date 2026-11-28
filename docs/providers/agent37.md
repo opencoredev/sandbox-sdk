@@ -120,15 +120,17 @@ workspace, template `agent37-base`, default `2x4` size, `default` type).
 - Paths resolve against `/workspace`. Reads and writes go through commands in
   base64 chunks (368,640 bytes per read, 524,288 per write, four in flight),
   so every request stays under the 1 MB body cap and every answer under the
-  512 KB output cap. A 10 MB write took 5.4 s and a read 5.1 s live. The
+  512 KB output cap. Listings, `stat`, `mkdir` and `remove` answer in one
+  command, so a listing whose metadata passes 512 KB fails rather than
+  returning part of it. A 10 MB write took 5.4 s and a read 5.1 s live. The
   final move is `mv -fT`, so a write over a directory fails instead of
   landing inside it. When a write's part fails, no other part starts, and the
   staging files are removed once the parts in flight land; the first failure
   is the one reported.
 - Previews are signed URLs by default (`previewTtlMs`, default one hour); the
-  tokens and public preview hosts stay redacted until their TTL plus five
-  minutes has passed, as does every public URL still cached; an `a37_token=`
-  value is redacted by pattern too. `public: true` makes a public port, one
+  tokens stay redacted until their TTL plus five minutes has passed, and a
+  public preview host stays redacted until its instance is deleted; an
+  `a37_token=` value is redacted by pattern too. `public: true` makes a public port, one
   URL per port, cached per client.
 - `pause` is `POST /sleep` (an instance already asleep is fine; `try_again` is
   retried); `resume` is `POST /start` and waits for `running`.
