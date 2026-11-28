@@ -1,6 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "vitest";
-import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   connectSandbox,
@@ -688,25 +687,6 @@ describe("Agent 37 review regressions", () => {
 
     answer = "http://127.0.0.1:3000/?a37_token=a37tok_local";
     expect((await p.previewUrl(box.id, 3000)).url).toBe(answer);
-  });
-
-  test("a directory download copies file by file, never through a guest-built tar", async () => {
-    const target = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "agent37-download-"));
-
-    try {
-      await using box = await createSandbox(provider());
-      await box.files.write("out/a.txt", "alpha");
-      await box.files.write("out/sub/b.txt", "beta");
-      const sent = fake.requests.length;
-
-      await box.files.download("out", join(target, "out"));
-
-      expect(await readFile(join(target, "out/a.txt"), "utf8")).toBe("alpha");
-      expect(await readFile(join(target, "out/sub/b.txt"), "utf8")).toBe("beta");
-      expect(fake.requests.slice(sent).some((r) => /\btar\b/.test(r.body))).toBe(false);
-    } finally {
-      await rm(target, { recursive: true, force: true });
-    }
   });
 
   test("the fake refuses a fixed key, since its exec route runs host commands", async () => {

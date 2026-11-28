@@ -933,7 +933,6 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
     writeSupportsMode: true,
     // The guest metadata program lists in os.listdir order.
     listOrder: "directory",
-    transfer: "files",
     read: (id, path) => readFile(id, path),
     readRange: (id, path, range) => readFile(id, path, range),
     write: (id, path, bytes, writeOptions) => writeFile(id, path, bytes, writeOptions?.mode),
