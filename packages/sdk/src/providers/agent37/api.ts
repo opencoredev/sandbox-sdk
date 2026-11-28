@@ -23,6 +23,16 @@ export const allocLabel = "sandbox_sdk_alloc";
  */
 export const snapshotLabel = "sandbox_sdk_snapshot";
 
+/**
+ * The metadata entry that names the instance itself, written once it is made. A native fork copies an
+ * instance's metadata, so the copy names the original: an instance is the SDK's only while this entry
+ * matches its own ID.
+ */
+export const idLabel = "sandbox_sdk_id";
+
+/** Whether the SDK made this instance: its {@link idLabel} names it, not an instance it was copied from. */
+export const isOwned = (instance: Agent37Instance) => instance.metadata[idLabel] === instance.id;
+
 /** Agent 37's instance statuses (https://www.agent37.com/docs/agents-api/instances/object#statuses). */
 export type Agent37Status =
   | "provisioning"
@@ -227,6 +237,7 @@ export function toInfo(instance: Agent37Instance): SandboxInfo {
     [keyLabel]: key,
     [allocLabel]: _alloc,
     [snapshotLabel]: _snapshot,
+    [idLabel]: _id,
     ...labels
   } = instance.metadata;
 

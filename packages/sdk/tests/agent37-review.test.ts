@@ -1,7 +1,13 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "vitest";
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { createSandbox, deleteSnapshot, SandboxError } from "../src/index.js";
+import {
+  connectSandbox,
+  createSandbox,
+  deleteSnapshot,
+  listSandboxes,
+  SandboxError,
+} from "../src/index.js";
 import { agent37 } from "../src/providers/agent37/index.js";
 import { agent37Fake, type Agent37Fake } from "./agent37-fake.js";
 
@@ -109,6 +115,87 @@ describe("Agent 37 review regressions", () => {
     );
     const root = fake.instances.get(box.id)?.root ?? "";
     expect(await readFile(join(root, "workspace/count2"), "utf8")).toBe("twice\n");
+  });
+
+  test("a command answered still running is never sent again once a refusal outlasts its name", async () => {
+    let skew = 0;
+    const now = Date.now.bind(Date);
+    vi.spyOn(Date, "now").mockImplementation(() => now() + skew);
+    let calls = 0;
+
+    await using box = await createSandbox(
+      provider(async (url, init, next) => {
+        if (!url.endsWith("/exec") || !bodyOf(init).includes("echo thrice")) return next(url, init);
+        calls++;
+
+        if (calls === 1) {
+          await next(url, init);
+          skew += 10_000;
+
+          return Response.json(
+            { error: { code: "try_again", message: "try_again" } },
+            { status: 504 },
+          );
+        }
+
+        if (calls === 2) {
+          skew += 290_000;
+          throw new TypeError("fetch failed", { cause: { code: "ECONNREFUSED" } });
+        }
+
+        return next(url, init);
+      }),
+    );
+
+    await expect(
+      Promise.resolve(box.run("echo thrice >> /workspace/count3")),
+    ).rejects.toMatchObject({
+      code: "outcome_unknown",
+    });
+    expect(calls).toBe(2);
+  });
+
+  test("a native fork of a finished sandbox is never listed, found by key, connected or used as a snapshot", async () => {
+    const adapter = provider();
+    await using box = await createSandbox(adapter, { key: "native-fork", labels: { team: "a" } });
+    const { id: snapshotId } = await box.snapshot();
+
+    // Bare native forks, as a client of Agent 37's API would make them: they copy name and metadata.
+    const fork = async (id: string) => {
+      const answer = await fetch(`${fake.url}/v1/instances/${id}/fork`, {
+        method: "POST",
+        headers: { authorization: "Bearer fake-key", "content-type": "application/json" },
+        body: "{}",
+      });
+
+      return String((await answer.json()).id);
+    };
+
+    const clone = await fork(box.id);
+    const snapshotClone = await fork(snapshotId);
+
+    try {
+      expect((await listSandboxes(adapter, { labels: { team: "a" } })).map((s) => s.id)).toEqual([
+        box.id,
+      ]);
+      await using again = await createSandbox(provider(), { key: "native-fork" });
+      expect(again.id).toBe(box.id);
+      await expect(connectSandbox(adapter, clone)).rejects.toMatchObject({ code: "not_found" });
+      await expect(createSandbox(adapter, { from: snapshotClone })).rejects.toMatchObject({
+        code: "invalid_argument",
+      });
+      await expect(deleteSnapshot(adapter, snapshotClone)).rejects.toMatchObject({
+        code: "invalid_argument",
+      });
+    } finally {
+      await deleteSnapshot(adapter, snapshotId);
+
+      for (const id of [clone, snapshotClone])
+        await fetch(`${fake.url}/v1/instances/${id}`, {
+          method: "DELETE",
+          headers: { authorization: "Bearer fake-key" },
+        });
+    }
   });
 
   test("a create answered with an unreadable body is found by its allocation marker", async () => {

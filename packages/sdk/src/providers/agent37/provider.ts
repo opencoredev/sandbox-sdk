@@ -35,6 +35,8 @@ import {
   allocLabel,
   coming,
   ending,
+  idLabel,
+  isOwned,
   keyLabel,
   leakPatterns,
   parseExec,
@@ -318,14 +320,23 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
   }
 
   /**
-   * Every instance whose metadata has every label, snapshots left out unless `snapshots` is set.
-   * `GET /v1/instances` returns the whole workspace in one page. Deleting and deleted ones are dropped.
+   * Every instance the SDK made whose metadata has every label, snapshots left out unless `snapshots`
+   * is set. `GET /v1/instances` returns the whole workspace in one page. Deleting and deleted ones are
+   * dropped, and so are native copies, whose {@link idLabel} names another instance.
    */
   async function listInstances(
     labels: Labels,
     request: Partial<HttpRequest<Agent37Plane>> = {},
     snapshots = false,
   ): Promise<Agent37Instance[]> {
+    return (await listAll(labels, request)).filter(
+      (instance) =>
+        isOwned(instance) && (snapshots || instance.metadata[snapshotLabel] === undefined),
+    );
+  }
+
+  /** Every live instance whose metadata has every label, marked by the SDK or not. */
+  async function listAll(labels: Labels, request: Partial<HttpRequest<Agent37Plane>> = {}) {
     const all = parseInstanceList(
       await http.json({ method: "GET", path: "/instances", ...request }),
     );
@@ -333,9 +344,28 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
     return all.filter(
       (instance) =>
         !ending.has(instance.status) &&
-        (snapshots || instance.metadata[snapshotLabel] === undefined) &&
         Object.entries(labels).every(([key, value]) => instance.metadata[key] === value),
     );
+  }
+
+  /**
+   * Writes the instance's own ID into its metadata, so a native fork of it is never taken for it. Agent
+   * 37 replaces the whole metadata object, so the write sends it all; sending it twice is harmless.
+   */
+  async function stamp(instance: Agent37Instance) {
+    const marked = parseInstance(
+      await http.json({
+        method: "PATCH",
+        ...instancePath(instance.id),
+        body: { metadata: { ...instance.metadata, [idLabel]: instance.id } },
+        readOnly: true,
+      }),
+    );
+
+    if (!isOwned(marked))
+      throw fail("the instance did not keep the SDK's mark", "provider", {
+        sandboxId: instance.id,
+      });
   }
 
   function forget(id: string) {
@@ -425,14 +455,15 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
   ): Promise<ExecAnswer> {
     let lost = 0;
     let refused = 0;
-    // The last moment the command was known not to have ended: Agent 37 remembers its name until at
-    // least 5 minutes after that.
+    // Whether a send may have started the command, and the last moment it was known not to have
+    // ended: Agent 37 remembers its name until at least 5 minutes after that.
+    let mayHaveRun = false;
     let anchor = Date.now();
 
     for (;;) {
       if (signal?.aborted) throw fail("the command was cancelled", "aborted", { sandboxId: id });
 
-      if (lost > 0 && Date.now() - anchor >= replayWindowMs)
+      if (mayHaveRun && Date.now() - anchor >= replayWindowMs)
         throw fail(
           "the exec answer was lost too late to send the command again safely; it may have run",
           "outcome_unknown",
@@ -456,6 +487,7 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
         if (signal?.aborted) throw error;
 
         if (stillRunning(error)) {
+          mayHaveRun = true;
           anchor = Date.now();
           continue;
         }
@@ -463,16 +495,26 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
         if (execRefused(error) && refused < 8) {
           await delay(backoffMs(refused++), signal);
 
-          // A refused resend says nothing about an earlier send whose answer was lost.
-          if (lost === 0) anchor = Date.now();
+          // A refused resend says nothing about an earlier send that may have run.
+          if (!mayHaveRun) anchor = Date.now();
           continue;
         }
 
         if (isUnknown(error) && lost < 3) {
+          mayHaveRun = true;
           lost++;
           continue;
         }
 
+        // An earlier send may have run the command: only its result could say, and none came back.
+        if (mayHaveRun)
+          throw fail(
+            "the command's result could not be recovered; it may have run",
+            "outcome_unknown",
+            {
+              sandboxId: id,
+            },
+          );
         throw error;
       }
     }
@@ -909,13 +951,13 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
       let found: Agent37Instance[];
 
       try {
+        // This call's instance is not marked yet; a marked one carrying its ID is a copy of another.
         found = (
-          await listInstances(
-            { [allocLabel]: alloc },
-            { timeoutMs: Math.max(1000, end - Date.now()) },
-            true,
-          )
-        ).filter((instance) => instance.metadata[allocLabel] === alloc);
+          await listAll({ [allocLabel]: alloc }, { timeoutMs: Math.max(1000, end - Date.now()) })
+        ).filter(
+          (instance) =>
+            instance.metadata[allocLabel] === alloc && instance.metadata[idLabel] === undefined,
+        );
       } catch {
         continue;
       }
@@ -998,7 +1040,7 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
       throw error;
     }
 
-    if (!instance.metadata[snapshotLabel])
+    if (!instance.metadata[snapshotLabel] || !isOwned(instance))
       throw fail(
         "from must be a snapshot ID from snapshot(); choose a template with the template option",
         "invalid_argument",
@@ -1043,8 +1085,13 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
       try {
         if (input.signal?.aborted) throw fail("creation aborted", "aborted", { sandboxId: id });
 
-        if (instance.status !== "running") await untilRunning(id, input.signal);
-        await shell(id, setupCommand);
+        await Promise.all([
+          stamp(instance),
+          (async () => {
+            if (instance.status !== "running") await untilRunning(id, input.signal);
+            await shell(id, setupCommand);
+          })(),
+        ]);
 
         if (input.signal?.aborted) throw fail("creation aborted", "aborted", { sandboxId: id });
       } catch (error) {
@@ -1071,7 +1118,7 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
       // A read only: it never wakes a sleeping instance.
       const instance = await readInstance(id);
 
-      if (ending.has(instance.status) || instance.metadata[snapshotLabel]) {
+      if (ending.has(instance.status) || instance.metadata[snapshotLabel] || !isOwned(instance)) {
         forget(id);
         throw fail("the sandbox does not exist", "not_found", { sandboxId: id });
       }
@@ -1211,7 +1258,10 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
       );
 
       try {
-        if (fork.status !== "running") await untilRunning(fork.id);
+        await Promise.all([
+          stamp(fork),
+          fork.status === "running" ? undefined : untilRunning(fork.id),
+        ]);
         await http.request({ method: "POST", ...instancePath(fork.id, "/stop"), readOnly: true });
       } catch (error) {
         return abandon(fork.id, error);
@@ -1230,7 +1280,7 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
         throw error;
       }
 
-      if (!instance.metadata[snapshotLabel])
+      if (!instance.metadata[snapshotLabel] || !isOwned(instance))
         throw fail(`${snapshotId} is not a snapshot`, "invalid_argument", {
           sandboxId: snapshotId,
         });

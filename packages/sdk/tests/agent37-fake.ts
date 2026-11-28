@@ -248,6 +248,16 @@ export async function agent37Fake(): Promise<Agent37Fake> {
 
     if (route === undefined && method === "GET") return json(response, 200, info(instance));
 
+    if (route === undefined && method === "PATCH") {
+      const edit = z
+        .object({ metadata: z.record(z.string(), z.string()) })
+        .parse(JSON.parse(payload.toString()));
+
+      instance.metadata = edit.metadata;
+
+      return json(response, 200, info(instance));
+    }
+
     if (route === undefined && method === "DELETE") {
       kill(instance);
       instances.delete(id);
