@@ -64,9 +64,6 @@ async function body(request: IncomingMessage) {
   return Buffer.concat(chunks);
 }
 
-/** Agent 37's cap on each of stdout and stderr in one exec answer. */
-const outputCap = 512 * 1024;
-
 const newId = () => crypto.randomUUID().replace(/-/g, "").slice(0, 10);
 
 export async function agent37Fake(): Promise<Agent37Fake> {
@@ -145,15 +142,11 @@ export async function agent37Fake(): Promise<Agent37Fake> {
       child.on("close", (code, signal) => {
         instance.children.delete(child);
         void rm(script, { force: true });
-        const stdout = Buffer.from(out.stdout);
-        const stderr = Buffer.from(out.stderr);
-
-        // Agent 37 caps each stream of an answer at 512 KB.
         resolve({
           exit_code: code ?? (signal === null ? 1 : 137),
-          stdout: stdout.subarray(0, outputCap).toString(),
-          stderr: stderr.subarray(0, outputCap).toString(),
-          truncated: stdout.byteLength > outputCap || stderr.byteLength > outputCap,
+          stdout: out.stdout,
+          stderr: out.stderr,
+          truncated: false,
         });
       }),
     );

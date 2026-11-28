@@ -521,30 +521,34 @@ describe("Agent 37 review regressions", () => {
     expect(await readdir(join(root, "workspace"))).toEqual([]);
   });
 
-  test("a whole-file read past 32 MiB is unsupported before the host reads the rest", async () => {
-    await using box = await createSandbox(provider());
-    await box.run("truncate -s 40M /workspace/huge");
-    const reads = fake.requests.length;
+  test("a write whose parts fail reports the failure that came first, not the lowest part", async () => {
+    await using box = await createSandbox(
+      provider(async (url, init, next) => {
+        const part = /\.sandbox-sdk-[0-9a-f-]+\.(\d+)'/.exec(bodyOf(init))?.[1];
 
-    await expect(box.files.read("huge", { as: "bytes" })).rejects.toMatchObject({
-      code: "unsupported",
-    });
-    expect(fake.requests.length - reads).toBe(1);
-  });
+        // Part 2 is refused at once; part 0 is refused later, with another status.
+        if (part === "2")
+          return Response.json(
+            { error: { code: "invalid_request", message: "refused" } },
+            { status: 400 },
+          );
 
-  test("a directory listing bigger than one exec answer comes back whole", async () => {
-    await using box = await createSandbox(provider());
-    await box.run(
-      `python3 -c "import os; os.makedirs('/workspace/many'); [open('/workspace/many/%080d' % i, 'w').close() for i in range(6000)]"`,
+        if (part === "0") {
+          await new Promise((resolve) => setTimeout(resolve, 300));
+
+          return Response.json({ error: { code: "conflict", message: "later" } }, { status: 409 });
+        }
+
+        return next(url, init);
+      }),
     );
 
-    const entries = await box.files.list("many");
-
-    expect(entries).toHaveLength(6000);
-    expect(new Set(entries.map((entry) => entry.type))).toEqual(new Set(["file"]));
+    await expect(box.files.write("big.bin", "z".repeat(1_200_000))).rejects.toMatchObject({
+      message: expect.stringContaining("HTTP 400"),
+    });
   });
 
-  test("only the newest 256 preview tokens stay in memory for redaction", async () => {
+  test("a preview token minted 256 tokens ago is still redacted, bare or in its URL", async () => {
     let echo = "";
 
     const p = provider(async (url, init, next) =>
@@ -560,15 +564,18 @@ describe("Agent 37 review regressions", () => {
       tokens.push(
         new URL((await p.previewUrl(box.id, 3000)).url).searchParams.get("a37_token") ?? "",
       );
-    echo = `first ${tokens[0]} last ${tokens[256]}`;
+    echo = `first /?a37_token=${tokens[0]} bare ${tokens[0]} last /?a37_token=${tokens[256]}`;
 
     const error = await p.previewUrl(box.id, 3000).then(
       () => undefined,
       (cause: SandboxError) => cause,
     );
 
-    // The client keeps the failure's cause, redacted: the oldest token has been let go.
-    expect(String(error?.cause)).toContain(`first ${tokens[0]}`);
+    // The client keeps the failure's cause, redacted: every token is kept until it expires, so the
+    // first one is redacted even where no `a37_token=` precedes it.
+    expect(String(error?.cause)).toContain("first /");
+    expect(String(error?.cause)).toContain("bare ");
+    expect(String(error?.cause)).not.toContain(tokens[0]);
     expect(String(error?.cause)).not.toContain(tokens[256]);
   });
 

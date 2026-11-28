@@ -636,17 +636,17 @@ describe("Agent 37 billing reads every day an instance ran, forks included (find
 });
 
 describe("Agent 37 billing with one status unreadable", () => {
-  it("keeps the other instances' prices", async () => {
-    const row = (id: string) => ({
-      provider: "agent37",
-      id,
-      scenarios: new Set(["sandbox-lifetime"]),
-      startedAt: "2026-11-28T10:00:00.000Z",
-      finishedAt: "2026-11-28T10:05:00.000Z",
-      confirmedStopAt: "2026-11-28T10:06:00.000Z",
-      app: null,
-    });
+  const row = (id: string) => ({
+    provider: "agent37",
+    id,
+    scenarios: new Set(["sandbox-lifetime"]),
+    startedAt: "2026-11-28T10:00:00.000Z",
+    finishedAt: "2026-11-28T10:05:00.000Z",
+    confirmedStopAt: "2026-11-28T10:06:00.000Z",
+    app: null,
+  });
 
+  it("keeps the other instances' prices", async () => {
     const billing = await collectProvider(
       "agent37",
       [row("priced"), row("unread")],
@@ -681,6 +681,38 @@ describe("Agent 37 billing with one status unreadable", () => {
       kind: "unavailable",
       note: expect.stringContaining("Billing HTTP 503"),
     });
+  });
+
+  it("prices the later instances when an earlier answer has no status", async () => {
+    const billing = await collectProvider(
+      "agent37",
+      [row("nulled"), row("priced")],
+      { AGENT37_API_KEY: key },
+      async (url) => {
+        if (url.includes("/v1/usage"))
+          return {
+            from: "2026-11-28",
+            to: "2026-11-29",
+            instances: [
+              { id: "nulled", compute_micros: 2000, awake_minutes: 2 },
+              { id: "priced", compute_micros: 1000, awake_minutes: 2 },
+            ],
+          };
+
+        if (url.endsWith("/nulled")) return { id: "nulled", status: null };
+
+        return { id: "priced", status: "deleted" };
+      },
+      false,
+      0,
+      { now: Date.parse("2026-11-28T12:00:00.000Z") },
+    );
+
+    expect(billing.sandboxes.map((s) => [s.id, s.cost.kind])).toEqual([
+      ["nulled", "unavailable"],
+      ["priced", "metered"],
+    ]);
+    expect(billing.sandboxes[1]?.cost).toMatchObject({ usd: 0.001, complete: true });
   });
 });
 

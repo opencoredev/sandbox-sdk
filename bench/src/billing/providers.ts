@@ -1449,20 +1449,21 @@ export async function collectProvider(
       for (const row of rows) {
         // Deletion first: a 404 (Agent 37 answers `not_found` for every missing ID) or a deleting or
         // deleted status means the delete was accepted and the meter has stopped. A status that
-        // cannot be read leaves this instance's cost unknown, never the others'.
+        // cannot be read, or an answer without one, leaves this instance's cost unknown, never the
+        // others'.
         const status = await transport(
           `${root}/v1/instances/${encodeURIComponent(row.id)}`,
           headers,
-        ).then(
-          (raw) => ({
+        )
+          .then((raw) => ({
             kind: "read" as const,
             deleted: ["deleting", "deleted"].includes(agent37InstanceStatus.parse(raw).status),
-          }),
-          (cause: unknown) =>
+          }))
+          .catch((cause: unknown) =>
             cause instanceof BillingHttpError && cause.status === 404
               ? { kind: "read" as const, deleted: true }
               : { kind: "unreadable" as const, note: errorNote(cause) },
-        );
+          );
 
         result.sandboxes.push({
           id: row.id,

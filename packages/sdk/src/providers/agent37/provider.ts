@@ -195,42 +195,34 @@ const isGone = (cause: unknown) => cause instanceof SandboxError && cause.code =
 /** Chunks of one file transfer in flight at once. */
 const transferConcurrency = 4;
 
-/** A whole-file read is buffered in host memory, so it stops at the shared HTTP client's default of 32 MiB. */
-const maxReadBytes = 32 * 1024 * 1024;
-
-/** Signed-URL tokens and public preview hosts kept for redacting later errors: the newest this many. */
-const keptTokens = 256;
+/** How long past a token's own expiry it stays redacted, to cover clock skew with Agent 37. */
+const tokenGraceMs = 300_000;
 
 /**
  * Runs `work` on each item, {@link transferConcurrency} at a time, and returns the results in order.
- * After a failure no item starts, and it rejects only once the items already started have settled,
- * so a caller's cleanup never races a write still in flight.
+ * After a failure no item starts, and it rejects with the first failure in time only once the items
+ * already started have settled, so a caller's cleanup never races a write still in flight.
  */
 async function pool<T, R>(items: readonly T[], work: (item: T) => Promise<R>): Promise<R[]> {
   const results: R[] = [];
   const queue = items.entries();
-  let failed = false;
+  let failure: { readonly error: unknown } | undefined;
 
   const worker = async () => {
     for (const [index, item] of queue) {
-      if (failed) return;
+      if (failure) return;
 
       try {
         results[index] = await work(item);
       } catch (error) {
-        failed = true;
-        throw error;
+        failure ??= { error };
       }
     }
   };
 
-  const settled = await Promise.allSettled(
-    Array.from({ length: Math.min(transferConcurrency, items.length) }, worker),
-  );
+  await Promise.all(Array.from({ length: Math.min(transferConcurrency, items.length) }, worker));
 
-  const rejected = settled.find((result) => result.status === "rejected");
-
-  if (rejected) throw rejected.reason;
+  if (failure) throw failure.error;
 
   return results;
 }
@@ -287,17 +279,14 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
   const natives = new Map<string, Agent37Native>();
   /** Public preview URLs, whose slug is their only credential. */
   const previews = new Map<string, string>();
-  /** The newest {@link keptTokens} signed-URL tokens and public preview hosts answers carried. */
-  const tokens = new Set<string>();
+  /** Signed-URL tokens and public preview hosts answers carried, each kept until it can no longer grant access. */
+  const tokens = new Map<string, number>();
 
   const remember = (token: string) => {
-    tokens.delete(token);
-    tokens.add(token);
+    const now = Date.now();
 
-    for (const old of tokens) {
-      if (tokens.size <= keptTokens) break;
-      tokens.delete(old);
-    }
+    for (const [old, until] of tokens) if (until <= now) tokens.delete(old);
+    tokens.set(token, now + previewTtlSeconds * 1000 + tokenGraceMs);
   };
 
   if (!Number.isFinite(previewTtlSeconds) || previewTtlSeconds < 60 || previewTtlSeconds > 604_800)
@@ -339,7 +328,7 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
     // A public URL the client still hands out stays redacted however many tokens came since.
     secrets: () => [
       options.apiKey ?? process.env.AGENT37_API_KEY,
-      ...tokens,
+      ...tokens.keys(),
       ...[...previews.values()].map((url) => new URL(url).host),
     ],
     credentialPatterns: leakPatterns,
@@ -654,8 +643,7 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
   /**
    * Reads a whole file, or `range` of it, in chunks whose base64 fits one exec answer: the first tells
    * the size, and the rest go {@link transferConcurrency} at a time. A file that changes size meanwhile
-   * is `provider`, never a silently short read. More than {@link maxReadBytes} is `unsupported` before
-   * any other chunk is read: the guest reports the size, and a sandbox can claim any.
+   * is `provider`, never a silently short read.
    */
   async function readFile(id: string, path: string, range?: { offset: number; length: number }) {
     const start = range?.offset ?? 0;
@@ -668,13 +656,6 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
     );
 
     const end = Math.min(first.size, range === undefined ? first.size : start + range.length);
-
-    if (end - start > maxReadBytes)
-      throw fail(
-        `the read is larger than ${maxReadBytes} bytes; read the file in ranges`,
-        "unsupported",
-        { sandboxId: id },
-      );
     const offsets: number[] = [];
 
     for (let offset = start + first.bytes.byteLength; offset < end; offset += readChunkBytes)
@@ -894,34 +875,6 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
     }
   }
 
-  /**
-   * A command of the shared file helpers. Its stdout goes to a file first: output that fits an exec
-   * answer comes back inline, and more, such as a long directory listing, is read back in chunks.
-   */
-  async function raw(id: string, command: string) {
-    const path = `${execDir}/raw-${randomUUID()}`;
-    const file = quote(path);
-    const staged = `sandbox-sdk-staged:${randomUUID()}`;
-
-    const text = await shell(
-      id,
-      [
-        `mkdir -p -- ${quote(execDir)} || exit 1`,
-        `{ ${command}`,
-        `} > ${file} || { s=$?; rm -f -- ${file}; exit $s; }`,
-        `if [ "$(wc -c < ${file})" -le ${inlineBytes} ]; then cat -- ${file}; rm -f -- ${file}; else echo ${staged}; fi`,
-      ].join("\n"),
-    );
-
-    if (text.trim() !== staged) return text;
-
-    try {
-      return Buffer.from(await readFile(id, path)).toString("utf8");
-    } finally {
-      await shell(id, `rm -f -- ${file}`).catch(() => {});
-    }
-  }
-
   /** A short root command for the adapter itself, outside the supervisor: its stdout, or a failure. */
   async function shell(id: string, command: string, signal?: AbortSignal) {
     const deadline = createDeadline(shellMs).signal;
@@ -943,7 +896,7 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
 
   const guest = (id: string): Guest => ({
     name,
-    raw: (command) => raw(id, command),
+    raw: (command) => shell(id, command),
     upload: (path, bytes, mode) => writeFile(id, path, bytes, mode),
     read: (path, range) => readFile(id, path, range),
   });
