@@ -387,7 +387,12 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
       throw unconfirmed;
     }
 
-    if (!ours(marked)) throw unconfirmed;
+    if (ours(marked)) return;
+
+    // A stale answer: the instance itself says whether the mark is there.
+    const read = await readInstance(id).catch(() => undefined);
+
+    if (!read || !ours(read)) throw unconfirmed;
   }
 
   function forget(id: string) {
@@ -795,7 +800,6 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
 
       const [, status = "", outSize = "", errSize = ""] = trailer;
       const stdout = answer.stdout.slice(0, trailer.index);
-      let interrupted = false;
 
       try {
         if (Number(outSize) > inlineBytes)
@@ -806,9 +810,7 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
           await drain(id, tag, "stderr", input.onChunk, stop.signal);
         else if (answer.stderr) input.onChunk({ stream: "stderr", text: answer.stderr });
       } catch (error) {
-        interrupted = stop.signal.aborted;
-
-        if (!interrupted)
+        if (!stop.signal.aborted)
           throw fail(
             `the command ran and exited ${status}, but its output could not be read back; do not run it again to get it`,
             "provider",
@@ -816,19 +818,24 @@ export function createAgent37Provider(options: Agent37Options = {}): Agent37Prov
           );
       }
 
+      // The command had exited, so a run that ended now is never reported as timed out: that would
+      // invite running it again. A failed cleanup is noted, never put in place of that result.
       if (stop.signal.aborted) {
-        await killGroup(id, tag);
-        // A cancel during the read-back leaves the kept output, which the killer does not remove once
-        // the group has ended.
+        let stray = "";
+
+        try {
+          await killGroup(id, tag);
+        } catch {
+          stray = "; processes it left in the background could not be confirmed stopped";
+        }
+
         await shell(id, discardCommand(`${execDir}/${tag}`)).catch(() => {});
 
-        // The command had exited: a timed-out result would invite running it again.
-        if (interrupted)
-          throw fail(
-            `the command ran and exited ${status}, but the run ended before its output was read back; do not run it again to get it`,
-            "timeout",
-            { sandboxId: id, retryable: false },
-          );
+        throw fail(
+          `the command ran and exited ${status}, but the run ended before its result was returned${stray}; do not run it again to get it`,
+          "timeout",
+          { sandboxId: id, retryable: false },
+        );
       }
 
       return { exitCode: Number(status), timedOut: false };

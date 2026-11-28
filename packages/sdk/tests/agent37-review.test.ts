@@ -255,6 +255,41 @@ describe("Agent 37 review regressions", () => {
     });
   });
 
+  test("a run that ends while an exited command's output file is removed is never a plain timeout", async () => {
+    let stalled = false;
+
+    await using box = await createSandbox(
+      provider(async (url, init, next) => {
+        // The removal of the kept stdout file after a full read-back hangs until it is cancelled.
+        if (!stalled && url.endsWith("/exec") && /rm -f -- '[^']*\.out'/.test(bodyOf(init))) {
+          stalled = true;
+
+          return new Promise<Response>((_resolve, reject) =>
+            init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), {
+              once: true,
+            }),
+          );
+        }
+
+        return next(url, init);
+      }),
+    );
+
+    await expect(
+      Promise.resolve(
+        box.run("echo done >> /workspace/side; head -c 300000 /dev/zero | tr '\\0' a", {
+          timeoutMs: 3000,
+          maxOutputBytes: 2_000_000,
+        }),
+      ),
+    ).rejects.toMatchObject({
+      code: "timeout",
+      retryable: false,
+      message: expect.stringContaining("exited 0"),
+    });
+    expect(stalled).toBe(true);
+  });
+
   test("a mark write with no answer and an unmarked read keeps the sandbox, since the write may still land", async () => {
     const before = new Set(fake.instances.keys());
 
