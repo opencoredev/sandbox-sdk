@@ -350,17 +350,6 @@ export function createBuddyProvider(options: BuddyOptions = {}): BuddyProvider {
   const sandboxTokens = new Map<string, Set<string>>();
   const pendingCreateTokens = new Set<Set<string>>();
 
-  function addSandboxToken(id: string, value: string) {
-    let set = sandboxTokens.get(id);
-
-    if (!set) {
-      set = new Set<string>();
-      sandboxTokens.set(id, set);
-    }
-
-    set.add(value);
-  }
-
   function addSandboxTokens(id: string, values: Iterable<string>) {
     let set = sandboxTokens.get(id);
 
@@ -720,28 +709,6 @@ export function createBuddyProvider(options: BuddyOptions = {}): BuddyProvider {
     let launchCwd = input.cwd;
     let launchActivityPath = input.activityPath;
 
-    const candidateLauncher =
-      Buffer.byteLength(input.command) <= inlineCommandBytes
-        ? launcher({
-            tag,
-            cwd: launchCwd,
-            activityPath: launchActivityPath,
-            envFile,
-            staged,
-            finished: launchFinished,
-            command: input.command,
-          })
-        : undefined;
-
-    if (
-      candidateLauncher === undefined ||
-      Buffer.byteLength(candidateLauncher) > maxAsyncCommandBytes
-    ) {
-      files.push({ path: `${dir}/cmd`, bytes: Buffer.from(input.command) });
-      staged += "c";
-      command = undefined;
-    }
-
     const measureLauncher = () =>
       Buffer.byteLength(
         launcher({
@@ -754,6 +721,15 @@ export function createBuddyProvider(options: BuddyOptions = {}): BuddyProvider {
           command,
         }),
       );
+
+    if (
+      Buffer.byteLength(input.command) > inlineCommandBytes ||
+      measureLauncher() > maxAsyncCommandBytes
+    ) {
+      files.push({ path: `${dir}/cmd`, bytes: Buffer.from(input.command) });
+      staged += "c";
+      command = undefined;
+    }
 
     // If non-command arguments (finished IDs, quote-heavy cwd or activityPath) still push the
     // launcher over 16 KiB, omit finished IDs first (the bridge's sweep handles them), then stage
@@ -974,20 +950,10 @@ export function createBuddyProvider(options: BuddyOptions = {}): BuddyProvider {
 
       state.finished.splice(0, prepared.finished.length);
 
-      const command = launcher({
-        tag,
-        cwd: prepared.cwd,
-        activityPath: prepared.activityPath,
-        envFile: prepared.envFile,
-        staged: prepared.staged,
-        finished: prepared.finished,
-        command: prepared.command,
-      });
-
       let launched: BuddyExec | undefined;
 
       try {
-        launched = await launch(id, command, reading.signal);
+        launched = await launch(id, launcher({ tag, ...prepared }), reading.signal);
       } catch (error) {
         if (cancelled) {
           if (neverSent(error)) {
@@ -1703,11 +1669,8 @@ export function createBuddyProvider(options: BuddyOptions = {}): BuddyProvider {
 
     const found = parseCredentials(text.trim(), port);
 
-    if (found) {
-      addSandboxToken(id, found.password);
-      addSandboxToken(id, basic(found));
-      addSandboxToken(id, basic(found).slice("Basic ".length));
-    }
+    if (found)
+      addSandboxTokens(id, [found.password, basic(found), basic(found).slice("Basic ".length)]);
 
     return found;
   }
@@ -1804,9 +1767,7 @@ export function createBuddyProvider(options: BuddyOptions = {}): BuddyProvider {
         } else {
           made = { port, login: "sbx", password: randomBytes(24).toString("base64url") };
           commitCredentials = made;
-          addSandboxToken(id, made.password);
-          addSandboxToken(id, basic(made));
-          addSandboxToken(id, basic(made).slice("Basic ".length));
+          addSandboxTokens(id, [made.password, basic(made), basic(made).slice("Basic ".length)]);
         }
       }
 
@@ -2059,13 +2020,11 @@ export function createBuddyProvider(options: BuddyOptions = {}): BuddyProvider {
         { readOnly: true },
       );
 
-      let environment: JsonValue;
+      let environment: JsonValue | undefined;
 
       try {
         environment = JSON.parse(Buffer.from(text.trim(), "base64").toString());
-      } catch {
-        throw fail("the sandbox environment could not be read", "provider", { sandboxId: id });
-      }
+      } catch {}
 
       if (!isJsonObject(environment))
         throw fail("the sandbox environment could not be read", "provider", { sandboxId: id });
@@ -2079,7 +2038,7 @@ export function createBuddyProvider(options: BuddyOptions = {}): BuddyProvider {
       for (const secretName of names) {
         const value = values[secretName];
 
-        if (value) addSandboxToken(id, value);
+        if (value) addSandboxTokens(id, [value]);
       }
 
       return { record: JSON.stringify(names), environment: values };

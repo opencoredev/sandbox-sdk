@@ -439,6 +439,12 @@ export function daytona(options: DaytonaOptions = {}): DaytonaProvider {
     return value;
   }
 
+  /** A missing `/workspace` on a sandbox whose workspace setup has not run yet. */
+  const missingWorkspace = (cause: unknown, id: string, path: string) =>
+    path === "/workspace" &&
+    unprepared.has(id) &&
+    daytonaError(cause, id, true).code === "file_not_found";
+
   const onFile = <T>(id: string, action: (value: ReturnType<typeof toolbox>) => Promise<T>) =>
     safe(
       async () => {
@@ -812,12 +818,7 @@ with os.fdopen(fd,"wb") as f: f.write(base64.b64decode(${JSON.stringify(Buffer.f
               fileInfo(posix.join(path, file.name), file),
             );
           } catch (error) {
-            if (
-              path !== "/workspace" ||
-              !unprepared.has(id) ||
-              daytonaError(error, id, true).code !== "file_not_found"
-            )
-              throw error;
+            if (!missingWorkspace(error, id, path)) throw error;
 
             return [];
           }
@@ -827,12 +828,7 @@ with os.fdopen(fd,"wb") as f: f.write(base64.b64decode(${JSON.stringify(Buffer.f
           try {
             return fileInfo(path, await value.fs.getFileDetails(path));
           } catch (error) {
-            if (
-              path !== "/workspace" ||
-              !unprepared.has(id) ||
-              daytonaError(error, id, true).code !== "file_not_found"
-            )
-              throw error;
+            if (!missingWorkspace(error, id, path)) throw error;
 
             return {
               path,
@@ -847,12 +843,7 @@ with os.fdopen(fd,"wb") as f: f.write(base64.b64decode(${JSON.stringify(Buffer.f
           try {
             await value.fs.deleteFile(path, settings.recursive);
           } catch (error) {
-            if (
-              path !== "/workspace" ||
-              !unprepared.has(id) ||
-              daytonaError(error, id, true).code !== "file_not_found"
-            )
-              throw error;
+            if (!missingWorkspace(error, id, path)) throw error;
           }
 
           if (path === "/workspace") unprepared.delete(id);

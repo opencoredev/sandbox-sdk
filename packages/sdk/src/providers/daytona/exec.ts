@@ -153,6 +153,20 @@ export async function sessionProcess(
       stderr: new TextDecoder("utf-8", { ignoreBOM: true }),
     };
 
+    const unrecoverable = (what: string) =>
+      new SandboxError(
+        `Session output ${what}. Exact output could not be recovered. Retry the command.`,
+        { code: "provider", provider: "daytona", sandboxId: box.id },
+      );
+
+    const flush = () => {
+      for (const stream of ["stdout", "stderr"] as const) {
+        const text = decoders[stream].decode();
+
+        if (!finished && text) input.onChunk({ stream, text });
+      }
+    };
+
     const readFrames = (text: string) => {
       pending += text;
       let newline: number;
@@ -163,21 +177,13 @@ export async function sessionProcess(
 
         if (!line) continue;
 
-        if (bridgeFinished)
-          throw new SandboxError(
-            "Session output continued after completion. Exact output could not be recovered. Retry the command.",
-            { code: "provider", provider: "daytona", sandboxId: box.id },
-          );
+        if (bridgeFinished) throw unrecoverable("continued after completion");
 
         if (line === "X:") {
           bridgeFinished = true;
           activityFinished = true;
 
-          for (const stream of ["stdout", "stderr"] as const) {
-            const text = decoders[stream].decode();
-
-            if (!finished && text) input.onChunk({ stream, text });
-          }
+          flush();
 
           continue;
         }
@@ -196,10 +202,7 @@ export async function sessionProcess(
           line.length > 5466 ||
           Buffer.from(frame[2] ?? "", "base64").toString("base64") !== frame[2]
         )
-          throw new SandboxError(
-            "Session output is malformed. Exact output could not be recovered. Retry the command.",
-            { code: "provider", provider: "daytona", sandboxId: box.id },
-          );
+          throw unrecoverable("is malformed");
         const stream = frame[1] === "O" ? "stdout" : "stderr";
 
         const decoded = decoders[stream].decode(Buffer.from(frame[2] ?? "", "base64"), {
@@ -209,17 +212,9 @@ export async function sessionProcess(
         if (!finished && decoded) input.onChunk({ stream, text: decoded });
       }
 
-      if (bridgeFinished && pending.length)
-        throw new SandboxError(
-          "Session output continued after completion. Exact output could not be recovered. Retry the command.",
-          { code: "provider", provider: "daytona", sandboxId: box.id },
-        );
+      if (bridgeFinished && pending.length) throw unrecoverable("continued after completion");
 
-      if (pending.length > 5466)
-        throw new SandboxError(
-          "Session output frame is too large. Exact output could not be recovered. Retry the command.",
-          { code: "provider", provider: "daytona", sandboxId: box.id },
-        );
+      if (pending.length > 5466) throw unrecoverable("frame is too large");
     };
 
     const acceptFrames = (text: string) => {
@@ -245,17 +240,9 @@ export async function sessionProcess(
               pending = "";
             }
 
-            if (pending.trim())
-              throw new SandboxError(
-                "Session output is incomplete. Exact output could not be recovered. Retry the command.",
-                { code: "provider", provider: "daytona", sandboxId: box.id },
-              );
+            if (pending.trim()) throw unrecoverable("is incomplete");
 
-            for (const stream of ["stdout", "stderr"] as const) {
-              const text = decoders[stream].decode();
-
-              if (!finished && text) input.onChunk({ stream, text });
-            }
+            flush();
           });
 
     let logsFinished = false;
