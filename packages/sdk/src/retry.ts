@@ -104,7 +104,7 @@ export function setLongTimeout(fn: () => void, ms: number): () => void {
   };
 }
 
-function pause(ms: number, signal: AbortSignal | undefined): Promise<void> {
+export function pause(ms: number, signal: AbortSignal | undefined): Promise<void> {
   if (signal?.aborted) return Promise.resolve();
 
   return new Promise<void>((resolve) => {

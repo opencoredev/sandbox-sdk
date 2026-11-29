@@ -5,7 +5,7 @@
  * - `data`: exec and files inside a sandbox, authenticated with the access token and routing hint from
  *   activate or resume (see routes.ts for when they are replaced).
  */
-import { type JsonValue, isJsonObject } from "../../shared/json.js";
+import { type JsonValue, field } from "../../shared/json.js";
 import { isNumber, isObject, isString } from "../../shared/narrow.js";
 import type { CreateInput, Preview, Provider, SandboxInfo } from "../../provider.js";
 import { SandboxError, invalid } from "../../errors.js";
@@ -168,9 +168,6 @@ const wholeSeconds = (value: number | undefined, label: string, zero: boolean) =
 
   return Math.ceil(value / 1000);
 };
-
-const field = (raw: JsonValue | undefined, key: string): JsonValue | undefined =>
-  isJsonObject(raw) ? raw[key] : undefined;
 
 const strings = (raw: JsonValue | undefined): string[] | undefined =>
   Array.isArray(raw) && raw.every((x) => isString(x)) ? raw : undefined;

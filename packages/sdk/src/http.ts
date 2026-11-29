@@ -434,6 +434,15 @@ function pick(value: JsonValue | undefined, keys: readonly string[]): string | u
   return undefined;
 }
 
+/** The body as JSON, or undefined when it is empty or not JSON. */
+export function readJson(response: HttpResponse): JsonValue | undefined {
+  try {
+    return response.json();
+  } catch {
+    return undefined;
+  }
+}
+
 /** Pulls the code and message out of the error shapes providers use: `{ code, message }`, `{ error: { code, message } }`, `{ error: "text" }`, RFC 7807. */
 export function parseErrorBody(text: string): ErrorBody {
   let json: JsonValue | undefined;

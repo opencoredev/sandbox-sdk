@@ -22,6 +22,7 @@ import type {
 import { loadPeer } from "../../peer.js";
 import type { Provider, SandboxInfo, Labels, FileInfo, ExecInput } from "../../provider.js";
 import { SandboxError } from "../../errors.js";
+import { isObject } from "../../shared/narrow.js";
 import { quote } from "../../shared/shell.js";
 import {
   railwayError,
@@ -87,45 +88,30 @@ function metadata(text: string): Metadata {
 /** The page of sandbox IDs in a RailwaySandboxes query response. */
 function isListResponse(data: unknown): data is { data: { sandboxes: unknown } } {
   return (
-    typeof data === "object" &&
-    data !== null &&
+    isObject(data) &&
     !("errors" in data && data.errors) &&
     "data" in data &&
-    typeof data.data === "object" &&
-    data.data !== null &&
+    isObject(data.data) &&
     "sandboxes" in data.data
   );
 }
 
 function isConnection(value: unknown): value is { edges: unknown[]; pageInfo: unknown } {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    "edges" in value &&
-    Array.isArray(value.edges) &&
-    "pageInfo" in value
-  );
+  return isObject(value) && "edges" in value && Array.isArray(value.edges) && "pageInfo" in value;
 }
 
 function isSandboxEdge(edge: unknown): edge is { node: { id: string } } {
   return (
-    typeof edge === "object" &&
-    edge !== null &&
+    isObject(edge) &&
     "node" in edge &&
-    typeof edge.node === "object" &&
-    edge.node !== null &&
+    isObject(edge.node) &&
     "id" in edge.node &&
     typeof edge.node.id === "string"
   );
 }
 
 function isPageInfo(page: unknown): page is { hasNextPage: boolean } {
-  return (
-    typeof page === "object" &&
-    page !== null &&
-    "hasNextPage" in page &&
-    typeof page.hasNextPage === "boolean"
-  );
+  return isObject(page) && "hasNextPage" in page && typeof page.hasNextPage === "boolean";
 }
 
 function hasCursor(page: {

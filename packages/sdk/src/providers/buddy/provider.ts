@@ -22,6 +22,7 @@ import {
   type Fetch,
   type HttpRequest,
   type HttpResponse,
+  readJson,
 } from "../../http.js";
 import { createNativeApi, type NativeApi } from "../../native.js";
 import type {
@@ -36,6 +37,7 @@ import type {
 } from "../../provider.js";
 import { files as guestFiles, type Guest } from "../../shared/guest.js";
 import { isJsonObject, type JsonObject, type JsonValue } from "../../shared/json.js";
+import { readRange } from "../../shared/deadline.js";
 import { isString } from "../../shared/narrow.js";
 import { quote } from "../../shared/shell.js";
 import { bootRepairScript } from "../../shell/process-records.js";
@@ -192,15 +194,6 @@ const setupCommand = [
   installBridge,
   "test -d /workspace && test -w /workspace",
 ].join("; ");
-
-/** Readable JSON of a 2xx body, or `undefined` when it is empty or not JSON. */
-function readJson(response: HttpResponse): JsonValue | undefined {
-  try {
-    return response.json();
-  } catch {
-    return undefined;
-  }
-}
 
 const isUnknown = (cause: unknown): cause is SandboxError =>
   cause instanceof SandboxError && cause.code === "outcome_unknown";
@@ -1391,43 +1384,9 @@ export function createBuddyProvider(options: BuddyOptions = {}): BuddyProvider {
       return new Uint8Array(0);
     }
 
-    const end = range.offset + range.length;
-    const kept: Uint8Array[] = [];
-    let seen = 0;
-    let size = 0;
-    const reader = response.body?.getReader();
-
-    try {
-      while (reader && seen < end) {
-        const { done, value } = await reader.read();
-
-        if (done) break;
-        const from = Math.max(range.offset - seen, 0);
-        const to = Math.min(end - seen, value.byteLength);
-
-        if (to > from) {
-          kept.push(value.slice(from, to));
-          size += to - from;
-        }
-
-        seen += value.byteLength;
-      }
-    } catch (error) {
-      if (error instanceof SandboxError) throw error;
-      throw fail("the file read broke off", "unavailable", { sandboxId: id });
-    } finally {
-      await reader?.cancel().catch(() => {});
-    }
-
-    const bytes = new Uint8Array(size);
-    let at = 0;
-
-    for (const part of kept) {
-      bytes.set(part, at);
-      at += part.byteLength;
-    }
-
-    return bytes;
+    return readRange(response.body, range, () =>
+      fail("the file read broke off", "unavailable", { sandboxId: id }),
+    );
   }
 
   async function writeFile(id: string, path: string, bytes: Uint8Array) {

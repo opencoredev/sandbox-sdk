@@ -5,24 +5,12 @@
  * {@link accessTokens}, which the adapter registers for redaction.
  */
 import type { Labels, SandboxInfo } from "../../provider.js";
-import { isJsonObject, type JsonValue } from "../../shared/json.js";
+import { field, isJsonObject, labelsOf, type JsonValue } from "../../shared/json.js";
 import { isNumber, isString } from "../../shared/narrow.js";
 import { fail } from "./errors.js";
 
 /** The metadata entry that carries the SDK's sandbox key. */
 export const keyLabel = "sandbox-sdk-key";
-
-const field = (raw: JsonValue | undefined, key: string): JsonValue | undefined =>
-  isJsonObject(raw) ? raw[key] : undefined;
-
-function labelsOf(raw: JsonValue | undefined): Labels {
-  const labels: Labels = {};
-
-  if (isJsonObject(raw))
-    for (const [key, value] of Object.entries(raw)) if (isString(value)) labels[key] = value;
-
-  return labels;
-}
 
 /** `GET /sandboxes/{id}` and each entry of `GET /sandboxes`. */
 export interface StyneSandbox {

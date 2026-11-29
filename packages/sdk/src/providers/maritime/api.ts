@@ -6,7 +6,7 @@
  * adapter registers for redaction.
  */
 import type { Labels, SandboxInfo } from "../../provider.js";
-import { isJsonObject, type JsonValue } from "../../shared/json.js";
+import { field, isJsonObject, labelsOf, type JsonValue } from "../../shared/json.js";
 import { isNumber, isString } from "../../shared/narrow.js";
 import { fail } from "./errors.js";
 
@@ -43,18 +43,6 @@ const states: ReadonlySet<string> = new Set<MaritimeState>([...liveStates, "ende
 
 const isState = (value: JsonValue | undefined): value is MaritimeState =>
   isString(value) && states.has(value);
-
-const field = (raw: JsonValue | undefined, key: string): JsonValue | undefined =>
-  isJsonObject(raw) ? raw[key] : undefined;
-
-function labelsOf(raw: JsonValue | undefined): Labels {
-  const labels: Labels = {};
-
-  if (isJsonObject(raw))
-    for (const [key, value] of Object.entries(raw)) if (isString(value)) labels[key] = value;
-
-  return labels;
-}
 
 /** `GET /v1/sandboxes/{id}`, an entry of `GET /v1/sandboxes`, and the answer of a create or pause. */
 export interface MaritimeSandbox {

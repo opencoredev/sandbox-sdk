@@ -29,6 +29,7 @@ import type {
 } from "../../provider.js";
 import { files as guestFiles, type Guest } from "../../shared/guest.js";
 import type { JsonObject, JsonValue } from "../../shared/json.js";
+import { delay } from "../../shared/deadline.js";
 import { isString } from "../../shared/narrow.js";
 import { quote } from "../../shared/shell.js";
 import {
@@ -228,20 +229,6 @@ async function pool<T, R>(items: readonly T[], work: (item: T) => Promise<R>): P
   if (failure) throw failure.error;
 
   return results;
-}
-
-function delay(ms: number, signal?: AbortSignal) {
-  return new Promise<void>((resolve) => {
-    const timer = setTimeout(done, ms);
-
-    function done() {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", done);
-      resolve();
-    }
-
-    signal?.addEventListener("abort", done, { once: true });
-  });
 }
 
 /** Whether an exec answer is a refusal made before anything ran, so the same request may be sent again. */

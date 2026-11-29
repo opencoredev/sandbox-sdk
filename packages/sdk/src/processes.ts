@@ -4,7 +4,7 @@ import type { Files } from "./files.js";
 import { encodeChunk, decodePage } from "./logs.js";
 import { parseLineCursor, parseProcessRecord, parseRestartRecord } from "./core/process-records.js";
 import { SandboxError, invalid, isNotFound, waitDeadlineErrors, type Redactor } from "./errors.js";
-import { setLongTimeout } from "./retry.js";
+import { pause, setLongTimeout } from "./retry.js";
 import { defaults, pathOf, chunkRedactor } from "./run.js";
 import {
   detachedLaunchScript,
@@ -94,25 +94,6 @@ export const defaultWaitTimeoutMs = 30 * 60_000;
 const waitPollMs = { first: 25, max: 1000 };
 
 export const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-
-/** Resolves after `ms`, or as soon as `signal` fires. */
-function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
-  return new Promise<void>((resolve) => {
-    let cancelTimer: (() => void) | undefined;
-
-    const done = () => {
-      cancelTimer?.();
-      signal?.removeEventListener("abort", done);
-      resolve();
-    };
-
-    cancelTimer = setLongTimeout(done, ms);
-
-    signal?.addEventListener("abort", done, { once: true });
-
-    if (signal?.aborted) done();
-  });
-}
 
 // Stream providers lack an atomic guest lock, so handles in the same runtime share reservations
 // keyed by provider instance and sandbox id.
@@ -664,7 +645,7 @@ export function makeProcesses(
                     return null;
                   }
 
-                  await abortableDelay(Math.min(pollMs, left), signal);
+                  await pause(Math.min(pollMs, left), signal);
                   pollMs = Math.min(pollMs * 2, waitPollMs.max);
                 }
 

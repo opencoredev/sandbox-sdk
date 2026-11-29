@@ -34,6 +34,7 @@ import { loadPeer } from "../../peer.js";
 import type { CreateInput, ExecInput, Labels, Provider, SandboxInfo } from "../../provider.js";
 import { files as guestFiles, type Guest } from "../../shared/guest.js";
 import type { JsonObject, JsonValue } from "../../shared/json.js";
+import { delay } from "../../shared/deadline.js";
 import { isString } from "../../shared/narrow.js";
 import { bootRepairScript } from "../../shell/process-records.js";
 import {
@@ -257,20 +258,6 @@ export function isOwnedSlug(slug: string, id: string): boolean {
   return (
     slug.startsWith(`${base}-p`) && /^-p[0-9]{1,5}(?:-[0-9a-f]{4})?$/.test(slug.slice(base.length))
   );
-}
-
-function delay(ms: number, signal?: AbortSignal) {
-  return new Promise<void>((resolve) => {
-    const timer = setTimeout(done, ms);
-
-    function done() {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", done);
-      resolve();
-    }
-
-    signal?.addEventListener("abort", done, { once: true });
-  });
 }
 
 const statusOf = (cause: unknown) => httpStatus(cause)?.status;

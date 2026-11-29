@@ -20,6 +20,7 @@ import {
   type HttpClient,
   type HttpRequest,
   type HttpResponse,
+  readJson,
 } from "../../http.js";
 import {
   createNativeApi,
@@ -39,6 +40,7 @@ import type {
 } from "../../provider.js";
 import { files as guestFiles, type Guest } from "../../shared/guest.js";
 import { isJsonObject, type JsonObject, type JsonValue } from "../../shared/json.js";
+import { delay } from "../../shared/deadline.js";
 import { isString } from "../../shared/narrow.js";
 import { sse, type ServerSentEvent } from "../../streams.js";
 import {
@@ -229,15 +231,6 @@ const capacityBackoffMs = (attempt: number) => Math.min(20_000, 2000 * 2 ** atte
 
 type Body = JsonObject;
 
-/** A 2xx body as JSON, or `undefined` when it is empty or not JSON: each caller treats that as unreadable. */
-function readJson(response: HttpResponse): JsonValue | undefined {
-  try {
-    return response.json();
-  } catch {
-    return undefined;
-  }
-}
-
 const isUnknown = (cause: unknown): cause is SandboxError =>
   cause instanceof SandboxError && cause.code === "outcome_unknown";
 
@@ -252,20 +245,6 @@ const isWaking = (cause: unknown) => {
     (status.code === "sandbox_paused" || status.code === "sandbox_starting")
   );
 };
-
-function delay(ms: number, signal?: AbortSignal) {
-  return new Promise<void>((resolve) => {
-    const timer = setTimeout(done, ms);
-
-    function done() {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", done);
-      resolve();
-    }
-
-    signal?.addEventListener("abort", done, { once: true });
-  });
-}
 
 export function createMaritimeProvider(options: MaritimeOptions = {}): MaritimeProvider {
   const root = (

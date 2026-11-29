@@ -6,7 +6,7 @@
  * throws a `provider` error naming what was unreadable.
  */
 import type { Labels, SandboxInfo } from "../../provider.js";
-import { isJsonObject, type JsonValue } from "../../shared/json.js";
+import { field, isJsonObject, labelsOf, type JsonValue } from "../../shared/json.js";
 import { isBoolean, isNumber, isString } from "../../shared/narrow.js";
 import { fail } from "./errors.js";
 
@@ -53,18 +53,6 @@ const statuses: ReadonlySet<string> = new Set<SandboxStatus>([
 
 const isStatus = (value: JsonValue | undefined): value is SandboxStatus =>
   isString(value) && statuses.has(value);
-
-const field = (raw: JsonValue | undefined, key: string): JsonValue | undefined =>
-  isJsonObject(raw) ? raw[key] : undefined;
-
-function labelsOf(raw: JsonValue | undefined): Labels {
-  const labels: Labels = {};
-
-  if (isJsonObject(raw))
-    for (const [key, value] of Object.entries(raw)) if (isString(value)) labels[key] = value;
-
-  return labels;
-}
 
 const timeOf = (raw: JsonValue | undefined) => {
   const at = isString(raw) ? Date.parse(raw) : Number.NaN;

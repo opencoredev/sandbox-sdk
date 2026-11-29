@@ -12,6 +12,7 @@ import {
   type Fetch,
   type HttpClient,
   type HttpResponse,
+  readJson,
 } from "../../http.js";
 import {
   createNativeApi,
@@ -31,6 +32,7 @@ import type {
 } from "../../provider.js";
 import { files as guestFiles, type Guest } from "../../shared/guest.js";
 import type { JsonObject, JsonValue } from "../../shared/json.js";
+import { readRange } from "../../shared/deadline.js";
 import { isString } from "../../shared/narrow.js";
 import { ndjson } from "../../streams.js";
 import {
@@ -254,15 +256,6 @@ const stdinChunkBytes = 1024 * 1024;
 const maxReadBytes = 32 * 1024 * 1024;
 
 type Body = JsonObject;
-
-/** A 2xx body as JSON, or `undefined` when it is empty or not JSON: each caller treats that as unreadable. */
-function readJson(response: HttpResponse): JsonValue | undefined {
-  try {
-    return response.json();
-  } catch {
-    return undefined;
-  }
-}
 
 /** Whether a delete's failure is Styne saying `target` is gone ({@link isGoneAnswer}). */
 function isGone(error: SandboxError, target: StyneTarget): boolean {
@@ -839,43 +832,9 @@ export function createStyneProvider(options: StyneOptions = {}): StyneProvider {
       throw error;
     }
 
-    const end = range.offset + range.length;
-    const kept: Uint8Array[] = [];
-    let seen = 0;
-    let size = 0;
-    const reader = response.body?.getReader();
-
-    try {
-      while (reader && seen < end) {
-        const { done, value } = await reader.read();
-
-        if (done) break;
-        const from = Math.max(range.offset - seen, 0);
-        const to = Math.min(end - seen, value.byteLength);
-
-        if (to > from) {
-          kept.push(value.slice(from, to));
-          size += to - from;
-        }
-
-        seen += value.byteLength;
-      }
-    } catch (error) {
-      if (error instanceof SandboxError) throw error;
-      throw fail("the file read broke off", "unavailable", { sandboxId: id });
-    } finally {
-      await reader?.cancel().catch(() => {});
-    }
-
-    const bytes = new Uint8Array(size);
-    let at = 0;
-
-    for (const part of kept) {
-      bytes.set(part, at);
-      at += part.byteLength;
-    }
-
-    return bytes;
+    return readRange(response.body, range, () =>
+      fail("the file read broke off", "unavailable", { sandboxId: id }),
+    );
   }
 
   async function writeFile(id: string, path: string, data: Uint8Array) {
