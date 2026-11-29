@@ -476,7 +476,7 @@ export function parseErrorBody(text: string): ErrorBody {
 }
 
 /** Reads at most `limit` bytes. `onOverflow: "truncate"` stops there and cancels; `"throw"` throws. */
-async function readBody(
+export async function readBody(
   body: ReadableStream<Uint8Array> | null,
   limit: number,
   onOverflow: () => Error | undefined,
