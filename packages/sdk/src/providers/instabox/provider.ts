@@ -16,10 +16,9 @@ import type {
   Labels,
   Provider,
 } from "../../provider.js";
-import type { JsonValue } from "../../shared/json.js";
+import { field, type JsonValue } from "../../shared/json.js";
 import { isString } from "../../shared/narrow.js";
 import {
-  field,
   findEntries,
   isFinished,
   keyLabel,

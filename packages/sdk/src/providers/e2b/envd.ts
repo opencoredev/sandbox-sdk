@@ -741,5 +741,3 @@ export function createEnvd(options: {
     },
   };
 }
-
-export type Envd = ReturnType<typeof createEnvd>;

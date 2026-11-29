@@ -542,5 +542,3 @@ export function freestyleClient(options: FreestyleClientOptions) {
     },
   };
 }
-
-export type FreestyleClient = ReturnType<typeof freestyleClient>;

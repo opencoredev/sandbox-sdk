@@ -74,10 +74,6 @@ export interface FreestyleConfig {
   readonly baseUrl: string;
 }
 
-function baseUrlOf(options: FreestyleConnection): string {
-  return options.baseUrl ?? defaultBaseUrl;
-}
-
 function apiKeyOf(options: FreestyleConnection): string {
   const key = options.apiKey ?? process.env.FREESTYLE_API_KEY;
 
@@ -97,7 +93,7 @@ function apiKeyOf(options: FreestyleConnection): string {
  * It holds the credentials: never log, print or store it.
  */
 export function resolveConfig(options: FreestyleConnection = {}): FreestyleConfig {
-  return { apiKey: apiKeyOf(options), baseUrl: baseUrlOf(options) };
+  return { apiKey: apiKeyOf(options), baseUrl: options.baseUrl ?? defaultBaseUrl };
 }
 
 /** `provider.api`: Freestyle's API with no VM bound. */
@@ -184,7 +180,7 @@ export function freestyle(options: FreestyleOptions = {}): FreestyleProvider {
   const autoDeleteSeconds =
     options.autoDeleteMs === undefined ? undefined : Math.ceil(options.autoDeleteMs / 1000);
 
-  const baseUrl = baseUrlOf(options);
+  const baseUrl = options.baseUrl ?? defaultBaseUrl;
 
   /** Checks the configuration on first use, so the factory constructs freely. */
   function apiKey(): string {

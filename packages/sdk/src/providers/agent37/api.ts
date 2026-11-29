@@ -4,7 +4,7 @@
  * fields the adapter uses.
  */
 import type { Labels, SandboxInfo } from "../../provider.js";
-import { isJsonObject, type JsonValue } from "../../shared/json.js";
+import { field, labelsOf, type JsonValue } from "../../shared/json.js";
 import { isBoolean, isNumber, isString } from "../../shared/narrow.js";
 import { fail } from "./errors.js";
 
@@ -77,18 +77,6 @@ export const coming: ReadonlySet<Agent37Status> = new Set([
   "updating",
   "waking",
 ]);
-
-const field = (raw: JsonValue | undefined, key: string): JsonValue | undefined =>
-  isJsonObject(raw) ? raw[key] : undefined;
-
-function labelsOf(raw: JsonValue | undefined): Labels {
-  const labels: Labels = {};
-
-  if (isJsonObject(raw))
-    for (const [key, value] of Object.entries(raw)) if (isString(value)) labels[key] = value;
-
-  return labels;
-}
 
 /** An instance object, from create, get, list, fork and edit. */
 export interface Agent37Instance {

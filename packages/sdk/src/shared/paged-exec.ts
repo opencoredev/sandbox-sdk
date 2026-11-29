@@ -269,3 +269,65 @@ function flush(decoders: Decoders, input: ExecInput) {
     if (text) input.onChunk({ stream, text });
   }
 }
+
+/** The paged supervisor's opening: sweep expired runs, mark activity, and load the saved env. */
+export const pagedPrologue = `with open(os.path.dirname(root)+'/.sweep','a') as sweep:
+ try: fcntl.flock(sweep,fcntl.LOCK_EX|fcntl.LOCK_NB)
+ except BlockingIOError: pass
+ else:
+  if time.time()-os.fstat(sweep.fileno()).st_mtime>30:
+   os.utime(sweep.fileno(),None)
+   for entry in os.scandir(os.path.dirname(root)):
+    if not entry.name.startswith('run-') or entry.path==root: continue
+    try:
+     with open(entry.path+'/expires') as f: expired=time.time()>float(f.read())
+     if expired:
+      import shutil
+      shutil.rmtree(entry.path,ignore_errors=True)
+    except (FileNotFoundError,NotADirectoryError): pass
+a=v.get('activityPath')
+timed=False
+code=127
+try:
+ if a:
+  os.makedirs(os.path.dirname(a),exist_ok=True)
+  with open(a,'w') as f: f.write('1')
+ try:
+  with open('/var/lib/sandbox-sdk-env.json') as f:
+   import json
+   saved=json.load(f)
+ except FileNotFoundError: saved={}`;
+
+/** The paged supervisor's run: start the process, page its output, and write the result. */
+export const pagedRun = ` env={**os.environ,**saved,**v['env']}
+ with stdin_file() as f, open(root+'/out','wb',buffering=0) as out:
+  f.write(v.get('stdin','').encode()); f.seek(0)
+  with open(root+'/lock','w') as lock:
+   fcntl.flock(lock,fcntl.LOCK_EX)
+   if os.path.exists(root+'/cancelled'): timed=True; p=None
+   else:
+    try: p=Process(v,env,f,True)
+    except OSError as e:
+     out.write(('["stderr","'+str(e).encode().hex()+'"]\\n').encode()); p=None
+   if p:
+    with open(root+'/pid','w') as m: m.write(str(p.pid))
+  if p:
+   timed=pump(p,lambda name,data: out.write(('["'+name+'","'+data.hex()+'"]\\n').encode()),time.monotonic()+v['timeoutMs']/1000)
+   code=p.wait()
+  timed=timed or os.path.exists(root+'/cancelled')
+ result='{"exitCode":%s,"timedOut":%s}'%('null' if timed else str(code if code>=0 else 128-code),str(timed).lower())
+ with open(root+'/exit','w') as f: f.write(result)
+ size=os.path.getsize(root+'/out')
+ with open(root+'/out','rb') as f:
+  chunks=[line.decode().strip() for _,line in zip(range(3),f)]
+  offset=f.tell()
+ if offset==size and not timed:
+  with open(root+'/expires','w') as f: f.write(str(time.time()+v['timeoutMs']/1000+5))
+ if timed and not p:
+  import shutil
+  shutil.rmtree(root)
+ print('{"result":%s,"chunks":[%s],"offset":%d,"size":%d}'%(result,','.join(chunks),offset,size))
+finally:
+ if a:
+  try: os.unlink(a)
+  except FileNotFoundError: pass`;

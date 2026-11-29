@@ -561,6 +561,3 @@ export class LineSplitter {
     return this.#pending;
   }
 }
-
-/** Buddy's hard limit on one `POST /execs` command, in minutes (`failure_reason: TIMEOUT`). */
-export const maxCommandMinutes = 90;

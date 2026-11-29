@@ -1,7 +1,7 @@
 /** Parsers for Instabox's REST answers: each turns parsed JSON into the shape the adapter uses. */
 import { posix } from "node:path";
 import type { FileInfo, Labels, SandboxInfo } from "../../provider.js";
-import { isJsonObject, type JsonValue } from "../../shared/json.js";
+import { field, isJsonObject, labelsOf, type JsonValue } from "../../shared/json.js";
 import { isNumber, isString } from "../../shared/narrow.js";
 import { fail, parseErrorBody } from "./errors.js";
 
@@ -11,25 +11,12 @@ export const keyLabel = "sandbox-sdk-key";
 const pausedStates = new Set(["suspended", "suspending"]);
 const runningStates = new Set(["running", "creating", "starting", "resuming"]);
 
-/** A member of a JSON object, or undefined. */
-export const field = (raw: JsonValue | undefined, key: string): JsonValue | undefined =>
-  isJsonObject(raw) ? raw[key] : undefined;
-
 export interface Machine {
   id: string;
   name: string;
   state: string;
   metadata: Labels;
   createdAt: number;
-}
-
-function labelsOf(raw: JsonValue | undefined): Labels {
-  const labels: Labels = {};
-
-  if (isJsonObject(raw))
-    for (const [key, value] of Object.entries(raw)) if (isString(value)) labels[key] = value;
-
-  return labels;
 }
 
 export function parseMachine(raw: JsonValue | undefined): Machine {

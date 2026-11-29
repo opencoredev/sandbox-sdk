@@ -23,9 +23,6 @@ export interface BasetenProcesses {
   }): Promise<{ exitCode: number; stdout: string }>;
 }
 
-/** Where the launcher finds its spec: inline in the environment, or in a file uploaded first. */
-export type SpecDelivery = { kind: "env"; spec: string } | { kind: "file"; path: string };
-
 // Whether any non-zombie process is in group g. Baseten's PID 1 never reaps orphans,
 // so killed descendants stay zombies.
 const alive = `def alive(g):

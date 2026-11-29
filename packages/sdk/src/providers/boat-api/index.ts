@@ -7,6 +7,7 @@
  * https://docs.boat.dev/machines
  */
 import type { JsonObject, JsonValue } from "../../shared/json.js";
+import { decodeLabels } from "../../shared/metadata.js";
 import { isNumber, isObject, isString } from "../../shared/narrow.js";
 import { deflateRawSync, inflateRawSync } from "node:zlib";
 import { posix } from "node:path";
@@ -120,22 +121,12 @@ function metadata(name: string): { key?: string; labels: Labels } | undefined {
     );
 
     if (!Array.isArray(value) || value.length !== 2) return;
-    const [key, raw]: unknown[] = value;
+    const [key, raw] = value;
 
     if (key !== null && !isString(key)) return;
+    const labels = decodeLabels(raw);
 
-    if (!isObject(raw) || raw === null || Array.isArray(raw)) return;
-    const labels: Labels = {};
-
-    for (const [key, value] of Object.entries(raw)) {
-      if (!isString(value)) return;
-      Object.defineProperty(labels, key, {
-        value,
-        enumerable: true,
-        writable: true,
-        configurable: true,
-      });
-    }
+    if (!labels) return;
 
     // An unkeyed sandbox has no `key` field at all, as before.
     return key === null
