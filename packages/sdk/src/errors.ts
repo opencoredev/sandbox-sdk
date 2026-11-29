@@ -585,9 +585,11 @@ export class Redactor {
       let segIndex = 0;
       let segOffset = 0;
 
-      const emitUnchanged = (from: number, to: number) => {
-        if (to <= from) return;
-
+      const walk = (
+        from: number,
+        to: number,
+        visit: (seg: RedactedSegment, sliceStart: number, sliceEnd: number) => void,
+      ) => {
         while (segIndex < currentSegments.length) {
           const seg = currentSegments[segIndex];
 
@@ -601,8 +603,19 @@ export class Redactor {
           }
 
           if (segOffset >= to) break;
-          const sliceStart = Math.max(from, segOffset) - segOffset;
-          const sliceEnd = Math.min(to, segEnd) - segOffset;
+          visit(seg, Math.max(from, segOffset) - segOffset, Math.min(to, segEnd) - segOffset);
+
+          if (segEnd <= to) {
+            segOffset = segEnd;
+            segIndex++;
+          } else break;
+        }
+      };
+
+      const emitUnchanged = (from: number, to: number) => {
+        if (to <= from) return;
+
+        walk(from, to, (seg, sliceStart, sliceEnd) => {
           const piece = seg.text.slice(sliceStart, sliceEnd);
 
           if (piece) {
@@ -617,45 +630,21 @@ export class Redactor {
                   },
             );
           }
-
-          if (segEnd <= to) {
-            segOffset = segEnd;
-            segIndex++;
-          } else break;
-        }
+        });
       };
 
       const consumeReplaced = (from: number, to: number) => {
         let origStart = value.length;
         let origEnd = 0;
 
-        while (segIndex < currentSegments.length) {
-          const seg = currentSegments[segIndex];
-
-          if (!seg) break;
-          const segEnd = segOffset + seg.text.length;
-
-          if (segEnd <= from) {
-            segOffset = segEnd;
-            segIndex++;
-            continue;
-          }
-
-          if (segOffset >= to) break;
-          const sliceStart = Math.max(from, segOffset) - segOffset;
-          const sliceEnd = Math.min(to, segEnd) - segOffset;
+        walk(from, to, (seg, sliceStart, sliceEnd) => {
           const pieceStart = seg.redacted ? seg.start : seg.start + sliceStart;
           const pieceEnd = seg.redacted ? seg.end : seg.start + sliceEnd;
 
           if (pieceStart < origStart) origStart = pieceStart;
 
           if (pieceEnd > origEnd) origEnd = pieceEnd;
-
-          if (segEnd <= to) {
-            segOffset = segEnd;
-            segIndex++;
-          } else break;
-        }
+        });
 
         nextSegments.push({
           text: redactedMarker,

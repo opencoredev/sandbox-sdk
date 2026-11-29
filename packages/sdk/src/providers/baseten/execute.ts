@@ -1,5 +1,5 @@
 import type { ExecInput, ExecResult } from "../../provider.js";
-import { cachedPython, guestProcess, guestPump, python } from "../../shared/guest.js";
+import { cachedPython, cancelGroup, guestProcess, guestPump, python } from "../../shared/guest.js";
 import { failure } from "./errors.js";
 
 /** The parts of a Baseten sandbox's process API that exec uses. */
@@ -116,15 +116,7 @@ const cachedLauncher = python(cachedPython(launcher));
 const killProgram = `import os,sys,signal,time,fcntl
 p=sys.argv[1]
 os.makedirs(os.path.dirname(p),exist_ok=True)
-with open(p+'.lock','a') as lock:
- fcntl.flock(lock,fcntl.LOCK_EX)
- with open(p+'.cancel','w') as f: f.write('1')
- try:
-  with open(p) as f: pgid=int(f.read())
- except FileNotFoundError:
-  print('confirmed'); sys.exit(0)
-try: os.killpg(pgid,signal.SIGKILL)
-except ProcessLookupError: pass
+${cancelGroup}
 ${alive}
 end=time.monotonic()+2
 while time.monotonic()<end:

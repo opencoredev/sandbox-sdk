@@ -5,7 +5,7 @@
  * the adapter gives each command a process group of its own, kills that group itself, and keeps output
  * in files the adapter reads back when it is too big for one answer.
  */
-import { quote } from "../../shared/shell.js";
+import { killGroup, quote } from "../../shared/shell.js";
 
 /** Where every command's process-group record, cancel marker, stdin and output live. */
 export const execDir = "/tmp/.sandbox-sdk/exec";
@@ -105,18 +105,7 @@ export const killer = [
   `p=`,
   `read -r p < "$t" 2>/dev/null`,
   `[ -n "$p" ] || exit 0`,
-  `case $p in *[!0-9]* | 0*) exit 1 ;; esac`,
-  `[ "$p" -gt 1 ] || exit 1`,
-  // dash's kill builtin takes the group as `-PID`, with no `--` before it.
-  `gone() { e=$(kill -0 -"$p" 2>&1) && return 1; case $e in *"No such process"*) return 0;; esac; return 2; }`,
-  `i=0`,
-  `while :; do`,
-  `  kill -KILL -"$p" 2>/dev/null`,
-  `  gone; r=$?`,
-  `  [ "$r" -eq 0 ] && break`,
-  `  [ "$r" -eq 1 ] && [ "$i" -lt 40 ] || exit 1`,
-  `  i=$((i + 1)); sleep 0.05`,
-  `done`,
+  ...killGroup(40, false),
   `rm -f "$t" "$t.cancel" "$t.out" "$t.err" "$t.in"`,
   `exit 0`,
 ].join("\n");

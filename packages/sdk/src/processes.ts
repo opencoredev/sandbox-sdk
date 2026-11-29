@@ -149,6 +149,10 @@ export function makeProcesses(
     }
   };
 
+  // Best-effort cleanup: a path already gone, or a refused remove, changes nothing.
+  const discard = (path: string) =>
+    provider.files.remove(id, path, { recursive: false }).catch(() => {});
+
   const nameOf = (name: string) => {
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(name))
       invalid("Process name must contain 1–128 letters, numbers, hyphens or underscores");
@@ -516,12 +520,8 @@ export function makeProcesses(
           status = current.status;
 
           if (current.exitCode !== null) {
-            await provider.files
-              .remove(id, `${dir}/redact.sed`, { recursive: false })
-              .catch(() => {});
-            await provider.files
-              .remove(id, `${dir}/redact.txt`, { recursive: false })
-              .catch(() => {});
+            await discard(`${dir}/redact.sed`);
+            await discard(`${dir}/redact.txt`);
             ready = false;
 
             return;
@@ -538,12 +538,8 @@ export function makeProcesses(
           }
 
           if (!(await files.exists(`${dir}/exit`))) await files.write(`${dir}/exit`, "143");
-          await provider.files
-            .remove(id, `${dir}/redact.sed`, { recursive: false })
-            .catch(() => {});
-          await provider.files
-            .remove(id, `${dir}/redact.txt`, { recursive: false })
-            .catch(() => {});
+          await discard(`${dir}/redact.sed`);
+          await discard(`${dir}/redact.txt`);
           status = "exited";
           ready = false;
         }),
@@ -753,6 +749,12 @@ export function makeProcesses(
             : undefined;
 
       const launch = async () => {
+        const readiness =
+          options.ready &&
+          ("log" in options.ready
+            ? { log: options.ready.log.source, flags: options.ready.log.flags }
+            : options.ready);
+
         const spec = JSON.stringify({
           command: redactor.text(command),
           cwd: pathOf(options.cwd),
@@ -761,11 +763,7 @@ export function makeProcesses(
           ),
           startedAt: Date.now(),
           port,
-          readiness:
-            options.ready &&
-            ("log" in options.ready
-              ? { log: options.ready.log.source, flags: options.ready.log.flags }
-              : options.ready),
+          readiness,
           readyTimeoutMs: options.readyTimeoutMs,
         });
 
@@ -773,11 +771,7 @@ export function makeProcesses(
           command,
           cwd: pathOf(options.cwd),
           env: options.env,
-          readiness:
-            options.ready &&
-            ("log" in options.ready
-              ? { log: options.ready.log.source, flags: options.ready.log.flags }
-              : options.ready),
+          readiness,
           readyTimeoutMs: options.readyTimeoutMs,
         });
 
@@ -808,9 +802,7 @@ export function makeProcesses(
           } catch (error) {
             controller?.state("failed");
             controller?.ready(false);
-            await provider.files
-              .remove(id, `${dir}/spec.json`, { recursive: false })
-              .catch(() => {});
+            await discard(`${dir}/spec.json`);
             throw error;
           }
         } else {
@@ -918,9 +910,7 @@ export function makeProcesses(
             });
           } catch (error) {
             controller?.state("failed");
-            await provider.files
-              .remove(id, `${dir}/spec.json`, { recursive: false })
-              .catch(() => {});
+            await discard(`${dir}/spec.json`);
             throw error;
           }
 
@@ -932,9 +922,7 @@ export function makeProcesses(
             native.delete(options.name);
             controller?.state("failed");
             await hook.stop({ graceMs: 0 }).catch(() => {});
-            await provider.files
-              .remove(id, `${dir}/spec.json`, { recursive: false })
-              .catch(() => {});
+            await discard(`${dir}/spec.json`);
             throw error;
           }
 
@@ -980,26 +968,16 @@ export function makeProcesses(
           try {
             const sed = redactionSedScript(redactor.secrets);
 
-            if (!provider.files.writeSupportsMode) {
-              await files.write(sedPath, sed, { mode: 0o600 });
+            const modeWrite = provider.files.writeSupportsMode;
 
-              if (secretsPath) {
-                await files.write(secretsPath, secretLinesText(redactor.secrets), { mode: 0o600 });
-              }
-            } else {
-              await provider.files.write(id, sedPath, new TextEncoder().encode(sed), {
-                mode: 0o600,
-              });
+            const writePrivate = (path: string, text: string) =>
+              modeWrite
+                ? provider.files.write(id, path, new TextEncoder().encode(text), { mode: 0o600 })
+                : files.write(path, text, { mode: 0o600 });
 
-              if (secretsPath) {
-                await provider.files.write(
-                  id,
-                  secretsPath,
-                  new TextEncoder().encode(secretLinesText(redactor.secrets)),
-                  { mode: 0o600 },
-                );
-              }
-            }
+            await writePrivate(sedPath, sed);
+
+            if (secretsPath) await writePrivate(secretsPath, secretLinesText(redactor.secrets));
 
             launching = true;
 
@@ -1072,15 +1050,11 @@ export function makeProcesses(
               throw error;
 
             controller?.state("failed");
-            await provider.files.remove(id, sedPath, { recursive: false }).catch(() => {});
+            await discard(sedPath);
 
-            if (secretsPath) {
-              await provider.files.remove(id, secretsPath, { recursive: false }).catch(() => {});
-            }
+            if (secretsPath) await discard(secretsPath);
 
-            await provider.files
-              .remove(id, `${dir}/spec.json`, { recursive: false })
-              .catch(() => {});
+            await discard(`${dir}/spec.json`);
             throw error;
           }
         }

@@ -102,3 +102,24 @@ if not os.path.exists(tmp+'/.sandbox-sdk'):
  try: os.symlink(home+'/.sandbox-sdk',tmp+'/.sandbox-sdk')
  except FileExistsError: pass
 `;
+
+/** Shared by both supervisors once `v` is loaded: workspace setup, a /proc snapshot that
+ * `stable()` compares against to see whether the command left processes behind, and the
+ * command environment, with SUDO_UID naming the tenki user under root. */
+export const supervisorSetup = `${workspaceSetup}
+def processes():
+ ids=set()
+ for e in os.scandir('/proc'):
+  if not e.name.isdecimal(): continue
+  try: ids.add((e.name,e.inode()))
+  except FileNotFoundError: continue
+  if len(ids)>4096: return None
+ return ids
+before=processes()
+def stable():
+ after=processes()
+ return before is not None and after is not None and after.issubset(before)
+env={**os.environ,**v['env'],'PWD':v['cwd']}
+if os.geteuid()==0 and 'SUDO_UID' not in env:
+ try: env['SUDO_UID']=str(pwd.getpwnam('tenki').pw_uid)
+ except KeyError: pass`;

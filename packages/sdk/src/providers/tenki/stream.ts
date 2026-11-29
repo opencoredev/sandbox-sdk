@@ -7,7 +7,7 @@ import { failure, tenkiError } from "./errors.js";
 import { raw } from "./exec.js";
 import { isChunk, isExitRecord } from "./records.js";
 import { isObject } from "../../shared/narrow.js";
-import { workspaceSetup } from "./ready.js";
+import { supervisorSetup } from "./ready.js";
 
 // Unlike Session.run(), the public data-plane client does not collect output.
 // The supervisor owns the deadline and process group even after an RPC disconnect.
@@ -15,23 +15,7 @@ const supervisor = `import os,sys,marshal,_signal as signal,select,time,pwd
 ${guestProcess}
 ${guestPump}
 v=marshal.loads(bytes.fromhex(sys.stdin.read()))
-${workspaceSetup}
-def processes():
- ids=set()
- for e in os.scandir('/proc'):
-  if not e.name.isdecimal(): continue
-  try: ids.add((e.name,e.inode()))
-  except FileNotFoundError: continue
-  if len(ids)>4096: return None
- return ids
-before=processes()
-def stable():
- after=processes()
- return before is not None and after is not None and after.issubset(before)
-env={**os.environ,**v['env'],'PWD':v['cwd']}
-if os.geteuid()==0 and 'SUDO_UID' not in env:
- try: env['SUDO_UID']=str(pwd.getpwnam('tenki').pw_uid)
- except KeyError: pass
+${supervisorSetup}
 with stdin_file() as f:
  f.write(v['stdin'].encode()); f.seek(0)
  p=Process(v,env,f,True)

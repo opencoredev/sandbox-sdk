@@ -18,7 +18,7 @@
 import { createHash } from "node:crypto";
 import { SandboxError } from "../../errors.js";
 import type { OutputChunk } from "../../provider.js";
-import { quote } from "../../shared/shell.js";
+import { killGroup, quote } from "../../shared/shell.js";
 import { provider } from "./errors.js";
 
 /** Where each command's private directory lives. */
@@ -302,19 +302,7 @@ export const killer = [
   `  exit 0`,
   `fi`,
   `flock -u 9`,
-  `case $p in *[!0-9]* | 0*) exit 1 ;; esac`,
-  `[ "$p" -gt 1 ] || exit 1`,
-  `u=; sudo -n true 2>/dev/null && u=1`,
-  `k() { if [ -n "$u" ]; then sudo -n kill "$1" -- -"$p"; else kill "$1" -"$p"; fi; }`,
-  `gone() { e=$(k -0 2>&1) && return 1; case $e in *"No such process"*) return 0;; esac; return 2; }`,
-  `i=0`,
-  `while :; do`,
-  `  k -KILL 2>/dev/null`,
-  `  gone; r=$?`,
-  `  [ "$r" -eq 0 ] && break`,
-  `  [ "$r" -eq 1 ] && [ "$i" -lt 100 ] || exit 1`,
-  `  i=$((i + 1)); sleep 0.05`,
-  `done`,
+  ...killGroup(100, true),
   // The command's group is gone and it is past its start: nothing of it can run again.
   `[ -n "$keep" ] || rm -rf "$d"`,
   `echo killed`,

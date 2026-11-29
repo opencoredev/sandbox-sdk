@@ -4,7 +4,7 @@ import type { ExecInput } from "../../provider.js";
 import { deadline } from "./deadline.js";
 import { failure } from "./errors.js";
 import { executeStream } from "./stream.js";
-import { workspaceSetup } from "./ready.js";
+import { supervisorSetup } from "./ready.js";
 import { isChunk, isExitRecord } from "./records.js";
 import { isNumber, isObject } from "../../shared/narrow.js";
 
@@ -17,23 +17,7 @@ import { isNumber, isObject } from "../../shared/narrow.js";
 const supervisor = `import os,sys,json,base64,signal,selectors,time,pwd
 ${guestProcess}
 v=json.load(sys.stdin)
-${workspaceSetup}
-def processes():
- ids=set()
- for e in os.scandir('/proc'):
-  if not e.name.isdecimal(): continue
-  try: ids.add((e.name,e.inode()))
-  except FileNotFoundError: continue
-  if len(ids)>4096: return None
- return ids
-before=processes()
-def stable():
- after=processes()
- return before is not None and after is not None and after.issubset(before)
-env={**os.environ,**v['env'],'PWD':v['cwd']}
-if os.geteuid()==0 and 'SUDO_UID' not in env:
- try: env['SUDO_UID']=str(pwd.getpwnam('tenki').pw_uid)
- except KeyError: pass
+${supervisorSetup}
 try:
  with stdin_file() as f, open(v['marker']+'.out','wb',buffering=0) as out:
   f.write(base64.b64decode(v['stdin'])); f.seek(0)

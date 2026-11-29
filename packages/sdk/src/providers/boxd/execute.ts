@@ -1,6 +1,6 @@
 import type { BoxdClient } from "./provider.js";
 import type { ExecInput, ExecResult } from "../../provider.js";
-import { cachedPython, guestProcess, python } from "../../shared/guest.js";
+import { cachedPython, cancelGroup, guestProcess, python } from "../../shared/guest.js";
 import { quote } from "../../shared/shell.js";
 import { failure } from "./errors.js";
 
@@ -84,15 +84,7 @@ interface LauncherSpec {
 // Marks run argv[1] cancelled, kills its process group and waits up to 2 s for it to exit.
 const killProgram = `import os,sys,signal,time,fcntl
 p=sys.argv[1]
-with open(p+'.lock','a') as lock:
- fcntl.flock(lock,fcntl.LOCK_EX)
- with open(p+'.cancel','w') as f: f.write('1')
- try:
-  with open(p) as f: pgid=int(f.read())
- except FileNotFoundError:
-  print('confirmed'); sys.exit(0)
-try: os.killpg(pgid,signal.SIGKILL)
-except ProcessLookupError: pass
+${cancelGroup}
 end=time.monotonic()+2
 while time.monotonic()<end:
  alive=False

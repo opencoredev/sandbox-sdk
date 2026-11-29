@@ -727,17 +727,7 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
     write,
     list: (path, options) => safe(() => list(path, options)),
     stat: (path) => safe(() => fs.stat(id, pathOf(path))),
-    exists: (path) =>
-      safe(async () => {
-        try {
-          await fs.stat(id, pathOf(path));
-
-          return true;
-        } catch (error) {
-          if (isNotFound(error)) return false;
-          throw error;
-        }
-      }),
+    exists: (path) => safe(() => filesExist(pathOf(path))),
     remove: (path, options) =>
       safe(() => fs.remove(id, pathOf(path), { recursive: options?.recursive ?? false })),
     edit: (path, { find, replace }) =>

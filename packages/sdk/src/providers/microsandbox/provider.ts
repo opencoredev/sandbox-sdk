@@ -365,6 +365,17 @@ function seconds(ms: number, option: string, min: number) {
 /** Run once in a new sandbox, also one restored from a snapshot: the SDK works in /workspace. */
 const setupCommand = "mkdir -p /workspace";
 
+/** A service slug this adapter made or was about to make: its target name and creation timestamp. */
+interface OwnedService {
+  target: string;
+  createdAt?: string | undefined;
+  confirmed?: boolean | undefined;
+  confirmedAt?: string | undefined;
+  /** When a create of this slug lost its answer; a 404 proves nothing until missingGraceMs later. */
+  lostAt?: number | undefined;
+  inFlight?: boolean | undefined;
+}
+
 /** @internal The adapter behind `microsandbox()`. `load` imports `microsandbox`; tests pass a fixture. */
 export function createMicrosandboxProvider(
   options: MicrosandboxOptions,
@@ -384,21 +395,7 @@ export function createMicrosandboxProvider(
   const handles = new Map<string, Promise<PeerSandbox>>();
 
   /** Service slugs this adapter made or was about to make, per sandbox ID, with target name and creation timestamp. */
-  const ownedServices = new Map<
-    string,
-    Map<
-      string,
-      {
-        target: string;
-        createdAt?: string | undefined;
-        confirmed?: boolean | undefined;
-        confirmedAt?: string | undefined;
-        /** When a create of this slug lost its answer; a 404 proves nothing until missingGraceMs later. */
-        lostAt?: number | undefined;
-        inFlight?: boolean | undefined;
-      }
-    >
-  >();
+  const ownedServices = new Map<string, Map<string, OwnedService>>();
 
   /**
    * Sandboxes whose Services could not be listed during a destroy that still deleted them. Their
@@ -763,19 +760,7 @@ export function createMicrosandboxProvider(
     createdAt?: string,
     confirmed?: boolean,
   ) {
-    const owned =
-      ownedServices.get(id) ??
-      new Map<
-        string,
-        {
-          target: string;
-          createdAt?: string | undefined;
-          confirmed?: boolean | undefined;
-          confirmedAt?: string | undefined;
-          lostAt?: number | undefined;
-          inFlight?: boolean | undefined;
-        }
-      >();
+    const owned = ownedServices.get(id) ?? new Map<string, OwnedService>();
 
     const existing = owned.get(slug);
     const nextCreatedAt = createdAt ?? existing?.createdAt;
@@ -896,18 +881,7 @@ export function createMicrosandboxProvider(
     }
 
     // Deleting the entry being visited is safe while iterating a Map.
-    for (const [slug, entry] of ownedServices.get(id) ??
-      new Map<
-        string,
-        {
-          target: string;
-          createdAt?: string | undefined;
-          confirmed?: boolean | undefined;
-          confirmedAt?: string | undefined;
-          lostAt?: number | undefined;
-          inFlight?: boolean | undefined;
-        }
-      >()) {
+    for (const [slug, entry] of ownedServices.get(id) ?? new Map<string, OwnedService>()) {
       if (!isOwnedSlug(slug, id)) continue;
 
       if (entry.inFlight) {

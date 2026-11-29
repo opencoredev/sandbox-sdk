@@ -381,6 +381,18 @@ class Process:
   return self.code
 `;
 
+/** Python that, under run `p`'s lock, writes its cancel marker and reads its process group into `pgid`
+ * (printing `confirmed` and exiting when the run has not recorded one yet), then SIGKILLs that group. */
+export const cancelGroup = `with open(p+'.lock','a') as lock:
+ fcntl.flock(lock,fcntl.LOCK_EX)
+ with open(p+'.cancel','w') as f: f.write('1')
+ try:
+  with open(p) as f: pgid=int(f.read())
+ except FileNotFoundError:
+  print('confirmed'); sys.exit(0)
+try: os.killpg(pgid,signal.SIGKILL)
+except ProcessLookupError: pass`;
+
 // Relays both pipes in arrival order until they close and the shell exits, and
 // kills the whole group at the deadline. The shell often exits just after its
 // pipes close, so a SIGCHLD wakeup ends the wait at once instead of a poll tick.

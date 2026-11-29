@@ -5,6 +5,8 @@
  * that group itself.
  */
 
+import { killGroup } from "../../shared/shell.js";
+
 /** Where every command's process-group record and cancel marker live. */
 export const execDir = "/tmp/.sandbox-sdk/exec";
 
@@ -73,21 +75,7 @@ export const killer = [
   `p=`,
   `read -r p < "$t" 2>/dev/null`,
   `[ -n "$p" ] || exit 0`,
-  `case $p in *[!0-9]* | 0*) exit 1 ;; esac`,
-  `[ "$p" -gt 1 ] || exit 1`,
-  `u=; sudo -n true 2>/dev/null && u=1`,
-  // dash, the image's sh, refuses `--` before a negative PID in its builtin: `kill -KILL -PID` names the
-  // group. The external `kill` that sudo runs takes `--`, and needs it before a negative PID.
-  `k() { if [ -n "$u" ]; then sudo -n kill "$1" -- -"$p"; else kill "$1" -"$p"; fi; }`,
-  `gone() { e=$(k -0 2>&1) && return 1; case $e in *"No such process"*) return 0;; esac; return 2; }`,
-  `i=0`,
-  `while :; do`,
-  `  k -KILL 2>/dev/null`,
-  `  gone; r=$?`,
-  `  [ "$r" -eq 0 ] && break`,
-  `  [ "$r" -eq 1 ] && [ "$i" -lt 40 ] || exit 1`,
-  `  i=$((i + 1)); sleep 0.05`,
-  `done`,
+  ...killGroup(40, true),
   `rm -f "$t"`,
   `exit 0`,
 ].join("\n");
