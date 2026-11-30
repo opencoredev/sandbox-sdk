@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { request } from "node:http";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
@@ -548,8 +548,11 @@ export function modalClientParams(config: ModalConfig): ModalClientParams {
 
 const sdkPackage = new URL("../../packages/sdk/package.json", import.meta.url);
 
-/** The fields of a package manifest a fingerprint reads. */
-const packageVersion = z.object({ version: z.string().min(1) });
+/** The manifest of the `@tenkicloud/sandbox` package itself: its name and version. */
+const tenkiPackage = z.object({
+  name: z.literal("@tenkicloud/sandbox"),
+  version: z.string().min(1),
+});
 
 /** Docker's `/info`: the daemon's ID, which stays the same across its restarts. */
 const dockerInfo = z.object({ ID: z.string().min(1) });
@@ -568,15 +571,24 @@ export const connectionProbes = {
   /**
    * The version of `@tenkicloud/sandbox` in the SDK package's install, the one the adapter uses.
    * It picks the endpoint variables (tenkiEndpointVariables) and the endpoint when none is set:
-   * through 1.5.1 api.tenki.cloud, 1.5.2 and later api.luxor.ai. Throws when the package can't be
-   * read.
+   * through 1.5.1 api.tenki.cloud, 1.5.2 and later api.luxor.ai. Read from the nearest
+   * package.json above the resolved entry that names the package, so it holds for both
+   * dist/index.cjs (through 1.6) and dist/cjs/index.js (1.7), whose dist/cjs/package.json only sets
+   * the module type. Throws when the package can't be read.
    */
-  tenkiSdkVersion: (): string => {
-    const entry = createRequire(sdkPackage).resolve("@tenkicloud/sandbox");
+  tenkiSdkVersion: (entry = createRequire(sdkPackage).resolve("@tenkicloud/sandbox")): string => {
+    for (let dir = dirname(entry); ; dir = dirname(dir)) {
+      const manifest = join(dir, "package.json");
 
-    return packageVersion.parse(
-      JSON.parse(readFileSync(join(dirname(entry), "../package.json"), "utf8")),
-    ).version;
+      if (existsSync(manifest)) {
+        const parsed = tenkiPackage.safeParse(JSON.parse(readFileSync(manifest, "utf8")));
+
+        if (parsed.success) return parsed.data.version;
+      }
+
+      if (dirname(dir) === dir)
+        throw new Error(`No @tenkicloud/sandbox package.json above ${entry}`);
+    }
   },
   /** The ID of the Docker daemon answering on `socketPath`. Rejects on any failure. */
   dockerDaemonId: (socketPath: string, timeoutMs: number) =>

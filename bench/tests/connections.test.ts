@@ -3,9 +3,9 @@
  * read through the environment, a run journals only each connection's fingerprint, and a reap
  * reads only through an adapter whose connection, rebuilt from its environment, matches it.
  */
-import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { memory } from "@opencoredev/sandbox-sdk/memory";
@@ -193,6 +193,37 @@ describe("a connection fingerprint names the whole connection without holding an
 
     expect(await fingerprintOf(run)).toMatch(/^[0-9a-f]{16}$/);
     expect(await fingerprintOf(other)).not.toBe(await fingerprintOf(run));
+  });
+
+  it.each([
+    ["1.6.0", "dist/index.cjs", undefined],
+    ["1.7.0", "dist/cjs/index.js", { type: "commonjs" }],
+  ])("tenki %s reads its version from the package.json above %s", async (version, entry, inner) => {
+    const root = await mkdtemp(join(tmpdir(), "tenki-layout-"));
+
+    try {
+      const pkg = join(root, "node_modules", "@tenkicloud", "sandbox");
+      await mkdir(join(pkg, dirname(entry)), { recursive: true });
+      await writeFile(
+        join(root, "package.json"),
+        JSON.stringify({ name: "app", version: "9.9.9" }),
+      );
+      await writeFile(
+        join(pkg, "package.json"),
+        JSON.stringify({ name: "@tenkicloud/sandbox", version }),
+      );
+      if (inner) await writeFile(join(pkg, dirname(entry), "package.json"), JSON.stringify(inner));
+      await writeFile(join(pkg, entry), "");
+
+      expect(connectionProbes.tenkiSdkVersion(join(pkg, entry))).toBe(version);
+
+      await rm(join(pkg, "package.json"));
+      expect(() => connectionProbes.tenkiSdkVersion(join(pkg, entry))).toThrow(
+        /No @tenkicloud\/sandbox package\.json/,
+      );
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it("tenki on the locked 1.4.1 reads TENKI_API_ENDPOINT, then TENKI_API_URL, and ignores LUXOR_*", async () => {
