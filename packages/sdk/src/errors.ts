@@ -186,6 +186,22 @@ function printedForms(value: string): string[] {
       .add(new URLSearchParams({ k: base }).toString().slice(2))
       .add(base.replaceAll("\n", "\r\n"))
       .add(base.replaceAll("'", "'\\''"));
+
+    const bytes = Buffer.from(base);
+
+    for (let offset = 0; offset < 3; offset++) {
+      const padded = Buffer.concat([Buffer.alloc(offset), bytes]);
+      const from = Math.ceil((offset * 8) / 6);
+      const to = Math.floor(((offset + bytes.length) * 8) / 6);
+      const core = padded.toString("base64").slice(from, to);
+
+      forms.add(core).add(padded.toString("base64url").slice(from, to));
+
+      if (offset === 0)
+        for (const width of [64, 76])
+          if (core.length > width)
+            forms.add(core.replace(new RegExp(`(.{${width}})(?=.)`, "g"), "$1\n"));
+    }
   }
 
   return [...forms];
@@ -269,6 +285,7 @@ export interface RedactedText {
 /** @internal Redacts registered secrets from text and errors. */
 export class Redactor {
   private values = new Set<string>();
+  private registered = new Set<string>();
   private primaryPattern: LiteralPattern | undefined;
   private markerSubPattern: RegExp | undefined;
   private leftPrefixes: string[] = [];
@@ -282,12 +299,15 @@ export class Redactor {
   private mergesAdjacentMarkers = false;
   private compiled = false;
   add(values: Iterable<string>) {
-    for (const value of values)
+    for (const value of values) {
+      if (value) this.registered.add(value);
+
       for (const form of printedForms(value))
         if (form && !this.values.has(form)) {
           this.values.add(form);
           this.compiled = false;
         }
+    }
   }
   private compile() {
     if (this.compiled) return;
@@ -766,6 +786,10 @@ export class Redactor {
     this.compile();
 
     return this.cachedSecrets;
+  }
+  /** The values as registered, without derived printed forms, for redaction inside the sandbox. */
+  get registeredSecrets(): readonly string[] {
+    return [...this.registered];
   }
   get maxLength(): number {
     this.compile();

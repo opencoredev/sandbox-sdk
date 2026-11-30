@@ -980,8 +980,8 @@ export function makeProcesses(
             });
         } else if (launched) {
           // No resident daemon: a detached process group writes durable records itself.
-          const maxLineBytes = maxSecretLineBytes(redactor.secrets);
-          const maxLeftBytes = maxLeftMarkerBytes(redactor.secrets);
+          const maxLineBytes = maxSecretLineBytes(redactor.registeredSecrets);
+          const maxLeftBytes = maxLeftMarkerBytes(redactor.registeredSecrets);
           const secretsPath = maxLineBytes > 512 ? `${dir}/redact.txt` : undefined;
 
           const wrapper = supervisorScript({
@@ -997,13 +997,15 @@ export function makeProcesses(
           let launching = false;
 
           try {
-            const sed = redactionSedScript(redactor.secrets);
+            const sed = redactionSedScript(redactor.registeredSecrets);
 
             if (!provider.files.writeSupportsMode) {
               await files.write(sedPath, sed, { mode: 0o600 });
 
               if (secretsPath) {
-                await files.write(secretsPath, secretLinesText(redactor.secrets), { mode: 0o600 });
+                await files.write(secretsPath, secretLinesText(redactor.registeredSecrets), {
+                  mode: 0o600,
+                });
               }
             } else {
               await provider.files.write(id, sedPath, new TextEncoder().encode(sed), {
@@ -1014,7 +1016,7 @@ export function makeProcesses(
                 await provider.files.write(
                   id,
                   secretsPath,
-                  new TextEncoder().encode(secretLinesText(redactor.secrets)),
+                  new TextEncoder().encode(secretLinesText(redactor.registeredSecrets)),
                   { mode: 0o600 },
                 );
               }
