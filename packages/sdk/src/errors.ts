@@ -178,18 +178,18 @@ function printedForms(value: string): string[] {
 
     if (base.length < minDerivedLength) continue;
     const json = JSON.stringify(base).slice(1, -1);
+    const bytes = Buffer.from(base);
 
     forms
       .add(json)
       .add(json.replaceAll("/", "\\/"))
-      .add(encodeURIComponent(base))
+      .add(encodeURIComponent(bytes.toString()))
       .add(new URLSearchParams({ k: base }).toString().slice(2))
       .add(base.replaceAll("\n", "\r\n"))
-      .add(base.replaceAll("'", "'\\''"));
-
-    const bytes = Buffer.from(base);
-
-    forms.add(bytes.toString("hex"));
+      .add(base.replaceAll("'", "'\\''"))
+      .add(bytes.toString("hex"))
+      .add(bytes.toString("base64"))
+      .add(bytes.toString("base64url"));
 
     for (let offset = 0; offset < 3; offset++) {
       const padded = Buffer.concat([Buffer.alloc(offset), bytes]);
@@ -197,12 +197,21 @@ function printedForms(value: string): string[] {
       const to = Math.floor(((offset + bytes.length) * 8) / 6);
       const core = padded.toString("base64").slice(from, to);
 
-      forms.add(core).add(padded.toString("base64url").slice(from, to));
+      const urlCore = padded.toString("base64url").slice(from, to);
+
+      forms.add(core).add(urlCore);
 
       if (offset === 0)
-        for (const width of [64, 76])
-          if (core.length > width)
-            forms.add(core.replace(new RegExp(`(.{${width}})(?=.)`, "g"), "$1\n"));
+        for (const encoded of [
+          core,
+          urlCore,
+          bytes.toString("base64"),
+          bytes.toString("base64url"),
+        ])
+          for (const width of [64, 76])
+            if (encoded.length > width)
+              for (const eol of ["\n", "\r\n"])
+                forms.add(encoded.replace(new RegExp(`(.{${width}})(?=.)`, "g"), "$1" + eol));
     }
   }
 
@@ -302,7 +311,8 @@ export class Redactor {
   private compiled = false;
   add(values: Iterable<string>) {
     for (const value of values) {
-      if (value) this.registered.add(value);
+      if (!value || this.registered.has(value)) continue;
+      this.registered.add(value);
 
       for (const form of printedForms(value))
         if (form && !this.values.has(form)) {
@@ -791,7 +801,7 @@ export class Redactor {
   }
   /** The values as registered, without derived printed forms, for redaction inside the sandbox. */
   get registeredSecrets(): readonly string[] {
-    return [...this.registered];
+    return [...this.registered].sort((a, b) => b.length - a.length);
   }
   get maxLength(): number {
     this.compile();

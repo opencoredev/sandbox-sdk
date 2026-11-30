@@ -2,6 +2,7 @@ import { describe, expect, test } from "vitest";
 import { createSandbox } from "../src/index.js";
 import { Redactor } from "../src/errors.js";
 import { memory } from "../src/memory.js";
+import { shellProvider } from "./shell-provider.js";
 
 const secret = "sk-test-9f8E7d6C5b4A3/2+1x";
 
@@ -60,16 +61,55 @@ describe("registered secrets are redacted in the forms tools print them", () => 
     expect(out.replaceAll("\n", "")).not.toContain(encoded.slice(10, 90));
   });
 
+  test("base64 and base64url wrapped at 64 or 76 columns are redacted whole with LF or CRLF", () => {
+    const long = "pem-" + "Zk9vQmFy".repeat(20) + "x";
+    const redactor = redactorFor(long);
+
+    for (const encoding of ["base64", "base64url"] as const)
+      for (const width of [64, 76]) {
+        const lines =
+          Buffer.from(long)
+            .toString(encoding)
+            .match(new RegExp(`.{1,${width}}`, "g")) ?? [];
+
+        for (const eol of ["\n", "\r\n"])
+          expect(redactor.text("a " + lines.join(eol) + " b")).toBe("a [REDACTED] b");
+      }
+  });
+
   test("a secret registered with surrounding whitespace is redacted when printed bare", () => {
     for (const registered of [secret + "\n", secret + "\r\n", " " + secret + " "])
       expect(redactorFor(registered).text("token=" + secret + ";")).toBe("token=[REDACTED];");
+  });
+
+  test("standalone base64 is redacted whole, padding included, and surrounding text is kept", () => {
+    const redactor = redactorFor(secret);
+
+    expect(redactor.text("a " + Buffer.from(secret).toString("base64") + " b")).toBe(
+      "a [REDACTED] b",
+    );
+    expect(redactor.text("a " + Buffer.from(secret).toString("base64url") + " b")).toBe(
+      "a [REDACTED] b",
+    );
+  });
+
+  test("a secret holding a lone surrogate registers without throwing", () => {
+    const redactor = redactorFor("broken-\uD800-secret");
+
+    expect(redactor.text("x broken-\uD800-secret y")).toBe("x [REDACTED] y");
+  });
+
+  test("registered secrets keep their longest-first order for the in-sandbox scrubber", () => {
+    expect(redactorFor("short-one", "a-much-longer-secret", "short-one").registeredSecrets).toEqual(
+      ["a-much-longer-secret", "short-one"],
+    );
   });
 
   test("short secrets match only verbatim", () => {
     const redactor = redactorFor("abc", " short ");
 
     expect(redactor.text("616263 YWJj short-abc")).toBe("616263 YWJj short-[REDACTED]");
-    expect(redactor.registeredSecrets).toEqual(["abc", " short "]);
+    expect(redactor.registeredSecrets).toEqual([" short ", "abc"]);
   });
 });
 
@@ -100,4 +140,27 @@ test("encoded secrets split across output chunks are redacted in run results and
     expect(output).not.toContain(header.slice(12, 30));
     expect(output).toContain("[REDACTED]");
   }
+});
+
+test("wrapped base64 stays redacted in shell process logs, and hex in logs and lines", async () => {
+  const long = "pem-" + "Zk9vQmFyQmF6".repeat(12);
+  const encoded = Buffer.from(long).toString("base64");
+  const wrapped = (encoded.match(/.{1,76}/g) ?? []).join("\n");
+  const hex = Buffer.from(long).toString("hex");
+
+  await using box = await createSandbox(await shellProvider(), { secrets: { PEM: long } });
+
+  const proc = await box.start(`printf '%s\\n%s\\n' '${wrapped}' '${hex}'`, {
+    name: "printed-forms",
+  });
+
+  await proc.wait();
+
+  const logs = (await proc.logs()).text;
+  let lines = "";
+
+  for await (const line of proc.lines()) lines += line.text + "\n";
+
+  expect(logs).toBe("[REDACTED]\n[REDACTED]\n");
+  expect(lines).not.toContain(hex.slice(0, 32));
 });
