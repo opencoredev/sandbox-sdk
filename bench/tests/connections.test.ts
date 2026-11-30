@@ -212,6 +212,7 @@ describe("a connection fingerprint names the whole connection without holding an
         join(pkg, "package.json"),
         JSON.stringify({ name: "@tenkicloud/sandbox", version }),
       );
+
       if (inner) await writeFile(join(pkg, dirname(entry), "package.json"), JSON.stringify(inner));
       await writeFile(join(pkg, entry), "");
 
