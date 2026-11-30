@@ -164,15 +164,31 @@ const unscrubbedEvidence = new WeakMap<Error, Pick<NativeEvidence, "providerMess
 const minDerivedLength = 8;
 
 /**
- * A registered value plus the forms tools print it in. Env files and secret stores often keep
- * surrounding whitespace that the printed value does not carry.
+ * A registered value plus the forms tools print it in: escaped in JSON, URLs and shell quotes, or
+ * with CRLF line endings. Env files and secret stores often keep surrounding whitespace that the
+ * printed value does not carry, so the trimmed value counts too.
  */
 function printedForms(value: string): string[] {
   const trimmed = value.trim();
+  const bases = trimmed === value || trimmed.length < minDerivedLength ? [value] : [value, trimmed];
+  const forms = new Set<string>();
 
-  if (trimmed === value || trimmed.length < minDerivedLength) return [value];
+  for (const base of bases) {
+    forms.add(base);
 
-  return [value, trimmed];
+    if (base.length < minDerivedLength) continue;
+    const json = JSON.stringify(base).slice(1, -1);
+
+    forms
+      .add(json)
+      .add(json.replaceAll("/", "\\/"))
+      .add(encodeURIComponent(base))
+      .add(new URLSearchParams({ k: base }).toString().slice(2))
+      .add(base.replaceAll("\n", "\r\n"))
+      .add(base.replaceAll("'", "'\\''"));
+  }
+
+  return [...forms];
 }
 
 function escapeRegExp(text: string): string {
