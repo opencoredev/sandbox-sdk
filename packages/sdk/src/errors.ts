@@ -160,6 +160,21 @@ export const waitDeadlineErrors = new WeakSet<SandboxError>();
  */
 const unscrubbedEvidence = new WeakMap<Error, Pick<NativeEvidence, "providerMessage">>();
 
+/** Shortest secret whose derived printed forms are redacted too; shorter ones match only verbatim. */
+const minDerivedLength = 8;
+
+/**
+ * A registered value plus the forms tools print it in. Env files and secret stores often keep
+ * surrounding whitespace that the printed value does not carry.
+ */
+function printedForms(value: string): string[] {
+  const trimmed = value.trim();
+
+  if (trimmed === value || trimmed.length < minDerivedLength) return [value];
+
+  return [value, trimmed];
+}
+
 function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -252,10 +267,11 @@ export class Redactor {
   private compiled = false;
   add(values: Iterable<string>) {
     for (const value of values)
-      if (value && !this.values.has(value)) {
-        this.values.add(value);
-        this.compiled = false;
-      }
+      for (const form of printedForms(value))
+        if (form && !this.values.has(form)) {
+          this.values.add(form);
+          this.compiled = false;
+        }
   }
   private compile() {
     if (this.compiled) return;
