@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 import { createSandbox } from "../src/index.js";
-import { Redactor } from "../src/errors.js";
+import { Redactor, SandboxError } from "../src/errors.js";
 import { memory } from "../src/memory.js";
 import { shellProvider } from "./shell-provider.js";
 
@@ -62,8 +62,10 @@ describe("registered secrets are redacted in the forms tools print them", () => 
   });
 
   test("base64 and base64url wrapped at 64 or 76 columns are redacted whole with LF or CRLF", () => {
-    const long = "pem-" + "Zk9vQmFy".repeat(20) + "x";
+    const long = "pem-" + "~~?>>ÿ".repeat(16) + "x";
     const redactor = redactorFor(long);
+
+    expect(Buffer.from(long).toString("base64")).toMatch(/[+/]/);
 
     for (const encoding of ["base64", "base64url"] as const)
       for (const width of [64, 76]) {
@@ -103,6 +105,32 @@ describe("registered secrets are redacted in the forms tools print them", () => 
     expect(redactorFor("short-one", "a-much-longer-secret", "short-one").registeredSecrets).toEqual(
       ["a-much-longer-secret", "short-one"],
     );
+  });
+
+  test("a secret that JSON escapes is redacted in its escaped form", () => {
+    const quoted = 'say "hi" \\ bye-42';
+
+    expect(redactorFor(quoted).text(JSON.stringify({ k: quoted }))).toBe('{"k":"[REDACTED]"}');
+  });
+
+  test("a derived form never hides a credential key from the error scrub", () => {
+    const error = redactorFor(" password ").error(
+      new SandboxError("login failed: password=hunter2-unregistered", {
+        code: "provider",
+        retryable: false,
+      }),
+      "stub",
+    );
+
+    expect(error.message).not.toContain("hunter2-unregistered");
+  });
+
+  test("derived forms that overlap the marker are not registered", () => {
+    const touching = redactorFor(" qwerty-uiop[ ", "]asdf-ghjkl").secrets.filter(
+      (form) => form.endsWith("[") || form.startsWith("]"),
+    );
+
+    expect(touching).toEqual(["]asdf-ghjkl"]);
   });
 
   test("short secrets match only verbatim", () => {
@@ -163,4 +191,5 @@ test("wrapped base64 stays redacted in shell process logs, and hex in logs and l
 
   expect(logs).toBe("[REDACTED]\n[REDACTED]\n");
   expect(lines).not.toContain(hex.slice(0, 32));
+  expect(lines).toContain("[REDACTED]");
 });
