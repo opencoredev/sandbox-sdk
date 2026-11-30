@@ -227,8 +227,32 @@ describe("a connection fingerprint names the whole connection without holding an
     }
   });
 
-  it("tenki on the locked 1.4.1 reads TENKI_API_ENDPOINT, then TENKI_API_URL, and ignores LUXOR_*", async () => {
-    expect(connectionProbes.tenkiSdkVersion()).toBe("1.4.1");
+  it("tenki on the locked 1.7.0 reads LUXOR_API_ENDPOINT, LUXOR_API_URL, TENKI_API_ENDPOINT, then TENKI_API_URL", async () => {
+    expect(connectionProbes.tenkiSdkVersion()).toBe("1.7.0");
+    vi.stubEnv("TENKI_API_KEY", "live-key");
+    vi.stubEnv("LUXOR_API_ENDPOINT", "https://luxor-endpoint.invalid");
+    vi.stubEnv("LUXOR_API_URL", "https://luxor-url.invalid");
+    vi.stubEnv("TENKI_API_ENDPOINT", "https://nyc.tenki.invalid");
+    vi.stubEnv("TENKI_API_URL", "https://fra.tenki.invalid");
+    const hosts: ReturnType<typeof controlPlaneHosts>[] = [];
+
+    for (const variable of ["LUXOR_API_ENDPOINT", "LUXOR_API_URL", "TENKI_API_ENDPOINT"]) {
+      hosts.push(controlPlaneHosts(await load("tenki", {})));
+      vi.stubEnv(variable, undefined);
+    }
+
+    hosts.push(controlPlaneHosts(await load("tenki", {})));
+
+    expect(hosts).toEqual([
+      ["luxor-endpoint.invalid"],
+      ["luxor-url.invalid"],
+      ["nyc.tenki.invalid"],
+      ["fra.tenki.invalid"],
+    ]);
+  });
+
+  it("tenki 1.4.1 reads TENKI_API_ENDPOINT, then TENKI_API_URL, and ignores LUXOR_*", async () => {
+    vi.spyOn(connectionProbes, "tenkiSdkVersion").mockReturnValue("1.4.1");
     vi.stubEnv("TENKI_API_KEY", "live-key");
     vi.stubEnv("LUXOR_API_ENDPOINT", "https://luxor-endpoint.invalid");
     vi.stubEnv("LUXOR_API_URL", "https://luxor-url.invalid");
