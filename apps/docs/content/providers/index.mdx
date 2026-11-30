@@ -2,12 +2,21 @@
 title: Compare providers
 sidebar:
   label: Compare providers
-description: Compare Local with Docker or agentOS, E2B, Vercel Sandbox, Modal, Baseten, Daytona, Upstash Box, Railway, Boat, Sandboxer, Luxor, Superserve, boxd, Freestyle, Instabox, Archil, Maritime, Styne, Microsandbox, Buddy, and Memory side by side. Factories, credentials, and what each one is best for.
+description: Compare Local with Docker or agentOS, E2B, Vercel Sandbox, Modal, Baseten, Daytona, Upstash Box, Railway, Boat, Sandboxer, Luxor, Superserve, boxd, Freestyle, Instabox, Archil, Maritime, Styne, Microsandbox, Buddy, Agent 37, and Memory side by side. Factories, credentials, and what each one is best for.
 ---
 
 A provider is where sandboxes actually run. You pick one by importing its factory from a subpath and passing it to `createSandbox`. The rest of your code stays the same when you switch.
 
-E2B, Daytona, Freestyle, Superserve, Instabox, Styne, Boat, and Sandboxer call the provider's HTTP API directly, so they need no package besides Sandbox SDK. The others use the provider's own SDK, which you install next to Sandbox SDK; [Peer packages](/reference/capabilities#peer-packages) names the package and version range for each one. It loads on the provider's first operation, so unused providers cost nothing. Either way, calls use your credentials.
+```ts
+import { createSandbox } from "@opencoredev/sandbox-sdk";
+import { e2b } from "@opencoredev/sandbox-sdk/e2b";
+
+await using box = await createSandbox(e2b());
+```
+
+The provider is the first argument to `createSandbox`, not an option. To move this code to Daytona, import `{ daytona }` from `"@opencoredev/sandbox-sdk/daytona"` and pass `daytona()` instead.
+
+E2B, Daytona, Freestyle, Superserve, Instabox, Maritime, Styne, Buddy, Agent 37, Boat, and Sandboxer call the provider's HTTP API directly, so they need no package besides Sandbox SDK. The other cloud providers use the provider's own SDK, which you install next to Sandbox SDK; [Peer packages](/reference/capabilities#peer-packages) names the package and version range for each one. It loads on the provider's first operation, so unused providers cost nothing. Either way, calls use your credentials.
 
 Not sure where to start? [Choose a provider](/getting-started/choose-a-provider) maps common needs to a provider. Adapters that other people publish and maintain are on [Community providers](/providers/community).
 
@@ -38,6 +47,8 @@ Not sure where to start? [Choose a provider](/getting-started/choose-a-provider)
 | <img src="/integrations/boxd.svg" alt="" /> [boxd](/providers/boxd)                         | `boxd()` from `/boxd`                 | `BOXD_API_KEY`                                                 | Persistent isolated VMs, memory pause                               |
 | <img src="/integrations/freestyle.svg" alt="" /> [Freestyle](/providers/freestyle)          | `freestyle()` from `/freestyle`       | `FREESTYLE_API_KEY`                                            | Persistent VMs, default-deny firewall, memory snapshots             |
 | <img src="/integrations/memory.svg" alt="" /> [Memory](/providers/memory)                   | `memory()` from `/memory`             | None                                                           | Unit tests                                                          |
+
+The latest npm release, 1.4.0, ships every provider above except Buddy and Agent 37, which are not in a published release yet. It also ships a Beam adapter (`/beam`), which needs `@beamcloud/beam-js` 1.1.6 or later and has no page or Peer packages row here yet.
 
 ## What each provider supports
 
