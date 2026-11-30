@@ -309,12 +309,17 @@ export class Redactor {
   private cachedMaxLength = 1;
   private mergesAdjacentMarkers = false;
   private compiled = false;
+  /** Redacts the registered values alone, so error text is scrubbed as before derived forms first. */
+  private verbatim: Redactor | undefined;
+  constructor(private readonly derive = true) {}
   add(values: Iterable<string>) {
     for (const value of values) {
       if (!value || this.registered.has(value)) continue;
       this.registered.add(value);
 
-      for (const form of printedForms(value))
+      if (this.derive) (this.verbatim ??= new Redactor(false)).add([value]);
+
+      for (const form of this.derive ? printedForms(value) : [value])
         if (form && !this.values.has(form)) {
           this.values.add(form);
           this.compiled = false;
@@ -346,7 +351,8 @@ export class Redactor {
     const right = new Set<string>();
     const around: [string, string][] = [];
 
-    for (const secret of outside) {
+    // Only registered values hold back for marker overlap, so a derived form never widens holdback.
+    for (const secret of outside.filter((value) => this.registered.has(value))) {
       // Include full-marker overlap (overlap === redactedMarker.length) when the secret
       // starts or ends with `[REDACTED]` plus additional text.
       const limit = Math.min(secret.length - 1, redactedMarker.length);
@@ -826,18 +832,20 @@ export class Redactor {
   /** Map any thrown value to a scrubbed SandboxError. */
   error(cause: unknown, provider: string, sandboxId?: string): SandboxError {
     if (cause instanceof SandboxError && withheldErrors.has(cause)) return cause;
-    const safeProvider = scrubCredentials(this.text(provider));
+    // Scrubbing as before derived forms existed comes first, so a derived form never hides a credential key.
+    const redact = (text: string) => this.text(scrubCredentials(this.verbatim?.text(text) ?? text));
+    const safeProvider = scrubCredentials(redact(provider));
 
     const scrubId = (id: string | undefined) =>
-      id === undefined ? undefined : scrubCredentials(this.text(id));
+      id === undefined ? undefined : scrubCredentials(redact(id));
 
     if (cause instanceof SandboxError) {
       // Adapters build these from native text, so scrub them too. Messages keep their lines and length: log tails live there.
-      const mapped = new SandboxError(scrubCredentials(this.text(cause.message)), {
+      const mapped = new SandboxError(scrubCredentials(redact(cause.message)), {
         code: cause.code,
         retryable: cause.retryable,
         retryAfterMs: cause.retryAfterMs,
-        hint: scrubCredentials(this.text(cause.hint)),
+        hint: scrubCredentials(redact(cause.hint)),
         provider: safeProvider,
         // Create paths know no ID yet; keep the one an adapter named, such as a box it could not delete.
         sandboxId: scrubId(sandboxId ?? cause.sandboxId),
@@ -848,7 +856,7 @@ export class Redactor {
             ? undefined
             : scrubCause(
                 causeText(cause.cause, (text) => this.text(text)),
-                (text) => this.text(text),
+                redact,
               ),
       });
 
@@ -859,7 +867,7 @@ export class Redactor {
 
     // A raw failure reached the core, usually an SDK or adapter bug. Its scrubbed text is the only clue, so keep it in both places.
     const message = scrub(
-      this.text(
+      redact(
         cause instanceof Error ? cause.message : isString(cause) ? cause : "Non-Error value thrown",
       ),
     );
@@ -871,7 +879,7 @@ export class Redactor {
         hint: hints.provider,
         provider: safeProvider,
         sandboxId: scrubId(sandboxId),
-        cause: nativeDetail(cause, (text) => this.text(text)),
+        cause: nativeDetail(cause, redact),
       },
     );
   }
