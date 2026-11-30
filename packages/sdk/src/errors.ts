@@ -189,6 +189,8 @@ function printedForms(value: string): string[] {
 
     const bytes = Buffer.from(base);
 
+    forms.add(bytes.toString("hex"));
+
     for (let offset = 0; offset < 3; offset++) {
       const padded = Buffer.concat([Buffer.alloc(offset), bytes]);
       const from = Math.ceil((offset * 8) / 6);
