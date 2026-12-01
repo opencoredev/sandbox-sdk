@@ -2,7 +2,7 @@
 title: Docker sandbox for AI agents in TypeScript
 description: Run your agent's shell commands and file edits in a Docker container from TypeScript, lock the container down, then move the same code to a cloud sandbox by changing one import.
 published: 2026-11-01
-updated: 2026-11-25
+updated: 2026-12-01
 ---
 
 If you are building an agent that runs shell commands, those commands need somewhere to run that isn't your laptop or your server. A Docker container is the closest isolated machine you already have. This guide shows how to start one from TypeScript, hand it to an agent as tools, tighten what the container can do, and later move the same code to a cloud sandbox.
@@ -216,4 +216,5 @@ Code that takes a `Sandbox` runs the same against `memory()`, `local()` and ever
 
 - [Quickstart](/docs/getting-started/quickstart): run your first sandbox in memory, then in Docker, then in the cloud.
 - [Give your agent a sandbox](/docs/guides/give-your-agent-a-sandbox): every tool, what the model gets back, and how to limit it.
+- [How to add agent sandboxes to your app](/blog/add-agent-sandboxes-to-your-app): a sandbox per user, previews, and switching from Docker to E2B, Daytona or Vercel Sandbox.
 - [Local provider reference](/docs/providers/local): every `local()` option.
