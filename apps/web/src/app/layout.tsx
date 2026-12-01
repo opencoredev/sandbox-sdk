@@ -42,6 +42,8 @@ const jsonLd = JSON.stringify({
       "@id": SCHEMA_IDS.sourceCode,
       name: "Sandbox SDK",
       description,
+      disambiguatingDescription:
+        "Sandbox SDK by OpenCore at sandbox-sdk.app, published on npm as @opencoredev/sandbox-sdk. A separate project from sandbox-sdk.sh and the @sandbox-sdk/core package.",
       url: siteUrl,
       codeRepository: "https://github.com/opencoredev/sandbox-sdk",
       programmingLanguage: "TypeScript",
