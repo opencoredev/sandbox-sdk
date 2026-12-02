@@ -1,3 +1,4 @@
+import { createDeadline, type Deadline } from "../../http.js";
 import type { ExecInput, ExecResult } from "../../provider.js";
 import { defaults } from "../../run.js";
 import { errors } from "./errors.js";
@@ -21,28 +22,39 @@ export async function stage(
   dir: string,
   data: Uint8Array,
   failure: ReturnType<typeof errors>["failure"],
+  deadline?: Deadline,
 ): Promise<string[]> {
   const parts = Array.from(
     { length: Math.max(1, Math.ceil(data.length / fileChunkBytes)) },
     (_, index) => `${dir}/part-${index}`,
   );
 
-  const prepared = await send(http, id, {
-    command: `mkdir -p /tmp/.sandbox-sdk && mkdir -m 700 -- ${quote(dir)} && (umask 077 && touch -- ${parts.map(quote).join(" ")})`,
-    timeoutSeconds: 60,
-  });
+  const prepared = await send(
+    http,
+    id,
+    {
+      command: `mkdir -p /tmp/.sandbox-sdk && mkdir -m 700 -- ${quote(dir)} && (umask 077 && touch -- ${parts.map(quote).join(" ")})`,
+      timeoutSeconds: 60,
+    },
+    { deadline },
+  );
 
   if (prepared.kind !== "finished" || prepared.exitCode !== 0)
     throw failure("Boat could not prepare private staging", "provider", id);
 
   for (const [index, path] of parts.entries())
-    await writeFile(http, id, {
-      path,
-      content: Buffer.from(
-        data.subarray(index * fileChunkBytes, (index + 1) * fileChunkBytes),
-      ).toString("base64"),
-      encoding: "base64",
-    });
+    await writeFile(
+      http,
+      id,
+      {
+        path,
+        content: Buffer.from(
+          data.subarray(index * fileChunkBytes, (index + 1) * fileChunkBytes),
+        ).toString("base64"),
+        encoding: "base64",
+      },
+      deadline,
+    );
 
   return parts;
 }
@@ -62,6 +74,8 @@ export async function execute(
   const { boatError, failure } = diagnostics;
 
   if (input.signal?.aborted) return { exitCode: null, timedOut: true };
+  const timeoutMs = Math.trunc(input.timeoutMs);
+  const deadline = createDeadline(timeoutMs > 2 ** 31 - 1 ? 1 : timeoutMs, input.signal);
   const stream = new AbortController();
   let cancelled = false;
   let cancel = () => {};
@@ -73,8 +87,9 @@ export async function execute(
     };
   });
 
-  const timer = setTimeout(cancel, input.timeoutMs);
-  input.signal?.addEventListener("abort", cancel, { once: true });
+  deadline.signal.addEventListener("abort", cancel, { once: true });
+
+  if (deadline.signal.aborted) cancel();
   let processId: number | undefined;
   let finished = false;
   let launchAttempted = false;
@@ -129,7 +144,10 @@ export async function execute(
       const cached = input.envMode === "sandbox" ? environmentFiles.get(key) : undefined;
 
       if (cached) {
-        environment += `. ${quote(await cached)} || exit 1; `;
+        const path = await Promise.race([cached, cancellation]);
+
+        if (path === "cancelled") return { exitCode: null, timedOut: true };
+        environment += `. ${quote(path)} || exit 1; `;
       } else {
         envDir = `/tmp/.sandbox-sdk/env-${crypto.randomUUID()}`;
         const envPath = `${envDir}/env`;
@@ -139,20 +157,30 @@ export async function execute(
           const script =
             "const f=require('fs');f.mkdirSync('/tmp/.sandbox-sdk',{recursive:true});f.mkdirSync(process.argv[1],{mode:0o700});f.writeFileSync(process.argv[1]+'/env','',{flag:'wx',mode:0o600})";
 
-          const result = await send(http, id, {
-            command: `node -e ${quote(script)} ${quote(directory)}`,
-            timeoutSeconds: 60,
-          });
+          const result = await send(
+            http,
+            id,
+            {
+              command: `node -e ${quote(script)} ${quote(directory)}`,
+              timeoutSeconds: 60,
+            },
+            { deadline },
+          );
 
           if (result.kind !== "finished" || result.exitCode !== 0)
             throw failure("Boat could not prepare command environment", "provider", id);
-          await writeFile(http, id, {
-            path: envPath,
-            content:
-              overrides.map(([key, value]) => `export ${quote(`${key}=${value}`)}`).join("\n") +
-              "\n",
-            encoding: "utf8",
-          });
+          await writeFile(
+            http,
+            id,
+            {
+              path: envPath,
+              content:
+                overrides.map(([key, value]) => `export ${quote(`${key}=${value}`)}`).join("\n") +
+                "\n",
+              encoding: "utf8",
+            },
+            deadline,
+          );
 
           return envPath;
         };
@@ -189,7 +217,7 @@ export async function execute(
 
     if (bytes.length) {
       stdinDir = `/tmp/.sandbox-sdk/stdin-${crypto.randomUUID()}`;
-      const parts = await stage(http, id, stdinDir, bytes, failure);
+      const parts = await stage(http, id, stdinDir, bytes, failure, deadline);
       stdin = parts.length === 1 ? `${stdinDir}/part-0` : `${stdinDir}/stdin`;
 
       if (parts.length > 1)
@@ -197,7 +225,7 @@ export async function execute(
       unlink = `/bin/rm -rf -- ${quote(stdinDir)}; `;
     }
 
-    if (cancelled) return { exitCode: null, timedOut: true };
+    if (deadline.signal.aborted) return { exitCode: null, timedOut: true };
     const command = `(${workspace}) || { echo setup-failed > ${quote(setupError)}; exit 125; }; ${concat}{ ${unlink}(${environment}cd ${quote(input.cwd)} && exec sh -c ${quote(input.command)}); } < ${quote(stdin)}`;
     launchAttempted = true;
     const started = await send(http, id, { command, detached: true });
@@ -277,8 +305,7 @@ export async function execute(
     throw error;
   } finally {
     stream.abort();
-    clearTimeout(timer);
-    input.signal?.removeEventListener("abort", cancel);
+    deadline.signal.removeEventListener("abort", cancel);
 
     // Cleanup runs even after an abort, each with its own short deadline.
     if (envDir)
@@ -286,7 +313,7 @@ export async function execute(
         http,
         id,
         { command: `rm -rf -- ${quote(envDir)}`, timeoutSeconds: 10 },
-        true,
+        { cleanup: true },
       ).catch(() => {});
 
     if (stdinDir && !stdinRemoved)
@@ -294,7 +321,7 @@ export async function execute(
         http,
         id,
         { command: `rm -rf -- ${quote(stdinDir)}`, timeoutSeconds: 10 },
-        true,
+        { cleanup: true },
       ).catch(() => {});
   }
 }

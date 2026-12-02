@@ -87,7 +87,7 @@ await box.$`ls ${dir}`.cwd("/workspace"); // same RunHandle, chainable .cwd/.env
 
 - `output` is stdout and stderr interleaved in arrival order.
 - `cwd` is the resolved absolute path.
-- On timeout or abort, the SDK kills the whole remote process group and returns `{ timedOut: true, exitCode: null, ok: false }` with the partial output. It does not throw.
+- On timeout or abort after launch, the SDK kills the whole remote process group and returns `{ timedOut: true, exitCode: null, ok: false }` with the partial output. Interrupted Boat and Sandboxer staging before launch can reject with `aborted`, `timeout`, or `outcome_unknown`.
 - `signal` aborts both the call and the remote process.
 
 ## 3. Background processes and previews

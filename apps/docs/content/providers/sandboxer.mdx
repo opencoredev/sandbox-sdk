@@ -89,6 +89,11 @@ for await (const chunk of box.run("for i in 1 2 3; do echo $i; sleep 1; done")) 
 }
 ```
 
+A timeout or abort also stops local requests that prepare or upload environment variables and stdin.
+If staging is interrupted, the run can reject with `aborted`, `timeout`, or `outcome_unknown`.
+Sandboxer attempts cleanup separately. An interrupted staging request does not confirm that its
+remote effects were undone.
+
 ## Files
 
 Relative paths resolve against `/workspace`.
