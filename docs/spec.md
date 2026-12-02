@@ -181,10 +181,11 @@ Provider-level capabilities gate root functions that need no sandbox:
 | ----------------------------------------- | ------------------- | --------------------------------------------------------- |
 | `deleteSnapshot(provider, snapshotId)`    | `"snapshot-delete"` | `true` when deleted, `false` when already gone            |
 | `buildTemplate(provider, spec, options?)` | `"templates"`       | `{ id, name, buildId? }` once ready; `id` works as `from` |
+| `deleteTemplate(provider, templateId)`    | `"templates"`       | `true` when deleted, `false` when already gone            |
 
 - `network` policy and `size` are creation-time options that fail closed when the provider can't enforce them.
 - `box.capabilities` is a `ReadonlySet<"pause" | "snapshot" | "snapshot-delete" | "templates" | "terminal" | "network-policy" | "size">`.
-- Passing a provider type without the capability to `deleteSnapshot` or `buildTemplate` is a type error; a provider typed as plain `Provider` throws `unsupported` before any request.
+- Passing a provider type without the capability to `deleteSnapshot`, `buildTemplate`, or `deleteTemplate` is a type error; a provider typed as plain `Provider` throws `unsupported` before any request.
 - `TemplateSpec` is portable: `{ name, image?, env?, workdir?, run?, size? }`. `env` and `workdir` apply to the build steps only. An adapter may widen it by typing its hook's `spec` parameter, and the root function's `spec` type follows the provider passed (E2B adds `fromTemplate`, `startCommand`, `readyCommand`, `tags`, `skipCache`). `timeoutMs` is one deadline for the whole build.
 
 ## 7. Other handle members
@@ -245,7 +246,7 @@ Each adapter's key mode, capabilities, limits, and peer package range are listed
 - `exec(id, { command, cwd, env, stdin, timeoutMs, signal, onChunk })`, returning `{ exitCode, timedOut }`
 - `files` primitives: `read`, `write`, `list`, `stat`, `remove`, `mkdir`
 - `previewUrl(id, port)`
-- optional `pause`, `resume`, `snapshot`, `terminal`, `deleteSnapshot`, `buildTemplate`, `usage`, `files.watch`, and native process hooks
+- optional `pause`, `resume`, `snapshot`, `terminal`, `deleteSnapshot`, `buildTemplate`, `deleteTemplate`, `usage`, `files.watch`, and native process hooks
 - optional `extensions` for provider-specific features (`box.ext`)
 - `capabilities`
 - `keyMode`

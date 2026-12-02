@@ -271,6 +271,7 @@ const rows: readonly Row[] = [
     cells: { Yes: snapshotDelete.present, No: snapshotDelete.absent },
   },
   { label: "buildTemplate()", cells: { Yes: templates.present, No: templates.absent } },
+  { label: "deleteTemplate()", cells: { Yes: templates.present, No: templates.absent } },
   { label: "terminal()", cells: { Yes: terminal.present, No: terminal.absent } },
   {
     label: "No network",

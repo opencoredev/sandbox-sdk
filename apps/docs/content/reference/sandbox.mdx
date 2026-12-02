@@ -34,7 +34,7 @@ bun add @opencoredev/sandbox-sdk
   </Tab>
 </Tabs>
 
-The root entry exports `createSandbox`, `connectSandbox`, `listSandboxes`, `reapSandboxes`, `deleteSnapshot`, `buildTemplate`, `hasCapability`, `SandboxError`, and the types on this page. Providers live on subpaths: `/local`, `/agentos`, `/e2b`, `/vercel`, `/daytona`, `/upstash`, `/railway`, `/boat`, `/sandboxer`, `/tenki`, `/superserve`, `/boxd`, `/freestyle`, and `/memory`. Agent tools live on `/ai`, `/mastra`, and `/openai`, and the framework-neutral tool schemas on `/tools`. The adapter contract is on `/provider` and the conformance suite on `/testing`.
+The root entry exports `createSandbox`, `connectSandbox`, `listSandboxes`, `reapSandboxes`, `deleteSnapshot`, `buildTemplate`, `deleteTemplate`, `hasCapability`, `SandboxError`, and the types on this page. Providers live on subpaths: `/local`, `/agentos`, `/e2b`, `/vercel`, `/daytona`, `/upstash`, `/railway`, `/boat`, `/sandboxer`, `/tenki`, `/superserve`, `/boxd`, `/freestyle`, and `/memory`. Agent tools live on `/ai`, `/mastra`, and `/openai`, and the framework-neutral tool schemas on `/tools`. The adapter contract is on `/provider` and the conformance suite on `/testing`.
 
 ## `createSandbox(provider, options?)`
 
@@ -104,6 +104,10 @@ Deletes a snapshot by the ID `box.snapshot()` returned. Resolves `true` when it 
 Builds a reusable template and resolves `{ id, name, buildId? }` once it is ready. Start sandboxes from it with `createSandbox(provider, { from: template.id })`. Needs the `"templates"` capability, gated like `deleteSnapshot`.
 
 The portable `spec` is `{ name, image?, env?, workdir?, run?, size? }`: `run` is a list of shell commands, one build step each, `env` and `workdir` apply to those steps only, and `size` is `{ cpu, memoryMb }`. A provider may accept more fields, and the spec's type follows the provider you pass: [E2B](/providers/e2b#templates) adds `fromTemplate`, `startCommand`, `readyCommand`, `tags`, and `skipCache`. Options: `timeoutMs?` (one deadline for the whole build), `signal?`, and `onLog?(line)` for build log lines.
+
+## `deleteTemplate(provider, templateId)`
+
+Deletes a template by the ID `buildTemplate()` returned. Resolves `true` when it was deleted and `false` when it was already gone. Needs the `"templates"` capability, gated like `buildTemplate`.
 
 ## Sandbox handle
 

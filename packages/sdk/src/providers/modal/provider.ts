@@ -812,6 +812,24 @@ export function createModalProvider<N extends NativeSandbox>(
     }
   }
 
+  function deleteImage(imageId: string): Promise<boolean> {
+    return safe(undefined, async () => {
+      const modal = await sdk();
+
+      // Modal's delete succeeds for an image that is already gone, so look it up first.
+      try {
+        await modal.images.fromId(imageId);
+      } catch (error) {
+        if (modalError(error).code === "not_found") return false;
+        throw error;
+      }
+
+      await modal.images.delete(imageId);
+
+      return true;
+    });
+  }
+
   const provider: Provider<N, ModalCapability> = {
     name: "modal",
     keyMode: "exact",
@@ -1118,22 +1136,7 @@ export function createModalProvider<N extends NativeSandbox>(
 
         return { id: (await (await get(id)).snapshotFilesystem({ ttlMs })).imageId };
       }),
-    deleteSnapshot: (snapshotId) =>
-      safe(undefined, async () => {
-        const modal = await sdk();
-
-        // Modal's delete succeeds for an image that is already gone, so look it up first.
-        try {
-          await modal.images.fromId(snapshotId);
-        } catch (error) {
-          if (modalError(error).code === "not_found") return false;
-          throw error;
-        }
-
-        await modal.images.delete(snapshotId);
-
-        return true;
-      }),
+    deleteSnapshot: (snapshotId) => deleteImage(snapshotId),
     buildTemplate: (spec: TemplateSpec, settings: TemplateBuildOptions): Promise<TemplateInfo> =>
       safe(undefined, async () => {
         if (spec.size !== undefined)
@@ -1167,6 +1170,7 @@ export function createModalProvider<N extends NativeSandbox>(
 
         return { id: built.imageId, name: spec.name };
       }),
+    deleteTemplate: (templateId) => deleteImage(templateId),
   };
 
   const prepareApp = (name: string, settings: PrepareAppOptions = {}) =>

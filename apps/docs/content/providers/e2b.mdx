@@ -65,7 +65,7 @@ This prints `4`. `await using` destroys the sandbox when the block ends.
 | Preview URLs                   | Yes         | Public `https://` URL by default, no ports to declare. `public: false` requires a token header               |
 | Pause and resume               | Yes         | Memory and files survive                                                                                     |
 | Snapshots                      | Yes         | Kept until you delete them with `deleteSnapshot`. `expiresInMs` fails with `unsupported`                     |
-| Templates                      | Yes         | `buildTemplate` builds from an image or another template                                                     |
+| Templates                      | Yes         | `buildTemplate` builds from an image or another template; `deleteTemplate` removes one                       |
 | File watching                  | Native      | Events come from envd as they happen, not by polling                                                         |
 | Metrics                        | Yes         | `box.usage()` adds the newest CPU, memory and disk sample; `box.ext.e2b.metrics()` returns the history       |
 | Machine size                   | No          | Fixed by the template                                                                                        |
@@ -182,10 +182,10 @@ const box = await createSandbox(e2b({ autoPause: true, autoResume: true }), {
 
 ## Templates
 
-`buildTemplate` builds a reusable E2B template and waits until it is ready. Start sandboxes from it with `from`, or pass its name as the factory's `template`.
+`buildTemplate` builds a reusable E2B template and waits until it is ready. Start sandboxes from it with `from`, or pass its name as the factory's `template`. Remove a template with `deleteTemplate`, which resolves `false` when it is already gone.
 
 ```ts
-import { buildTemplate, createSandbox } from "@opencoredev/sandbox-sdk";
+import { buildTemplate, createSandbox, deleteTemplate } from "@opencoredev/sandbox-sdk";
 import { e2b } from "@opencoredev/sandbox-sdk/e2b";
 
 const provider = e2b();
@@ -203,6 +203,7 @@ const template = await buildTemplate(
 );
 
 await using box = await createSandbox(provider, { from: template.id });
+await deleteTemplate(provider, template.id);
 ```
 
 Each `run` command is one build step and runs as root. Without `image`, E2B's base image is used. `env` and `workdir` apply to the build steps only, as in E2B's own template builder: pass `env` to `createSandbox` for the sandboxes. Files a step writes under `/tmp` don't survive into the template, so write to a path such as `/opt` instead. Beyond the portable fields, E2B accepts `fromTemplate` (start from another template instead of an image), `startCommand` and `readyCommand` (a process kept running in the template, and the check that must pass before E2B snapshots it), `tags`, and `skipCache`.

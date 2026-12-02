@@ -84,7 +84,7 @@ Files use Modal's filesystem API (`readBytes`, `writeBytes`, `listFiles`,
 `stat`, `remove`, `makeDirectory`); Modal creates parents on write. Snapshots
 are `snapshotFilesystem()` images with Modal's 30-day default lifetime,
 `ttlMs: null` for `expiresInMs: 0`. A restore is tagged pending until the
-adapter marks restored process records failed. `deleteSnapshot()` looks the
+adapter marks restored process records failed. `deleteSnapshot()` and `deleteTemplate()` look the
 image up first, because Modal's delete succeeds for an image that is gone.
 `buildTemplate()` builds `RUN` layers in exec form with build-only env and
 returns the image ID.

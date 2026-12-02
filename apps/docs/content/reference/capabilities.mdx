@@ -17,6 +17,7 @@ Each row is an option or method. "No network" means `network: "none"`, and "Allo
 | `snapshot()`       | Yes          | No                 | Yes         | Yes                | Files&nbsp;only   | No              | Yes               | Yes                | Files&nbsp;only    | No                 | Yes                | Yes         | Yes               | Yes              | Yes                    | Yes          | No           | Yes              | Yes               | Yes               | Yes          | Yes              | No       |
 | `deleteSnapshot()` | No           | No                 | Yes         | No                 | Yes               | No              | No                | No                 | No                 | No                 | No                 | No          | No                | No               | No                     | Yes          | No           | Yes              | Yes               | Yes               | Yes          | Yes              | No       |
 | `buildTemplate()`  | No           | No                 | Yes         | No                 | Yes               | No              | No                | No                 | No                 | No                 | No                 | No          | No                | No               | No                     | No           | No           | No               | No                | No                | No           | No               | No       |
+| `deleteTemplate()` | No           | No                 | Yes         | No                 | Yes               | No              | No                | No                 | No                 | No                 | No                 | No          | No                | No               | No                     | No           | No           | No               | No                | No                | No           | No               | No       |
 | `terminal()`       | No           | No                 | Yes         | No                 | No                | No              | No                | No                 | No                 | No                 | No                 | No          | No                | No               | No                     | No           | Yes          | No               | No                | No                | No           | No               | No       |
 | No&nbsp;network    | Yes          | Yes                | Yes         | Yes                | Yes               | No              | Yes               | Yes                | No                 | No                 | No                 | Yes         | Yes               | No               | Yes                    | No           | Yes          | Yes              | No                | Yes               | Yes          | Yes              | Recorded |
 | Allow&nbsp;list    | No           | Literal&nbsp;hosts | Yes         | Yes                | Yes               | No              | Yes               | Yes                | No                 | No                 | No                 | Yes         | Yes               | Yes              | Empty&nbsp;only        | No           | Yes          | Empty&nbsp;only  | No                | Empty&nbsp;only   | Yes          | Yes              | Recorded |
@@ -45,7 +46,7 @@ Each row is an option or method. "No network" means `network: "none"`, and "Allo
 - **Key mode.** agentOS keys are exact within one application process.
 - **Previews.** Local returns `http://127.0.0.1` on the Docker host, so the URL works only on that machine. boxd gives one public route per machine, and previewing a new port moves it. Baseten previews are public, and `destroy()` deletes them, because Baseten keeps a preview after its sandbox is gone. Instabox previews are public and take ports 1024 and up. Archil previews are public exposed ports, opened on the first `box.preview(port)`. Maritime previews are private: the URL carries the sandbox's `?token=`, and a `path` keeps it; `maritime({ public: true })` makes previewed ports public instead. Styne previews need the sandbox's traffic token in `preview.headers`, unless the factory sets `public: true`. Microsandbox previews are public Services (`https://<slug>.<domain>`) that the adapter creates on the first `box.preview(port)` and deletes with the sandbox. Buddy previews are private by HTTP Basic auth: `box.preview(port)` returns the URL and an `Authorization` header to send, and a second client reads the same credentials back from the sandbox; `buddy({ public: true })` makes previewed ports public instead. Daytona, Upstash Box, and Superserve can make previews public with a factory option, and E2B can make them private. agentOS has no preview URLs, and Memory returns fake ones. Agent 37 previews are signed URLs with an `a37_token` query parameter that expire after `previewTtlMs` (one hour by default); `public: true` gives a permanent public URL instead.
 - **Terminal.** E2B and Archil have a PTY. Each terminal is a login shell running as root, with `TERM=xterm-256color`.
-- **Snapshot deletion and templates.** `deleteSnapshot()` and `buildTemplate()` are root functions that take the provider, because neither needs a running sandbox. E2B stores snapshots as templates, so deleting a snapshot deletes that template. Modal stores both as images, so `deleteSnapshot()` also deletes a template built with `buildTemplate()`.
+- **Snapshot deletion and templates.** `deleteSnapshot()`, `buildTemplate()`, and `deleteTemplate()` are root functions that take the provider, because none needs a running sandbox. E2B stores snapshots as templates, and Modal stores both as images, so `deleteTemplate()` deletes a template built with `buildTemplate()` and returns `false` when it is already gone.
 - **Upstash Box.** Listing SDK boxes reads metadata from inside each box and may wake idle boxes.
 - **Railway.** Rejects all common sizes because Railway can't set a disk size; set CPU and memory with the factory's `resources` option. Its idle timeout destroys the VM. See [Railway](/providers/railway).
 - **agentOS.** Supports only the `"network-policy"` optional capability. It runs locally in V8 and WebAssembly, with in-process identity. SDK process handles and previews are unsupported; native process and HTTP APIs remain available. See [Local (agentOS)](/providers/agentos).
@@ -87,15 +88,15 @@ Local needs a running Docker Engine instead. agentOS also needs its platform sid
 
 `box.capabilities` is a `ReadonlySet` of these names:
 
-| Capability          | Means                                                  |
-| ------------------- | ------------------------------------------------------ |
-| `"pause"`           | `pause()` and `resume()` exist                         |
-| `"snapshot"`        | `snapshot()` exists and `createSandbox` accepts `from` |
-| `"snapshot-delete"` | `deleteSnapshot(provider, id)` works                   |
-| `"templates"`       | `buildTemplate(provider, spec)` works                  |
-| `"terminal"`        | `terminal()` exists                                    |
-| `"network-policy"`  | `network` accepts `"none"`, and maybe `{ allow }`      |
-| `"size"`            | `size` accepts presets, and maybe exact numbers        |
+| Capability          | Means                                                                   |
+| ------------------- | ----------------------------------------------------------------------- |
+| `"pause"`           | `pause()` and `resume()` exist                                          |
+| `"snapshot"`        | `snapshot()` exists and `createSandbox` accepts `from`                  |
+| `"snapshot-delete"` | `deleteSnapshot(provider, id)` works                                    |
+| `"templates"`       | `buildTemplate(provider, spec)` and `deleteTemplate(provider, id)` work |
+| `"terminal"`        | `terminal()` exists                                                     |
+| `"network-policy"`  | `network` accepts `"none"`, and maybe `{ allow }`                       |
+| `"size"`            | `size` accepts presets, and maybe exact numbers                         |
 
 A capability means the provider supports the feature in general. The matrix has the finer limits: for example, Local declares `"network-policy"` but only accepts `"none"`.
 
@@ -127,7 +128,7 @@ console.log([...box.capabilities]);
 
 This prints `[ "pause", "snapshot", "snapshot-delete", "templates", "terminal", "network-policy" ]`.
 
-A provider typed as plain `Provider` still compiles with `deleteSnapshot` and `buildTemplate`. They then throw `unsupported` before any request when the provider lacks the capability.
+A provider typed as plain `Provider` still compiles with `deleteSnapshot`, `buildTemplate`, and `deleteTemplate`. They then throw `unsupported` before any request when the provider lacks the capability.
 
 ## What fails, and when
 

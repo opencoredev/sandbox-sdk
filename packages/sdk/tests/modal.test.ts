@@ -4,6 +4,7 @@ import {
   connectSandbox,
   createSandbox,
   deleteSnapshot,
+  deleteTemplate,
   listSandboxes,
 } from "../src/index.js";
 import { createModalProvider, type ModalOptions } from "../src/providers/modal/provider.js";
@@ -370,6 +371,12 @@ describe("Modal adapter", { timeout: 30_000 }, () => {
     } finally {
       await box.destroy();
     }
+
+    expect(await deleteTemplate(provider(), template.id)).toBe(true);
+    expect(await deleteTemplate(provider(), template.id)).toBe(false);
+    await expect(createSandbox(provider(), { from: template.id })).rejects.toMatchObject({
+      code: "not_found",
+    });
 
     const slow = buildTemplate(provider(), { name: "t" }, { signal: AbortSignal.abort() });
     await expect(slow).rejects.toMatchObject({ code: "aborted" });

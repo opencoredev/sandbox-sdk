@@ -148,7 +148,7 @@ test("a union of concrete providers keeps each provider's capabilities", async (
 });
 
 test("provider-level capabilities, the E2B template spec and extensions are type-gated", async () => {
-  const { buildTemplate, deleteSnapshot } = await import("../src/index.js");
+  const { buildTemplate, deleteSnapshot, deleteTemplate } = await import("../src/index.js");
   const { e2b } = await import("../src/providers/e2b/index.js");
 
   // Compile-time checks. The function is type-checked but never called.
@@ -157,8 +157,11 @@ test("provider-level capabilities, the E2B template spec and extensions are type
     await deleteSnapshot(memory(), "snap");
     // @ts-expect-error memory has no templates capability
     await buildTemplate(memory(), { name: "t" });
+    // @ts-expect-error memory has no templates capability
+    await deleteTemplate(memory(), "tpl");
 
     await deleteSnapshot(e2b(), "snap");
+    await deleteTemplate(e2b(), "tpl");
     // E2B widens the portable spec with its own fields.
     await buildTemplate(e2b(), { name: "t", image: "node:22", startCommand: "npm start" });
     // @ts-expect-error the portable spec has no startCommand
@@ -168,6 +171,8 @@ test("provider-level capabilities, the E2B template spec and extensions are type
     const either = Math.random() > 0.5 ? e2b() : memory();
     // @ts-expect-error memory, one member of the union, has no snapshot-delete capability
     await deleteSnapshot(either, "snap");
+    // @ts-expect-error memory, one member of the union, has no templates capability
+    await deleteTemplate(either, "tpl");
 
     const box = await createSandbox(e2b());
     const samples: { cpuUsedPct: number }[] = await box.ext.e2b.metrics({ startMs: 0 });

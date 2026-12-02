@@ -12,7 +12,7 @@ Implement `Provider<Native, CapabilityLiterals>` from `src/provider.ts`. The cap
 - `native` returns the fully typed client. `close` detaches local transport resources; it must leave the remote sandbox running.
 - Optional native process hooks must keep their process alive when local resources detach. Core owns the durable records and log framing. A shell fallback requires Linux `sh`, `setsid`, `nohup`, `mkfifo`, GNU `sed -u`, and standard file utilities. File checkpoints require Git, and directory transfer requires tar.
 
-- Provider-level hooks: `deleteSnapshot(snapshotId)` (`"snapshot-delete"`, resolve `false` for a snapshot that is already gone) and `buildTemplate(spec, options)` (`"templates"`, honor `options.timeoutMs` as one deadline and name the remote build in timeout or abort errors). Widen `TemplateSpec` by typing the hook's `spec` parameter.
+- Provider-level hooks: `deleteSnapshot(snapshotId)` (`"snapshot-delete"`, resolve `false` for a snapshot that is already gone), `buildTemplate(spec, options)` (`"templates"`, honor `options.timeoutMs` as one deadline and name the remote build in timeout or abort errors; widen `TemplateSpec` by typing the hook's `spec` parameter), and `deleteTemplate(templateId)` (`"templates"`, resolve `false` for a template that is already gone).
 - `terminal(id, { cols, rows, cwd, env })` receives an absolute `cwd` and the handle's merged environment, and must honor both. Implement `wait()` only when the provider reports the shell's exit.
 - `files.watch(id, path, { recursive, signal, onEvent })` emits absolute-path events until `signal` aborts. Reject with `unsupported` to make the core poll.
 - `usage(id)` returns the newest metric sample under the shared `Usage` names.

@@ -1,11 +1,12 @@
-// Provider extensions (`box.ext`), the provider-level capabilities (`deleteSnapshot`, `buildTemplate`),
-// terminal wrapping, native file watching and usage metrics, against memory() and small stub providers.
+// Provider extensions (`box.ext`), the provider-level capabilities (`deleteSnapshot`, `buildTemplate`,
+// `deleteTemplate`), terminal wrapping, native file watching and usage metrics, against memory() and small stub providers.
 import { describe, expect, test } from "vitest";
 import {
   buildTemplate,
   connectSandbox,
   createSandbox,
   deleteSnapshot,
+  deleteTemplate,
   hasCapability,
   SandboxError,
 } from "../src/index.js";
@@ -230,7 +231,7 @@ describe("extensions", () => {
 });
 
 describe("provider-level capabilities", () => {
-  test("deleteSnapshot and buildTemplate refuse providers that lack the capability", async () => {
+  test("deleteSnapshot, buildTemplate, and deleteTemplate refuse providers that lack the capability", async () => {
     const provider = runtime(memory());
 
     await expect(deleteSnapshot(provider, "snap")).rejects.toMatchObject({
@@ -239,6 +240,10 @@ describe("provider-level capabilities", () => {
     });
     await expect(buildTemplate(provider, { name: "t" })).rejects.toMatchObject({
       code: "unsupported",
+    });
+    await expect(deleteTemplate(provider, "tpl")).rejects.toMatchObject({
+      code: "unsupported",
+      provider: "memory",
     });
   });
 
@@ -252,18 +257,20 @@ describe("provider-level capabilities", () => {
     await expect(buildTemplate(provider, { name: "t" })).rejects.toMatchObject({
       code: "provider",
     });
+    await expect(deleteTemplate(provider, "tpl")).rejects.toMatchObject({ code: "provider" });
     await expect(createSandbox(provider)).rejects.toMatchObject({ code: "provider" });
   });
 
   test("calls reach the hooks with validated input, and errors are redacted", async () => {
     const calls: { spec: TemplateSpec; options: TemplateBuildOptions }[] = [];
-    const deleted: string[] = [];
+    const deletedSnapshots: string[] = [];
+    const deletedTemplates: string[] = [];
 
     const provider: Provider<unknown, "templates" | "snapshot-delete"> = {
       ...memory(),
       capabilities: new Set(["templates", "snapshot-delete"]),
       async deleteSnapshot(id) {
-        deleted.push(id);
+        deletedSnapshots.push(id);
 
         return id === "known";
       },
@@ -273,12 +280,22 @@ describe("provider-level capabilities", () => {
 
         return { id: `tpl-${spec.name}`, name: spec.name, buildId: "b1" };
       },
+      async deleteTemplate(id) {
+        deletedTemplates.push(id);
+
+        return id === "tpl-known";
+      },
     };
 
     expect(await deleteSnapshot(provider, "known")).toBe(true);
     expect(await deleteSnapshot(provider, "gone")).toBe(false);
-    expect(deleted).toEqual(["known", "gone"]);
+    expect(deletedSnapshots).toEqual(["known", "gone"]);
     await expect(deleteSnapshot(provider, "")).rejects.toMatchObject({ code: "invalid_argument" });
+
+    expect(await deleteTemplate(provider, "tpl-known")).toBe(true);
+    expect(await deleteTemplate(provider, "tpl-gone")).toBe(false);
+    expect(deletedTemplates).toEqual(["tpl-known", "tpl-gone"]);
+    await expect(deleteTemplate(provider, "")).rejects.toMatchObject({ code: "invalid_argument" });
 
     const logs: string[] = [];
 

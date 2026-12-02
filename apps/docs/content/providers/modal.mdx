@@ -59,22 +59,22 @@ console.log(result.stdout);
 
 ## What it supports
 
-| Feature                        | Support | Notes                                                           |
-| ------------------------------ | ------- | --------------------------------------------------------------- |
-| Commands and streaming         | Yes     | Live output                                                     |
-| Files                          | Yes     | Modal's filesystem API                                          |
-| Background processes           | Yes     |                                                                 |
-| Preview URLs                   | Yes     | Public `https://` tunnels; declare ports at creation            |
-| Pause and resume               | No      | Modal sandboxes can't stop and run again                        |
-| Snapshots                      | Partial | File system only, as an image; with `expiresInMs`               |
-| Snapshot deletion              | Yes     | `deleteSnapshot()`                                              |
-| Templates                      | Yes     | `buildTemplate()` builds a Modal image                          |
-| Machine size                   | Partial | Presets or exact CPU and memory; no disk setting                |
-| Network policy                 | Yes     | `"none"`, or an allow list of domains, wildcards, IPs and CIDRs |
-| Hard lifetime (`timeoutMs`)    | Yes     | Whole seconds, up to 24 hours                                   |
-| Idle timeout (`idleTimeoutMs`) | Yes     | Whole seconds                                                   |
-| Keys                           | Exact   | Sandbox name is a hash of the key                               |
-| Terminal                       | No      |                                                                 |
+| Feature                        | Support | Notes                                                                 |
+| ------------------------------ | ------- | --------------------------------------------------------------------- |
+| Commands and streaming         | Yes     | Live output                                                           |
+| Files                          | Yes     | Modal's filesystem API                                                |
+| Background processes           | Yes     |                                                                       |
+| Preview URLs                   | Yes     | Public `https://` tunnels; declare ports at creation                  |
+| Pause and resume               | No      | Modal sandboxes can't stop and run again                              |
+| Snapshots                      | Partial | File system only, as an image; with `expiresInMs`                     |
+| Snapshot deletion              | Yes     | `deleteSnapshot()`                                                    |
+| Templates                      | Yes     | `buildTemplate()` builds a Modal image; `deleteTemplate()` removes it |
+| Machine size                   | Partial | Presets or exact CPU and memory; no disk setting                      |
+| Network policy                 | Yes     | `"none"`, or an allow list of domains, wildcards, IPs and CIDRs       |
+| Hard lifetime (`timeoutMs`)    | Yes     | Whole seconds, up to 24 hours                                         |
+| Idle timeout (`idleTimeoutMs`) | Yes     | Whole seconds                                                         |
+| Keys                           | Exact   | Sandbox name is a hash of the key                                     |
+| Terminal                       | No      |                                                                       |
 
 ## Run commands
 
@@ -112,7 +112,12 @@ console.log(preview.url);
 `snapshot()` saves the sandbox's file system as a Modal image and returns its ID. Running processes are not kept: a sandbox created `from` the snapshot marks restored process records failed with exit code 137. Restart them by name. Modal keeps a snapshot for 30 days by default; `expiresInMs: 0` keeps it until you delete it.
 
 ```ts
-import { buildTemplate, createSandbox, deleteSnapshot } from "@opencoredev/sandbox-sdk";
+import {
+  buildTemplate,
+  createSandbox,
+  deleteSnapshot,
+  deleteTemplate,
+} from "@opencoredev/sandbox-sdk";
 import { modal } from "@opencoredev/sandbox-sdk/modal";
 
 const provider = modal();
@@ -128,9 +133,10 @@ const template = await buildTemplate(provider, {
   run: ["pip install --no-cache-dir requests"],
 });
 await using fromTemplate = await createSandbox(provider, { from: template.id });
+await deleteTemplate(provider, template.id);
 ```
 
-`buildTemplate()` turns `run` steps into Dockerfile `RUN` layers on `image` (default: the factory's `image`) and waits for Modal to build them. `env` applies to the build steps only. Modal caches built layers, so building the same steps again takes seconds. A template has no size; pass `size` to `createSandbox` instead, or `buildTemplate()` fails with `unsupported`. `timeoutMs` and `signal` stop the wait, though Modal may finish the image anyway, and Modal's JavaScript SDK reports no build logs, so `onLog` is never called. Snapshots and templates are both images, so `deleteSnapshot()` deletes either.
+`buildTemplate()` turns `run` steps into Dockerfile `RUN` layers on `image` (default: the factory's `image`) and waits for Modal to build them. `env` applies to the build steps only. Modal caches built layers, so building the same steps again takes seconds. A template has no size; pass `size` to `createSandbox` instead, or `buildTemplate()` fails with `unsupported`. `timeoutMs` and `signal` stop the wait, though Modal may finish the image anyway, and Modal's JavaScript SDK reports no build logs, so `onLog` is never called. Delete a built template with `deleteTemplate()`, which resolves `false` when the image is already gone.
 
 ## Size, network, region, and lifetime
 

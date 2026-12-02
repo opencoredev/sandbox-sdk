@@ -92,7 +92,7 @@ const capabilityMethods = [
   ["snapshot", ["snapshot"]],
   ["terminal", ["terminal"]],
   ["snapshot-delete", ["deleteSnapshot"]],
-  ["templates", ["buildTemplate"]],
+  ["templates", ["buildTemplate", "deleteTemplate"]],
 ] as const satisfies readonly (readonly [Capability, readonly (keyof Provider)[]])[];
 
 function isCallable<T>(value: T): value is NonNullable<T> {
@@ -534,6 +534,25 @@ export async function buildTemplate<P extends Provider>(
       invalid("Timeouts must be positive milliseconds");
 
     return await build.call(provider, portable, options);
+  } catch (error) {
+    throw new Redactor().error(error, provider.name);
+  }
+}
+
+/**
+ * Delete a template by the ID `buildTemplate()` returned. Resolves `true` when it was deleted and
+ * `false` when it was already gone. Needs a provider with the `"templates"` capability.
+ */
+export async function deleteTemplate<P extends Provider>(
+  provider: P & Requires<P, "templates">,
+  templateId: string,
+): Promise<boolean> {
+  try {
+    const remove = hook(provider, "templates", "Template deletion", provider.deleteTemplate);
+
+    if (!templateId) invalid("templateId cannot be empty");
+
+    return await remove.call(provider, templateId);
   } catch (error) {
     throw new Redactor().error(error, provider.name);
   }

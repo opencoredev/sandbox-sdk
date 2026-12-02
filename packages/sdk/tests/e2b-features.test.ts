@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import type { ServerResponse } from "node:http";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "vitest";
-import { buildTemplate, connectSandbox, deleteSnapshot } from "../src/index.js";
+import { buildTemplate, connectSandbox, deleteSnapshot, deleteTemplate } from "../src/index.js";
 import type { FileEvent } from "../src/provider.js";
 import type { JsonObject, JsonValue } from "../src/shared/json.js";
 import { createHttpClient } from "../src/http.js";
@@ -172,6 +172,29 @@ describe("snapshots and templates", () => {
     expect(server.calls("DELETE /templates/{id}").map((request) => request.url)).toEqual([
       "/templates/snap-1",
       "/templates/snap-1",
+    ]);
+    expect(server.requests[0]?.headers["x-api-key"]).toBe(key);
+  });
+
+  test("deleteTemplate deletes a template, reports a missing one as false, and surfaces other errors", async () => {
+    server.on(
+      "DELETE /templates/{id}",
+      { status: 204 },
+      { status: 404, json: { code: 404 } },
+      { status: 500, json: { code: 500, message: "boom" } },
+    );
+    const provider = e2b({ apiKey: key });
+
+    expect(await deleteTemplate(provider, "tpl-1")).toBe(true);
+    expect(await deleteTemplate(provider, "tpl-1")).toBe(false);
+    await expect(deleteTemplate(provider, "tpl-1")).rejects.toMatchObject({
+      code: "unavailable",
+      provider: "e2b",
+    });
+    expect(server.calls("DELETE /templates/{id}").map((request) => request.url)).toEqual([
+      "/templates/tpl-1",
+      "/templates/tpl-1",
+      "/templates/tpl-1",
     ]);
     expect(server.requests[0]?.headers["x-api-key"]).toBe(key);
   });
