@@ -207,4 +207,57 @@ describe("client-level onEvent lifecycle telemetry", () => {
     const fileErr = events.find((event) => event.type === "sandbox.file");
     expect(fileErr?.errorCode).toBe("file_not_found");
   });
+
+  test("emits sandbox.run only after activity cleanup completes and supports >32-bit timeoutMs", async () => {
+    const base = memory();
+    let releaseCleanup!: () => void;
+    let cleanupFinished = false;
+
+    const cleanupGate = new Promise<void>((resolve) => {
+      releaseCleanup = () => {
+        cleanupFinished = true;
+        resolve();
+      };
+    });
+
+    const gated: Provider = {
+      ...base,
+      inlineActivity: false,
+      procActivity: false,
+      files: {
+        ...base.files,
+        remove: async (id, path, opts) => {
+          if (path.startsWith("/tmp/.sandbox-sdk/runs/")) {
+            await cleanupGate;
+          }
+
+          return base.files.remove(id, path, opts);
+        },
+      },
+    };
+
+    let eventSawCleanupDone: boolean | undefined;
+
+    await using box = await createSandbox(gated, {
+      onEvent: (event) => {
+        if (event.type === "sandbox.run") eventSawCleanupDone = cleanupFinished;
+      },
+    });
+
+    // Trigger non-completed exit (>=128 or timeout) so finally runs awaited marker cleanup.
+    const pendingRun = box.run("sleep 5", { timeoutMs: 20 });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    // Cleanup is still gated; sandbox.run must NOT have fired yet (#13).
+    expect(eventSawCleanupDone).toBeUndefined();
+    releaseCleanup();
+    await pendingRun;
+    expect(eventSawCleanupDone).toBe(true);
+
+    // timeoutMs > 2_147_483_647 (32-bit signed max) must not collapse to 1ms (#19).
+    await using fastBox = await createSandbox(memory());
+    const longRes = await fastBox.run("echo still-works", { timeoutMs: 2_147_483_648 });
+    expect(longRes.ok).toBe(true);
+    expect(longRes.timedOut).toBe(false);
+    expect(longRes.stdout).toBe("still-works\n");
+  });
 });

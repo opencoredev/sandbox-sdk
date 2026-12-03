@@ -68,6 +68,7 @@ export type {
   SandboxEvent,
   SandboxEventBase,
   SandboxEventListener,
+  SandboxFileEvent,
   FileOperation,
 } from "./events.js";
 

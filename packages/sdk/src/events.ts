@@ -36,6 +36,13 @@ export interface SandboxEventBase {
   readonly errorCode?: ErrorCode;
 }
 
+/** Lifecycle event emitted for file operations on `box.files`. */
+export type SandboxFileEvent = SandboxEventBase & {
+  readonly type: "sandbox.file";
+  readonly operation: FileOperation;
+  readonly path?: string;
+};
+
 /**
  * Structured client-level lifecycle event delivered to `onEvent`.
  * Every string field is scrubbed of registered secrets and credential-shaped values.
@@ -69,11 +76,7 @@ export type SandboxEvent =
       readonly command: string;
       readonly ready?: boolean;
     })
-  | (SandboxEventBase & {
-      readonly type: "sandbox.file";
-      readonly operation: FileOperation;
-      readonly path?: string;
-    })
+  | SandboxFileEvent
   | (SandboxEventBase & {
       readonly type: "sandbox.preview";
       readonly port: number;

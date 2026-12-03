@@ -282,6 +282,36 @@ export class OutputBus {
   }
 }
 
+// Node's setTimeout overflows 32-bit signed ms (> 2_147_483_647) to 1ms; chain hops safely.
+const maxTimerMs = 2_147_483_647;
+
+function armTimeout(ms: number, onTimeout: () => void): () => void {
+  const deadline = Date.now() + ms;
+  let cancelled = false;
+  let handle: ReturnType<typeof setTimeout> | undefined;
+
+  const schedule = () => {
+    if (cancelled) return;
+    const remaining = deadline - Date.now();
+
+    if (remaining <= 0) {
+      onTimeout();
+
+      return;
+    }
+
+    handle = setTimeout(schedule, Math.min(remaining, maxTimerMs));
+  };
+
+  schedule();
+
+  return () => {
+    cancelled = true;
+
+    if (handle !== undefined) clearTimeout(handle);
+  };
+}
+
 export interface RunObservation {
   readonly command: string;
   readonly cwd: string;
@@ -337,7 +367,7 @@ export function makeRun(
         };
 
         options.signal?.addEventListener("abort", abort, { once: true });
-        const timer = setTimeout(abort, timeoutMs);
+        const cancelTimer = armTimeout(timeoutMs, abort);
         const activePath = `/tmp/.sandbox-sdk/runs/${crypto.randomUUID()}`;
         let completed = false;
         const finish = trackRun(provider.name, id);
@@ -355,6 +385,8 @@ export function makeRun(
           (chunk.stream === "stdout" ? stdout : stderr).add(chunk.text);
           interleaved.push(chunk);
         });
+
+        let outcome: RunResult;
 
         try {
           if (timedOut) controller.abort();
@@ -394,7 +426,7 @@ export function makeRun(
           interleaved.flush();
           count(stdout.total + stderr.total);
 
-          const outcome: RunResult = {
+          outcome = {
             ok: !timedOut && result.exitCode === 0,
             exitCode: timedOut ? null : result.exitCode,
             stdout: stdout.text(),
@@ -408,18 +440,9 @@ export function makeRun(
               filter.truncated ||
               interleaved.truncated,
             timedOut,
-            cwd,
+            cwd: redactor.text(cwd),
             command: redactor.text(command),
           };
-
-          onFinish?.({
-            command: outcome.command,
-            cwd,
-            durationMs: outcome.durationMs,
-            result: outcome,
-          });
-
-          return outcome;
         } catch (error) {
           filter.flush();
           interleaved.flush();
@@ -427,7 +450,7 @@ export function makeRun(
           bus.fail(mapped);
           throw mapped;
         } finally {
-          clearTimeout(timer);
+          cancelTimer();
           options.signal?.removeEventListener("abort", abort);
 
           // Backup for the guest's own EXIT trap, which a kill can skip. The run's result stands.
@@ -438,11 +461,21 @@ export function makeRun(
           finish();
           bus.end();
         }
+
+        // Emit completion only after cleanup and stream teardown have finished.
+        onFinish?.({
+          command: outcome.command,
+          cwd: outcome.cwd,
+          durationMs: outcome.durationMs,
+          result: outcome,
+        });
+
+        return outcome;
       } catch (error) {
         const mapped = redactor.error(error, provider.name, id);
         onFinish?.({
           command: redactor.text(command),
-          cwd,
+          cwd: redactor.text(cwd),
           durationMs: Date.now() - started,
           error: mapped,
         });

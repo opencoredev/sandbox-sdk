@@ -325,13 +325,20 @@ function derivedForms(secret: string): string[] {
       // Total: ignore any unserializable edge case.
     }
 
-    // URL percent-encoding and application/x-www-form-urlencoded (`+` for spaces).
+    // URL percent-encoding and WHATWG application/x-www-form-urlencoded (`~`, `(`, `)`, `'`, `!`, `*`, space -> `+`).
     try {
       const encoded = encodeURIComponent(base);
       addForm(encoded);
       addForm(encoded.replaceAll("%20", "+"));
     } catch {
       // Lone UTF-16 surrogates throw URIError in encodeURIComponent; skip safely.
+    }
+
+    try {
+      const formEncoded = new URLSearchParams([["k", base]]).toString().slice(2);
+      addForm(formEncoded);
+    } catch {
+      // Ignore any unserializable edge case.
     }
 
     // CRLF line-ending normalization.
@@ -836,6 +843,33 @@ export class Redactor {
       text: redactedMarker,
       segments: [{ text: redactedMarker, redacted: true, start: 0, end: value.length }],
     };
+  }
+  /**
+   * Redact `core` while considering surrounding `prefix` and `suffix` context so secrets
+   * split across page or line boundaries cannot leak unredacted fragments.
+   */
+  redactWindow(prefix: string, core: string, suffix: string): string {
+    if (!core || this.values.size === 0) return core;
+
+    if (!prefix && !suffix) return this.text(core);
+    const coreStart = prefix.length;
+    const coreEnd = coreStart + core.length;
+    const { segments } = this.redactSegments(prefix + core + suffix);
+    let out = "";
+
+    for (const seg of segments) {
+      if (seg.end <= coreStart || seg.start >= coreEnd) continue;
+
+      if (seg.redacted) {
+        out += redactedMarker;
+      } else {
+        const from = Math.max(seg.start, coreStart) - seg.start;
+        const to = Math.min(seg.end, coreEnd) - seg.start;
+        out += seg.text.slice(from, to);
+      }
+    }
+
+    return out;
   }
   hasMatch(value: string): boolean {
     if (this.values.size === 0 || !value) return false;

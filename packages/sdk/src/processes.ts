@@ -421,19 +421,47 @@ export function makeProcesses(
       }
 
       const after = Math.max(base, requested ?? base);
+      const relOffset = Math.max(0, after - base - start);
 
       const decoded = decodePage(
         bytes,
-        Math.max(0, after - base - start),
+        relOffset,
         budget,
         base + start,
         start + bytes.length < size,
       );
 
       const offset = base + start + decoded.offset;
+      const contextWindow = Math.min(16_384, Math.max(256, redactor.maxLength));
+
+      // Decode bounded lookbehind and lookahead from the already-fetched buffer so secrets
+      // spanning page or line boundaries are still scrubbed without advancing nextCursor.
+      const beforeText =
+        relOffset > 0
+          ? decodePage(bytes.subarray(0, relOffset), 0, relOffset, base + start, false)
+              .events.map((event) => event.text)
+              .join("")
+              .slice(-contextWindow)
+          : "";
+
+      const afterText =
+        decoded.offset < bytes.length
+          ? decodePage(
+              bytes,
+              decoded.offset,
+              contextWindow,
+              base + start,
+              start + bytes.length < size,
+            )
+              .events.map((event) => event.text)
+              .join("")
+              .slice(0, contextWindow)
+          : "";
 
       return {
         events: decoded.events,
+        beforeText,
+        afterText,
         nextCursor: String(offset),
         truncated: (requested ?? base) < base || offset < base + size,
       };
@@ -453,9 +481,10 @@ export function makeProcesses(
       logs: (options = {}) =>
         safe(async () => {
           const page = await readEvents(options);
+          const pageText = page.events.map((event) => event.text).join("");
 
           return {
-            text: redactor.text(page.events.map((event) => event.text).join("")),
+            text: redactor.redactWindow(page.beforeText, pageText, page.afterText),
             nextCursor: page.nextCursor,
             truncated: page.truncated,
           };
@@ -464,9 +493,17 @@ export function makeProcesses(
         const position = parseLineCursor(options.after);
         let cursor = position.offset;
         const pending = position.pending;
+        const recent = { stdout: "", stderr: "" };
+        const contextWindow = Math.min(16_384, Math.max(256, redactor.maxLength));
 
-        const clampPending = (value: string) => {
-          const scrubbed = redactor.text(value);
+        const remember = (stream: "stdout" | "stderr", raw: string) => {
+          const next = recent[stream] + raw;
+          recent[stream] =
+            next.length > contextWindow ? next.slice(next.length - contextWindow) : next;
+        };
+
+        const clampPending = (stream: "stdout" | "stderr", value: string) => {
+          const scrubbed = redactor.redactWindow(recent[stream], value, "");
 
           if (Buffer.byteLength(scrubbed) <= 65_536) return scrubbed;
           const tail = Buffer.from(scrubbed).subarray(-65_510);
@@ -481,23 +518,46 @@ export function makeProcesses(
           JSON.stringify({
             v: 1,
             offset,
-            stdout: clampPending(pending.stdout),
-            stderr: clampPending(pending.stderr),
+            stdout: clampPending("stdout", pending.stdout),
+            stderr: clampPending("stderr", pending.stderr),
           });
 
         do {
           const page = await safe(() => readEvents({ after: cursor, maxBytes: 1_048_576 }));
           cursor = page.nextCursor;
 
-          for (const event of page.events) {
+          if (!recent.stdout && !recent.stderr && page.beforeText) {
+            remember("stdout", page.beforeText);
+            remember("stderr", page.beforeText);
+          }
+
+          for (let index = 0; index < page.events.length; index++) {
+            const event = page.events[index];
+
+            if (!event) continue;
             pending[event.stream] += event.text;
 
             if (Buffer.byteLength(pending[event.stream]) > 65_536) {
-              pending[event.stream] = clampPending(pending[event.stream]);
+              pending[event.stream] = clampPending(event.stream, pending[event.stream]);
             }
 
             if (pending[event.stream].endsWith("\n")) {
-              const text = redactor.text(pending[event.stream].slice(0, -1));
+              const rawLine = pending[event.stream].slice(0, -1);
+              let lookahead = "\n";
+
+              for (let nextIndex = index + 1; nextIndex < page.events.length; nextIndex++) {
+                const nextEvent = page.events[nextIndex];
+
+                if (nextEvent?.stream !== event.stream) continue;
+                lookahead += nextEvent.text;
+
+                if (lookahead.length >= contextWindow) break;
+              }
+
+              if (lookahead.length < contextWindow && page.afterText)
+                lookahead += page.afterText.slice(0, contextWindow - lookahead.length);
+              const text = redactor.redactWindow(recent[event.stream], rawLine, lookahead);
+              remember(event.stream, pending[event.stream]);
               pending[event.stream] = "";
               yield { text, stream: event.stream, cursor: checkpoint(event.cursor) };
             }
@@ -506,7 +566,8 @@ export function makeProcesses(
           if (!page.truncated && status !== "running" && status !== "starting") {
             for (const stream of ["stdout", "stderr"] satisfies ("stdout" | "stderr")[])
               if (pending[stream]) {
-                const text = redactor.text(pending[stream]);
+                const text = redactor.redactWindow(recent[stream], pending[stream], page.afterText);
+                remember(stream, pending[stream]);
                 pending[stream] = "";
                 yield { text, stream, cursor: checkpoint(cursor) };
               }

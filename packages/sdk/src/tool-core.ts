@@ -731,13 +731,17 @@ export function createToolRuntime(
 
         function notify(event: ToolEvent) {
           try {
-            options.onEvent?.(event);
+            void Promise.resolve(options.onEvent?.(event)).catch(() => {
+              eventFailed = true;
+            });
           } catch {
             eventFailed = true;
           }
 
           try {
-            emit?.(event);
+            void Promise.resolve(emit?.(event)).catch(() => {
+              eventFailed = true;
+            });
           } catch {
             eventFailed = true;
           }

@@ -118,4 +118,57 @@ describe("Redactor derived printed forms", () => {
     const run = await box.run(`echo ${encodeURIComponent(token)}`);
     expect(run.stdout).toBe("[REDACTED]\n");
   });
+
+  test("redacts WHATWG URLSearchParams form-encoded values including ~ ( ) ! * '", () => {
+    const special = "sk_live_~(!)*' test_987654";
+    const redactor = new Redactor();
+    redactor.add([special]);
+
+    const formValue = new URLSearchParams([["token", special]]).toString();
+    expect(formValue).toContain("%7E");
+    expect(formValue).toContain("%28");
+    const out = redactor.text(`body: ${formValue}`);
+    expect(out).toBe("body: token=[REDACTED]");
+  });
+
+  test("redacts derived encoded secrets across background process log page and line boundaries", async () => {
+    const token = "ghp_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+    const b64 = Buffer.from(token, "utf8").toString("base64").replace(/=+$/, "");
+    const wrapped = `${b64.slice(0, 64)}\n${b64.slice(64)}`;
+    const hex = Buffer.from(token, "utf8").toString("hex");
+
+    await using box = await createSandbox(memory(), { secrets: { TOKEN: token } });
+
+    // 1. Paged logs() with tiny maxBytes splitting right across the middle of the hex secret (#10).
+    const procHex = await box.start(`echo "prefix_${hex}_suffix"`, { name: "hex-proc" });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    let combined = "";
+    let cursor: string | undefined;
+
+    for (let i = 0; i < 30; i++) {
+      const page = await procHex.logs({ after: cursor, maxBytes: 18 });
+      combined += page.text;
+      cursor = page.nextCursor;
+
+      if (!page.truncated) break;
+    }
+
+    expect(combined).toContain("[REDACTED]");
+    expect(combined).not.toContain(hex.slice(0, 16));
+    expect(combined).not.toContain(hex.slice(-16));
+
+    // 2. lines() reading a 64-column wrapped base64 secret split across two lines (#10).
+    const procWrap = await box.start(`printf '%s\\n' "${wrapped}"`, { name: "wrap-proc" });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    const lines: string[] = [];
+
+    for await (const line of procWrap.lines()) lines.push(line.text);
+    const joined = lines.join("\n");
+    expect(joined).toContain("[REDACTED]");
+    expect(joined).not.toContain(b64.slice(0, 24));
+    expect(joined).not.toContain(b64.slice(64));
+  });
 });

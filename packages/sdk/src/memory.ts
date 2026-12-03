@@ -386,7 +386,24 @@ export function memory(options: MemoryOptions = {}): Provider<MemoryNative, "net
     input.signal?.addEventListener("abort", abort, { once: true });
 
     if (input.signal?.aborted) abort();
-    const timer = setTimeout(abort, input.timeoutMs);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let timerCancelled = false;
+    const deadline = Date.now() + input.timeoutMs;
+
+    const arm = () => {
+      if (timerCancelled) return;
+      const remaining = deadline - Date.now();
+
+      if (remaining <= 0) {
+        abort();
+
+        return;
+      }
+
+      timer = setTimeout(arm, Math.min(remaining, 2_147_483_647));
+    };
+
+    arm();
     let cwd = input.cwd;
     const env = { ...m.env, ...input.env };
     let exitCode = 0;
@@ -595,6 +612,7 @@ export function memory(options: MemoryOptions = {}): Provider<MemoryNative, "net
       }
 
       m.active.delete(controller);
+      timerCancelled = true;
       clearTimeout(timer);
       input.signal?.removeEventListener("abort", abort);
     }
