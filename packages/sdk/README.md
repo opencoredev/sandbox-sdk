@@ -10,7 +10,7 @@ One TypeScript API for running code in a sandbox. The same `createSandbox`, `run
 npm install @opencoredev/sandbox-sdk
 ```
 
-That is the whole install for E2B, Daytona, Freestyle, Superserve, Instabox, Maritime, Styne, Buddy, Agent 37, Boat, and Sandboxer, which call the provider's HTTP API directly. Vercel, Modal, Baseten, Microsandbox, Upstash Box, Railway, Luxor, boxd, and agentOS also need the provider's package, for example `npm install @vercel/sandbox`. The [peer packages table](https://sandbox-sdk.app/docs/reference/capabilities#peer-packages) lists every one. Those packages are optional peers, so you only download the ones you need. The core has no runtime dependencies.
+That is the whole install for E2B, Daytona, Freestyle, Superserve, Instabox, Maritime, Styne, Buddy, Agent 37, Boat, and Sandboxer, which call the provider's HTTP API directly. Vercel, Modal, Baseten, Beam, Archil, Microsandbox, Upstash Box, Railway, Luxor, boxd, and agentOS also need the provider's package, for example `npm install @vercel/sandbox`. The [peer packages table](https://sandbox-sdk.app/docs/reference/capabilities#peer-packages) lists every one. Those packages are optional peers, so you only download the ones you need. The core has no runtime dependencies.
 
 Requires Node.js 22+ or Bun 1.3+, ESM only. In a Node.js project, set `"type": "module"` in `package.json` or use `.mts` / `.mjs` extensions; under CommonJS defaults, `npx tsx hello.ts` fails with `Top-level await is currently not supported with the "cjs" output format`. The examples use `await using`, which runs natively on Node.js 24 and Bun. On Node.js 22, compile with TypeScript (target ES2022 or lower) or call `box.destroy()` yourself.
 

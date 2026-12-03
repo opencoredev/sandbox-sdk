@@ -206,6 +206,7 @@ export function createSandboxMcpServer(
     annotations: serializeAnnotations(entry.annotations),
   }));
 
+  let initialized = false;
   let negotiatedVersion: McpProtocolVersion = supportedProtocolVersions[0];
 
   async function dispatch(
@@ -217,6 +218,12 @@ export function createSandboxMcpServer(
   > {
     switch (method) {
       case "initialize": {
+        if (initialized)
+          return {
+            code: jsonRpcErrorCodes.invalidRequest,
+            message: "Server is already initialized",
+          };
+
         const requested = params.protocolVersion;
         const capabilities = params.capabilities;
         const clientInfo = params.clientInfo;
@@ -247,6 +254,7 @@ export function createSandboxMcpServer(
         negotiatedVersion = isSupportedProtocolVersion(requested)
           ? requested
           : supportedProtocolVersions[0];
+        initialized = true;
 
         return {
           result: {
@@ -265,9 +273,21 @@ export function createSandboxMcpServer(
         return { result: {} };
 
       case "tools/list":
+        if (!initialized)
+          return {
+            code: jsonRpcErrorCodes.invalidRequest,
+            message: "Server not initialized; send initialize first",
+          };
+
         return { result: { tools: listedTools } };
 
       case "tools/call": {
+        if (!initialized)
+          return {
+            code: jsonRpcErrorCodes.invalidRequest,
+            message: "Server not initialized; send initialize first",
+          };
+
         const toolName = params.name;
         const rawArgs = params.arguments;
 

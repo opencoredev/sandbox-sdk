@@ -75,6 +75,29 @@ sandbox-sdk list --provider e2b --label app=builder
 sandbox-sdk exec --provider e2b sbx_12345 "ls -la"
 ```
 
+## Options by command
+
+| Option                        | Commands                                     | Default / behavior                                                                                                                                   |
+| ----------------------------- | -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--provider <name>`           | `doctor`, `run`, `exec`, `list`, `mcp`       | Provider name; falls back to `SANDBOX_PROVIDER` for `run`, `exec`, `list`, and `mcp` (`doctor` inspects all providers unless `--provider` is passed) |
+| `--json`                      | `doctor`, `providers`, `run`, `exec`, `list` | Print redacted machine-readable JSON                                                                                                                 |
+| `--configured`                | `providers`                                  | Show only providers whose credentials are configured                                                                                                 |
+| `--label KEY=VALUE`           | `list`                                       | Filter sandboxes by label (repeatable)                                                                                                               |
+| `--key <key>`                 | `run`, `mcp`                                 | Get-or-create keyed sandbox (leaves sandbox running on exit)                                                                                         |
+| `--keep`                      | `run`                                        | Call `close()` instead of `destroy()` on exit                                                                                                        |
+| `--network all\|none`         | `run`                                        | Sandbox network policy (`all` by default)                                                                                                            |
+| `--size small\|medium\|large` | `run`                                        | Machine size preset                                                                                                                                  |
+| `--cwd <dir>`                 | `run`, `exec`                                | Working directory inside the sandbox (`/workspace` by default)                                                                                       |
+| `--env KEY=VALUE`             | `run`, `exec`                                | Environment variable passed to the sandbox or command (repeatable)                                                                                   |
+| `--timeout-ms <ms>`           | `run`, `exec`, `mcp`                         | Positive integer command timeout in milliseconds                                                                                                     |
+| `--secret-env NAME`           | `run`, `exec`, `mcp`                         | Read secret from host env `NAME` and redact everywhere (repeatable; raw `--secret` is rejected)                                                      |
+| `--id <sandbox-id>`           | `mcp`                                        | Attach to an existing sandbox instead of creating one (mutually exclusive with `--key`)                                                              |
+| `--root <dir>`                | `mcp`                                        | Root directory for file tools (`/workspace` by default)                                                                                              |
+| `--allow <t1,t2>`             | `mcp`                                        | Comma-separated allowlist of MCP tool names                                                                                                          |
+| `--deny <t1,t2>`              | `mcp`                                        | Comma-separated denylist of MCP tool names                                                                                                           |
+| `-v, --version`               | global                                       | Print the package version                                                                                                                            |
+| `-h, --help`                  | global or per command                        | Print top-level or command-specific help                                                                                                             |
+
 ## Exit codes
 
 | Exit code | Meaning                                                                                     |

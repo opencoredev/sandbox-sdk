@@ -515,6 +515,75 @@ function formatRedactedJson(payload: JsonValue, scrub: (text: string) => string)
 }
 
 /** Run the `sandbox-sdk` CLI with injected I/O. Returns exit code (0 ok, 1/exitCode failure, 2 usage). */
+async function writeChunkWithBackpressure(
+  write: (text: string) => boolean | void | Promise<boolean | void>,
+  text: string,
+  signal: AbortSignal | undefined,
+): Promise<boolean> {
+  if (signal?.aborted) return false;
+
+  let outcome: boolean | void | Promise<boolean | void>;
+
+  try {
+    outcome = write(text);
+  } catch {
+    return false;
+  }
+
+  if (!(outcome instanceof Promise)) return outcome !== false && !signal?.aborted;
+
+  if (!signal) {
+    try {
+      const result = await outcome;
+
+      return result !== false;
+    } catch {
+      return false;
+    }
+  }
+
+  let onAbort: (() => void) | undefined;
+
+  const aborted = new Promise<"aborted">((resolve) => {
+    onAbort = () => resolve("aborted");
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+
+  try {
+    const settled = await Promise.race([
+      outcome.then(
+        (result) => (result === false ? ("closed" as const) : ("ok" as const)),
+        () => "error" as const,
+      ),
+      aborted,
+    ]);
+
+    return settled === "ok" && !signal.aborted;
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
+function linkRunSignal(signal: AbortSignal | undefined) {
+  const controller = new AbortController();
+
+  if (!signal) return { controller, dispose: () => {} };
+
+  if (signal.aborted) {
+    controller.abort();
+
+    return { controller, dispose: () => {} };
+  }
+
+  const onAbort = () => controller.abort();
+  signal.addEventListener("abort", onAbort, { once: true });
+
+  return {
+    controller,
+    dispose: () => signal.removeEventListener("abort", onAbort),
+  };
+}
+
 export async function runCli(argv: readonly string[], io: CliIo): Promise<number> {
   const redactor = new Redactor();
 
@@ -687,18 +756,24 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
         }
 
         if (boxes.length === 0) {
-          io.stdout(`No sandboxes on ${provider.name}.\n`);
+          io.stdout(`No sandboxes on ${scrubHost(provider.name)}.\n`);
 
           return 0;
         }
 
-        const idW = Math.max(2, ...boxes.map((box) => box.id.length));
-        const stateW = Math.max(5, ...boxes.map((box) => box.state.length));
+        const safeRows = boxes.map((box) => ({
+          id: scrubHost(box.id),
+          state: scrubHost(box.state),
+          key: box.key !== undefined ? scrubHost(box.key) : "-",
+        }));
+
+        const idW = Math.max(2, ...safeRows.map((row) => row.id.length));
+        const stateW = Math.max(5, ...safeRows.map((row) => row.state.length));
 
         const lines = [
           `${"ID".padEnd(idW)}  ${"STATE".padEnd(stateW)}  KEY`,
-          ...boxes.map(
-            (box) => `${box.id.padEnd(idW)}  ${box.state.padEnd(stateW)}  ${box.key ?? "-"}`,
+          ...safeRows.map(
+            (row) => `${row.id.padEnd(idW)}  ${row.state.padEnd(stateW)}  ${row.key}`,
           ),
         ];
 
@@ -737,19 +812,29 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
           signal: io.signal,
         });
 
+        const linked = linkRunSignal(io.signal);
+
         try {
           const handle = box.run(command, {
             cwd: args.values.cwd,
             timeoutMs,
-            signal: io.signal,
+            signal: linked.controller.signal,
           });
 
           if (!args.flags.json) {
             for await (const chunk of handle) {
               const safeChunk = redactor.text(chunk.text);
 
-              if (chunk.stream === "stderr") io.stderr(safeChunk);
-              else io.stdout(safeChunk);
+              const keptGoing = await writeChunkWithBackpressure(
+                chunk.stream === "stderr" ? io.stderr : io.stdout,
+                safeChunk,
+                linked.controller.signal,
+              );
+
+              if (!keptGoing) {
+                linked.controller.abort();
+                break;
+              }
             }
           }
 
@@ -791,6 +876,8 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
             ? result.exitCode
             : 1;
         } finally {
+          linked.dispose();
+
           if (args.values.key || args.flags.keep) await box.close();
           else await box.destroy();
         }
@@ -810,20 +897,30 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
           secrets: Object.keys(secrets).length ? secrets : undefined,
         });
 
+        const linked = linkRunSignal(io.signal);
+
         try {
           const handle = box.run(command, {
             cwd: args.values.cwd,
             env: Object.keys(envVars).length ? envVars : undefined,
             timeoutMs,
-            signal: io.signal,
+            signal: linked.controller.signal,
           });
 
           if (!args.flags.json) {
             for await (const chunk of handle) {
               const safeChunk = redactor.text(chunk.text);
 
-              if (chunk.stream === "stderr") io.stderr(safeChunk);
-              else io.stdout(safeChunk);
+              const keptGoing = await writeChunkWithBackpressure(
+                chunk.stream === "stderr" ? io.stderr : io.stdout,
+                safeChunk,
+                linked.controller.signal,
+              );
+
+              if (!keptGoing) {
+                linked.controller.abort();
+                break;
+              }
             }
           }
 
@@ -861,6 +958,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
             ? result.exitCode
             : 1;
         } finally {
+          linked.dispose();
           await box.close();
         }
       }
@@ -886,14 +984,14 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
               signal: io.signal,
             });
 
-        const server = createSandboxMcpServer(box, {
-          root: args.values.root,
-          allow,
-          deny,
-          limits: timeoutMs ? { run: { timeoutMs } } : undefined,
-        });
-
         try {
+          const server = createSandboxMcpServer(box, {
+            root: args.values.root,
+            allow,
+            deny,
+            limits: timeoutMs ? { run: { timeoutMs } } : undefined,
+          });
+
           await serveMcpStdio(server, {
             input: io.stdin ?? process.stdin,
             write: (line) => io.stdout(line),

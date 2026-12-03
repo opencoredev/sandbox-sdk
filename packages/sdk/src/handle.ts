@@ -725,9 +725,55 @@ export async function makeHandle<N>(
     ),
     start: async (command, startOptions) => {
       const started = Date.now();
+      const signal = startOptions?.signal;
+
+      const awaitRecovery = async (): Promise<void> => {
+        check();
+
+        if (signal?.aborted) throw new SandboxError("Process start aborted.", { code: "aborted" });
+
+        if (!signal) {
+          await guard();
+
+          return;
+        }
+
+        let onAbort: (() => void) | undefined;
+
+        const aborted = new Promise<"aborted">((resolve) => {
+          onAbort = () => resolve("aborted");
+          signal.addEventListener("abort", onAbort, { once: true });
+        });
+
+        const guardOutcome = (async () => {
+          try {
+            await guard();
+
+            return { ok: true as const };
+          } catch (error) {
+            return { ok: false as const, error };
+          }
+        })();
+
+        try {
+          const outcome = await Promise.race([guardOutcome, aborted]);
+
+          if (outcome === "aborted" || signal.aborted)
+            throw new SandboxError("Process start aborted.", { code: "aborted" });
+
+          if (!outcome.ok) throw outcome.error;
+        } finally {
+          if (onAbort) signal.removeEventListener("abort", onAbort);
+        }
+      };
 
       try {
-        const proc = await safe(async () => gate(await processes.start(command, startOptions)));
+        const proc = await direct(async () => {
+          await awaitRecovery();
+
+          return gate(await processes.start(command, startOptions));
+        });
+
         emit({
           ...baseEvent(started, "ok"),
           type: "sandbox.start",

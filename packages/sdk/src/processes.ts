@@ -846,7 +846,10 @@ export function makeProcesses(
         const ownsController = () => activeGeneration.get(options.name) === gen;
 
         const canUpdatePreClaim = () =>
-          activeGeneration.get(options.name) === priorGen || ownsController();
+          ownsController() ||
+          (activeGeneration.get(options.name) === priorGen &&
+            handle.status !== "running" &&
+            handle.status !== "starting");
 
         const spec = JSON.stringify({
           launchId,
@@ -938,8 +941,10 @@ export function makeProcesses(
                 "\n",
             );
           } catch (error) {
-            controller?.state("failed");
-            controller?.ready(false);
+            if (canUpdatePreClaim()) {
+              controller?.state("failed");
+              controller?.ready(false);
+            }
 
             if (startSignal?.aborted)
               throw new SandboxError("Process start aborted.", { code: "aborted" });
@@ -1212,14 +1217,14 @@ export function makeProcesses(
               if (/^\d+$/.test(wire.trim())) early = Number(wire.trim());
             }
           } catch (error) {
-            native.delete(options.name);
+            if (ownedHook && native.get(options.name) === ownedHook) native.delete(options.name);
 
             // The supervisor may be running, so its records stay: a retry under this name then
             // reports it as running instead of starting a second copy, and stop() clears them.
             if (launching && error instanceof SandboxError && error.code === "outcome_unknown")
               throw error;
 
-            controller?.state("failed");
+            if (ownsController()) controller?.state("failed");
             await provider.files.remove(id, sedPath, { recursive: false }).catch(() => {});
 
             if (secretsPath) {

@@ -667,4 +667,116 @@ describe("sandbox-sdk CLI", () => {
 
     expect(exitCode).toBe(0);
   });
+
+  test("scrubs plain-text list output, awaits run streaming backpressure with abort cleanup, and destroys sandbox when mcp server setup throws", async () => {
+    const base = memory();
+    const secret = "cli_list_secret_9988";
+
+    const leakingListProvider = {
+      ...base,
+      list: async (filter?: Readonly<Record<string, string>>) => [
+        {
+          id: `sbx_token=${secret}`,
+          provider: base.name,
+          state: "running" as const,
+          key: `Bearer ${secret}`,
+          labels: { ...filter },
+          createdAt: Date.now(),
+        },
+      ],
+    };
+
+    const listIo = makeIo({
+      env: { E2B_API_KEY: secret },
+      providers: { memory: () => leakingListProvider },
+    });
+
+    expect(await runCli(["list", "--provider", "memory"], listIo.io)).toBe(0);
+    expect(listIo.getStdout()).not.toContain(secret);
+    expect(listIo.getStdout()).toContain("[REDACTED]");
+
+    // Streaming run awaits async stdout backpressure and cleans up promptly on abort while blocked.
+    let writeStarted!: () => void;
+
+    const writeHit = new Promise<void>((resolve) => {
+      writeStarted = resolve;
+    });
+
+    let releasePipe!: () => void;
+
+    const pipeGate = new Promise<void>((resolve) => {
+      releasePipe = resolve;
+    });
+
+    let destroyCalls = 0;
+
+    const trackedProvider = {
+      ...base,
+      destroy: async (id: string) => {
+        destroyCalls++;
+
+        return base.destroy(id);
+      },
+    };
+
+    const ac = new AbortController();
+
+    const blockedRunIo = makeIo({
+      providers: { memory: () => trackedProvider },
+      signal: ac.signal,
+      stdout: async () => {
+        writeStarted();
+        await pipeGate;
+      },
+    });
+
+    const pendingRun = runCli(
+      ["run", "--provider", "memory", "echo first && sleep 5"],
+      blockedRunIo.io,
+    );
+
+    await writeHit;
+    ac.abort();
+    const code = await pendingRun;
+    releasePipe();
+    expect(code).toBe(124);
+    expect(destroyCalls).toBe(1);
+
+    // Broken stdout pipe (writer returns false) aborts the running command and still destroys the sandbox.
+    const brokenPipeIo = makeIo({
+      providers: { memory: () => trackedProvider },
+      stdout: () => false,
+    });
+
+    expect(
+      await runCli(["run", "--provider", "memory", "echo first && sleep 5"], brokenPipeIo.io),
+    ).toBe(124);
+    expect(destroyCalls).toBe(2);
+
+    // mcp destroys an ephemeral sandbox even when stdio setup throws synchronously.
+    let mcpDestroyed = 0;
+
+    const mcpTracked = {
+      ...base,
+      destroy: async (id: string) => {
+        mcpDestroyed++;
+
+        return base.destroy(id);
+      },
+    };
+
+    const throwingStdin: AsyncIterable<string> = {
+      [Symbol.asyncIterator]() {
+        throw new Error("stdin setup boom");
+      },
+    };
+
+    const badMcpIo = makeIo({
+      providers: { memory: () => mcpTracked },
+      stdin: throwingStdin,
+    });
+
+    expect(await runCli(["mcp", "--provider", "memory"], badMcpIo.io)).toBe(1);
+    expect(mcpDestroyed).toBe(1);
+  });
 });

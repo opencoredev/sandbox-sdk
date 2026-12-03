@@ -7,23 +7,34 @@ process.once("SIGINT", () => controller.abort());
 
 process.once("SIGTERM", () => controller.abort());
 
-function writeStream(stream: NodeJS.WriteStream, text: string): void | Promise<void> {
-  if (stream.destroyed || stream.writableEnded) return;
+function writeStream(stream: NodeJS.WriteStream, text: string): boolean | Promise<boolean> {
+  if (stream.destroyed || stream.writableEnded) return false;
 
   if (!stream.write(text)) {
-    return new Promise<void>((resolve) => {
-      const done = () => {
-        stream.removeListener("drain", done);
-        stream.removeListener("error", done);
-        stream.removeListener("close", done);
-        resolve();
+    return new Promise<boolean>((resolve) => {
+      const cleanup = () => {
+        stream.removeListener("drain", onDrain);
+        stream.removeListener("error", onClosed);
+        stream.removeListener("close", onClosed);
       };
 
-      stream.once("drain", done);
-      stream.once("error", done);
-      stream.once("close", done);
+      const onDrain = () => {
+        cleanup();
+        resolve(true);
+      };
+
+      const onClosed = () => {
+        cleanup();
+        resolve(false);
+      };
+
+      stream.once("drain", onDrain);
+      stream.once("error", onClosed);
+      stream.once("close", onClosed);
     });
   }
+
+  return true;
 }
 
 process.exitCode = await runCli(process.argv.slice(2), {

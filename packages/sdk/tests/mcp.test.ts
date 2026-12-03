@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { createSandbox, SandboxError, type Sandbox } from "../src/index.js";
+import { connectSandbox, createSandbox, SandboxError, type Sandbox } from "../src/index.js";
 import { memory } from "../src/memory.js";
 import type { Provider } from "../src/provider.js";
 import {
@@ -8,12 +8,27 @@ import {
   serveMcpStdio,
   supportedProtocolVersions,
   type McpResponse,
+  type SandboxMcpServer,
 } from "../src/mcp.js";
 import { parseToolInput, type ToolName } from "../src/tool-core.js";
 import { toolSchemas } from "../src/tools.js";
 import { isJsonObject, type JsonObject, type JsonValue } from "../src/shared/json.js";
 import { isNumber, isString } from "../src/shared/narrow.js";
+import { secretRecoveryCommand } from "../src/run.js";
 import { shellProvider } from "./shell-provider.js";
+
+async function initServer(server: SandboxMcpServer, protocolVersion = "2025-06-18"): Promise<void> {
+  await server.handle({
+    jsonrpc: "2.0",
+    id: "test-init",
+    method: "initialize",
+    params: {
+      protocolVersion,
+      capabilities: {},
+      clientInfo: { name: "test-client", version: "1.0.0" },
+    },
+  });
+}
 
 function expectObject(value: McpResponse | JsonValue | undefined): JsonObject {
   if (!isJsonObject(value)) throw new Error(`Expected JSON object, got ${JSON.stringify(value)}`);
@@ -206,6 +221,7 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
   test("serveMcpStdio enforces maxMessageBytes before buffering and processes cancellation when queue is full", async () => {
     await using box = await createSandbox(memory());
     const server = createSandboxMcpServer(box, { allow: ["run"] });
+    await initServer(server);
     const out: JsonObject[] = [];
 
     async function* chunks() {
@@ -331,7 +347,7 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
         onEvent: () => Promise.reject(new Error("async observer boom")),
       });
 
-      // Unknown method and unknown tool must return fixed diagnostic strings, never echoing secrets (#12).
+      // Unknown method must return fixed diagnostic string, never echoing secrets (#12).
       const badMethod = expectObject(
         await server.handle({ jsonrpc: "2.0", id: 1, method: `bad_${secret}` }),
       );
@@ -339,20 +355,6 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
       expect(expectObject(badMethod.error)).toEqual({
         code: jsonRpcErrorCodes.methodNotFound,
         message: "Method not found",
-      });
-
-      const badTool = expectObject(
-        await server.handle({
-          jsonrpc: "2.0",
-          id: 2,
-          method: "tools/call",
-          params: { name: `tool_${secret}`, arguments: {} },
-        }),
-      );
-
-      expect(expectObject(badTool.error)).toEqual({
-        code: jsonRpcErrorCodes.invalidParams,
-        message: "Unknown tool",
       });
 
       // ID-only object without method/result/error returns -32600 Invalid Request (#24).
@@ -377,6 +379,21 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
       );
 
       expect(expectObject(init2024.result).protocolVersion).toBe("2024-11-05");
+
+      // Unknown tool after initialization must return fixed diagnostic string, never echoing secrets.
+      const badTool = expectObject(
+        await server.handle({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: `tool_${secret}`, arguments: {} },
+        }),
+      );
+
+      expect(expectObject(badTool.error)).toEqual({
+        code: jsonRpcErrorCodes.invalidParams,
+        message: "Unknown tool",
+      });
 
       const batch2024 = expectObject(
         await server.handle([{ jsonrpc: "2.0", id: 6, method: "ping" }]),
@@ -574,6 +591,7 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     // #14: Full queue must NOT send busy replies to notifications or valid client responses.
     const busyOut: JsonValue[] = [];
     const busyServer = createSandboxMcpServer(box, { allow: ["run"] });
+    await initServer(busyServer);
 
     async function* overloadStream() {
       yield `${JSON.stringify({ jsonrpc: "2.0", id: "slow", method: "tools/call", params: { name: "run", arguments: { command: "sleep 0.15" } } })}\n`;
@@ -700,6 +718,7 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     }
 
     // #17: Cancelling a duplicate start_process must NOT stop an already-running incumbent process.
+    await initServer(server);
     const incumbent = await box.start("sleep 5", { name: "keep-alive" });
     const dupController = new AbortController();
 
@@ -820,7 +839,10 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
       releaseBusyWrite();
     }
 
-    await serveMcpStdio(createSandboxMcpServer(box, { allow: ["run"] }), {
+    const heldCancelServer = createSandboxMcpServer(box, { allow: ["run"] });
+    await initServer(heldCancelServer);
+
+    await serveMcpStdio(heldCancelServer, {
       input: heldCancelStream(),
       write: async (line) => {
         await busyGate;
@@ -862,7 +884,10 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
       yield `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "keep-me", reason: 42 } })}\n`;
     }
 
-    await serveMcpStdio(createSandboxMcpServer(box, { allow: ["run"] }), {
+    const badReasonServer = createSandboxMcpServer(box, { allow: ["run"] });
+    await initServer(badReasonServer);
+
+    await serveMcpStdio(badReasonServer, {
       input: numericReasonStream(),
       write: (line) => {
         badReasonOut.push(expectObject(JSON.parse(line)));
@@ -933,6 +958,7 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     await using box = await createSandbox(gatedProvider);
     const writeAbort = new AbortController();
     const writeServer = createSandboxMcpServer(box, { allow: ["write_file"] });
+    await initServer(writeServer);
 
     const pending = writeServer.handle(
       {
@@ -978,6 +1004,7 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
 
     await using box = await createSandbox(gatedPreviewProvider);
     const server = createSandboxMcpServer(box, { allow: ["start_process"] });
+    await initServer(server);
     const ac = new AbortController();
 
     const pending = server.handle(
@@ -1036,6 +1063,7 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
 
     await using box = await createSandbox(gatedProvider);
     const server = createSandboxMcpServer(box, { allow: ["start_process"] });
+    await initServer(server);
     const ac = new AbortController();
 
     // First launch exits quickly while previewUrl() is held open.
@@ -1109,7 +1137,10 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
       releaseWriter();
     }
 
-    await serveMcpStdio(createSandboxMcpServer(box, { allow: ["run"] }), {
+    const filledServer = createSandboxMcpServer(box, { allow: ["run"] });
+    await initServer(filledServer);
+
+    await serveMcpStdio(filledServer, {
       input: filledWriteQueueStream(),
       write: async (line) => {
         await writerGate;
@@ -1157,7 +1188,10 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
       releaseSameChunk();
     }
 
-    await serveMcpStdio(createSandboxMcpServer(box, { allow: ["run"] }), {
+    const sameChunkServer = createSandboxMcpServer(box, { allow: ["run"] });
+    await initServer(sameChunkServer);
+
+    await serveMcpStdio(sameChunkServer, {
       input: sameChunkStream(),
       write: async (line) => {
         await sameChunkGate;
@@ -1196,7 +1230,10 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
       releaseOver();
     }
 
-    await serveMcpStdio(createSandboxMcpServer(box, { allow: ["run"] }), {
+    const overServer = createSandboxMcpServer(box, { allow: ["run"] });
+    await initServer(overServer);
+
+    await serveMcpStdio(overServer, {
       input: oversizedCancelStream(),
       write: async (line) => {
         await overGate;
@@ -1250,7 +1287,10 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
       setTimeout(() => releaseSplit(), 40);
     }
 
-    await serveMcpStdio(createSandboxMcpServer(box, { allow: ["run"] }), {
+    const splitServer = createSandboxMcpServer(box, { allow: ["run"] });
+    await initServer(splitServer);
+
+    await serveMcpStdio(splitServer, {
       input: splitEofStream(),
       write: async (line) => {
         await splitGate;
@@ -1373,7 +1413,10 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
       yield `${JSON.stringify({ jsonrpc: "2.0", id: 20, method: "ping" })}\n`;
     }
 
-    const runRace = serveMcpStdio(createSandboxMcpServer(box, { allow: ["run"] }), {
+    const raceServer = createSandboxMcpServer(box, { allow: ["run"] });
+    await initServer(raceServer);
+
+    const runRace = serveMcpStdio(raceServer, {
       input: raceInput(),
       write: async (line) => {
         await firstWriteGate;
@@ -1417,7 +1460,10 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
       releaseSmallCap();
     }
 
-    await serveMcpStdio(createSandboxMcpServer(box, { allow: ["run"] }), {
+    const smallCapServer = createSandboxMcpServer(box, { allow: ["run"] });
+    await initServer(smallCapServer);
+
+    await serveMcpStdio(smallCapServer, {
       input: smallCapStream(),
       write: async (line) => {
         await smallCapGate;
@@ -1449,7 +1495,10 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
       }
     }
 
-    const oversizedRun = serveMcpStdio(createSandboxMcpServer(box, { allow: ["run"] }), {
+    const oversizedServer = createSandboxMcpServer(box, { allow: ["run"] });
+    await initServer(oversizedServer);
+
+    const oversizedRun = serveMcpStdio(oversizedServer, {
       input: sixtyFourOversized(),
       write: async () => {
         await oversizedGate;
@@ -1478,7 +1527,10 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
       }
     }
 
-    const slowWriterRun = serveMcpStdio(createSandboxMcpServer(box, { allow: ["run"] }), {
+    const slowWriterServer = createSandboxMcpServer(box, { allow: ["run"] });
+    await initServer(slowWriterServer);
+
+    const slowWriterRun = serveMcpStdio(slowWriterServer, {
       input: sixtyFourSeparatePings(),
       write: () =>
         new Promise<void>((resolve) => {
@@ -1555,7 +1607,10 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
       activeCancelled = true;
     }
 
-    const cancelBudgetRun = serveMcpStdio(createSandboxMcpServer(box, { allow: ["run"] }), {
+    const cancelBudgetServer = createSandboxMcpServer(box, { allow: ["run"] });
+    await initServer(cancelBudgetServer);
+
+    const cancelBudgetRun = serveMcpStdio(cancelBudgetServer, {
       input: cancelBudgetStream(),
       write: (line) =>
         new Promise<void>((resolve) => {
@@ -1666,5 +1721,147 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     failSetup = true;
     await expect(proc.restart()).rejects.toMatchObject({ code: "provider" });
     expect(proc.status).toBe("failed");
+  });
+
+  test("requires MCP initialize before tools/list or tools/call and keeps negotiated protocol version fixed", async () => {
+    await using box = await createSandbox(memory());
+    const server = createSandboxMcpServer(box, { allow: ["run"] });
+
+    // ping works before initialization.
+    expect(await server.handle({ jsonrpc: "2.0", id: 1, method: "ping" })).toEqual({
+      jsonrpc: "2.0",
+      id: 1,
+      result: {},
+    });
+
+    // tools/list and tools/call are rejected with -32600 before initialize.
+    const preList = expectObject(
+      await server.handle({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+    );
+
+    expect(expectObject(preList.error).code).toBe(jsonRpcErrorCodes.invalidRequest);
+
+    const preCall = expectObject(
+      await server.handle({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: { name: "run", arguments: { command: "echo hi" } },
+      }),
+    );
+
+    expect(expectObject(preCall.error).code).toBe(jsonRpcErrorCodes.invalidRequest);
+
+    // First initialize negotiates 2025-03-26; duplicate initialize is rejected and keeps 2025-03-26 fixed.
+    await initServer(server, "2025-03-26");
+
+    const dupInit = expectObject(
+      await server.handle({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-06-18",
+          capabilities: {},
+          clientInfo: { name: "test-client", version: "1.0.0" },
+        },
+      }),
+    );
+
+    expect(expectObject(dupInit.error).code).toBe(jsonRpcErrorCodes.invalidRequest);
+
+    // 2025-03-26 batching remains enabled because the second initialize did not mutate the version.
+    const batch = expectObjectArray(
+      await server.handle([{ jsonrpc: "2.0", id: 5, method: "ping" }]),
+    );
+
+    expect(batch).toEqual([{ jsonrpc: "2.0", id: 5, result: {} }]);
+  });
+
+  test("pre-aborted or cancelled start() does not stall on secret recovery and failed pre-claim start() does not clobber a running incumbent", async () => {
+    const base = memory();
+    let recoveryEntered!: () => void;
+    let releaseRecovery!: () => void;
+    let startCalls = 0;
+
+    const recoveryHit = new Promise<void>((resolve) => {
+      recoveryEntered = resolve;
+    });
+
+    const recoveryGate = new Promise<void>((resolve) => {
+      releaseRecovery = resolve;
+    });
+
+    const baseStart = base.startProcess;
+
+    const stalledRecoveryProvider: Provider = {
+      ...base,
+      readSecretEnvironment: undefined,
+      startProcess: baseStart
+        ? async (id, opts) => {
+            startCalls++;
+
+            return baseStart(id, opts);
+          }
+        : undefined,
+      exec: async (id, opts) => {
+        if (opts.command === secretRecoveryCommand) {
+          recoveryEntered();
+          await recoveryGate;
+        }
+
+        return base.exec(id, opts);
+      },
+    };
+
+    await using created = await createSandbox(stalledRecoveryProvider, {
+      secrets: { API: "sk_live_stalled_recovery_1234" },
+    });
+
+    await using connected = await connectSandbox(stalledRecoveryProvider, created.id);
+
+    // Pre-aborted start() rejects immediately without awaiting stalled recovery or launching a process.
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await expect(
+      connected.start("sleep 5", { name: "never-launched", signal: preAborted.signal }),
+    ).rejects.toMatchObject({ code: "aborted" });
+
+    // Mid-recovery abort interrupts stalled recovery without launching a process.
+    const midAbort = new AbortController();
+    const pending = connected.start("sleep 5", { name: "mid-abort", signal: midAbort.signal });
+    await recoveryHit;
+    midAbort.abort();
+    await expect(pending).rejects.toMatchObject({ code: "aborted" });
+    releaseRecovery();
+    expect(startCalls).toBe(0);
+
+    // Failed pre-claim shell start() while an incumbent is running must NOT clobber the incumbent's handle state.
+    const sh = await shellProvider();
+    let failNextSetup = false;
+
+    const flakySetup: Provider = {
+      ...sh,
+      exec: async (id, opts) => {
+        if (failNextSetup && opts.command.includes("base64 -d >")) {
+          throw new SandboxError("setup transport error", { code: "unavailable" });
+        }
+
+        return sh.exec(id, opts);
+      },
+    };
+
+    await using shBox = await createSandbox(flakySetup);
+    const runningIncumbent = await shBox.start("sleep 30", { name: "incumbent-svc" });
+    expect(runningIncumbent.status).toBe("running");
+    expect(runningIncumbent.ready).toBe(true);
+
+    failNextSetup = true;
+    await expect(shBox.start("sleep 30", { name: "incumbent-svc" })).rejects.toMatchObject({
+      code: "unavailable",
+    });
+    expect(runningIncumbent.status).toBe("running");
+    expect(runningIncumbent.ready).toBe(true);
+    await runningIncumbent.stop();
   });
 });
