@@ -2389,11 +2389,16 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
       `{"jsonrpc":"2.0","method":"tools/call","params":{"id":99,"pad":"${"x".repeat(400)}"}}\n`,
     );
 
+    const oversizedFloatId = encoder.encode(
+      `{"jsonrpc":"2.0","id":1.5,"method":"tools/call","params":{"pad":"${"x".repeat(400)}"}}\n`,
+    );
+
     async function* rawFrames() {
       yield badFrame;
       yield goodFrame;
       yield oversizedWithId;
       yield oversizedNestedId;
+      yield oversizedFloatId;
     }
 
     await serveMcpStdio(server, {
@@ -2409,6 +2414,7 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     expect(out[1]).toMatchObject({ id: 2, result: {} });
     expect(out[2]).toMatchObject({ id: 42, error: { code: -32600 } });
     expect(out[3]).toMatchObject({ id: null, error: { code: -32600 } });
+    expect(out[4]).toMatchObject({ id: null, error: { code: -32600 } });
 
     // 2. Schema validation errors name the schema field but never echo unknown caller keys.
     const missingNameResp = await server.handle({
@@ -2488,5 +2494,64 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     const infoAfter = (await raceBox.processes()).find((entry) => entry.name === "delayed-svc");
     expect(infoAfter?.status).toBe("failed");
     expect(infoAfter?.exitCode).toBe(143);
+
+    // 4. Same-name replacement in stream mode clears stale PID so stop() consults the in-flight launch.
+    const baseReplace = memory();
+    let launchCount = 0;
+    let releaseReplacement!: () => void;
+
+    const replacementGate = new Promise<void>((resolveGate) => {
+      releaseReplacement = resolveGate;
+    });
+
+    let replacementEntered!: () => void;
+
+    const replacementStarted = new Promise<void>((resolveEntered) => {
+      replacementEntered = resolveEntered;
+    });
+
+    let replacementStopped = false;
+
+    const replaceProvider: Provider = {
+      ...baseReplace,
+      processMode: "stream",
+      startProcess: async () => {
+        launchCount++;
+
+        if (launchCount === 1) {
+          return {
+            pid: 4444,
+            wait: () => new Promise(() => {}),
+            stop: async () => {},
+          };
+        }
+
+        replacementEntered();
+        await replacementGate;
+
+        return {
+          pid: 5556,
+          wait: () => new Promise(() => {}),
+          stop: async () => {
+            replacementStopped = true;
+          },
+        };
+      },
+    };
+
+    await using replaceBox = await createSandbox(replaceProvider);
+    const firstProc = await replaceBox.start("sleep 60", { name: "reused-svc" });
+    await firstProc.stop({ graceMs: 0 });
+
+    const secondStart = replaceBox.start("sleep 60", { name: "reused-svc" });
+    await replacementStarted;
+
+    await expect(replaceBox.process("reused-svc").stop({ graceMs: 0 })).rejects.toMatchObject({
+      code: "outcome_unknown",
+    });
+
+    releaseReplacement();
+    await expect(secondStart).rejects.toMatchObject({ code: "aborted" });
+    expect(replacementStopped).toBe(true);
   });
 });

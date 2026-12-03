@@ -135,6 +135,10 @@ export interface ProviderFiles {
   readonly writeSupportsMode?: boolean;
   /** Top-level /workspace entries the provider itself owns. File checkpoints and changes() skip them. */
   readonly internal?: readonly string[];
+  /**
+   * Bounded byte-range read. Required by RPC/Python-less fallbacks for existing-file `files.append`,
+   * `files.copy`, and `files.move` to enforce the 64 MiB host-memory bound (throwing `unsupported` otherwise).
+   */
   readRange?(
     id: string,
     path: string,

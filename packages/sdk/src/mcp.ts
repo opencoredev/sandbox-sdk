@@ -1083,7 +1083,7 @@ export async function serveMcpStdio(
   }
 
   /**
-   * Best-effort extraction of a top-level JSON-RPC `id` (string or finite number) from the first
+   * Best-effort extraction of a top-level JSON-RPC `id` (string or safe integer) from the first
    * 4 KiB of an oversized frame so clients can correlate the `-32600` error without timing out.
    */
   function extractOversizedRequestId(
@@ -1195,7 +1195,7 @@ export async function serveMcpStdio(
             try {
               const parsed: unknown = JSON.parse(text.slice(numStart, i));
 
-              return isNumber(parsed) && Number.isFinite(parsed) ? parsed : null;
+              return isNumber(parsed) && Number.isSafeInteger(parsed) ? parsed : null;
             } catch {
               return null;
             }

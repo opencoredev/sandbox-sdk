@@ -671,14 +671,16 @@ export function makeProcesses(
         safe(async () => {
           let current = await info(name);
 
-          // pid 0 with no exit: a start is between setup and launch. Give its launcher a moment to
-          // record the pid or deliver its native hook so stop() reaches it; if a native launch is
-          // still in flight when the wait expires, arm stopRequested and report outcome_unknown.
+          // Always consult an active in-flight native launch first (before trusting any recorded pid,
+          // which can still belong to a stopped prior run on same-name restarts).
           let stoppedHook = false;
 
           for (
             let waited = 0;
-            current.exitCode === null && current.pid === 0 && !native.get(name) && waited < 2000;
+            current.exitCode === null &&
+            !native.get(name) &&
+            (inFlightLaunches.has(name) || current.pid === 0) &&
+            waited < 2000;
           ) {
             const flight = inFlightLaunches.get(name);
 
@@ -744,7 +746,7 @@ export function makeProcesses(
           if (!stoppedHook) {
             const flight = inFlightLaunches.get(name);
 
-            if (flight && current.pid === 0 && !native.get(name)) {
+            if (flight && !native.get(name)) {
               flight.stopRequested = true;
               flight.stopGraceMs = options.graceMs ?? 1000;
               throw new SandboxError(
@@ -1056,10 +1058,13 @@ export function makeProcesses(
           }
         };
 
+        let streamFlight: InFlightLaunch | undefined;
+
         if (streams && provider.startProcess) {
           activeGeneration.set(options.name, gen);
           controller?.state("starting");
           controller?.ready(false);
+          streamFlight = beginFlight(options.name, launchId);
 
           try {
             await withStreamLock(options.name, async () => {
@@ -1074,9 +1079,14 @@ export function makeProcesses(
               await files.write(`${dir}/out.log`, "");
               await files.write(`${dir}/base`, String(priorBase));
 
+              if (await files.exists(`${dir}/pid`)) await files.remove(`${dir}/pid`);
+
               if (await files.exists(`${dir}/exit`)) await files.remove(`${dir}/exit`);
             });
           } catch (error) {
+            finishFlight(options.name, streamFlight, undefined);
+            streamFlight = undefined;
+
             if (ownsController()) {
               controller?.state("failed");
               controller?.ready(false);
@@ -1144,6 +1154,11 @@ export function makeProcesses(
         controller?.launch(() => launch(undefined));
 
         if (startSignal?.aborted) {
+          if (streamFlight) {
+            finishFlight(options.name, streamFlight, undefined);
+            streamFlight = undefined;
+          }
+
           if (launched && (await isStillOwned())) {
             controller?.state("failed");
             await provider.files
@@ -1235,7 +1250,26 @@ export function makeProcesses(
           });
 
           let hook: Awaited<ReturnType<NonNullable<Provider["startProcess"]>>>;
-          const flight = beginFlight(options.name, launchId);
+          const flight = streamFlight ?? beginFlight(options.name, launchId);
+          streamFlight = undefined;
+
+          if (flight.stopRequested) {
+            finishFlight(options.name, flight, undefined);
+
+            await withStreamLock(options.name, async () => {
+              if (await isStillOwned()) {
+                if (!(await files.exists(`${dir}/exit`)))
+                  await files.write(`${dir}/exit`, "143").catch(() => {});
+              }
+
+              if (ownsController()) {
+                controller?.state("exited");
+                controller?.ready(false);
+              }
+            });
+
+            throw new SandboxError("Process start aborted by stop().", { code: "aborted" });
+          }
 
           try {
             hook = await provider.startProcess(id, {

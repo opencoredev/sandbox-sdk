@@ -21,6 +21,8 @@ import type { Provider, SandboxInfo, FileInfo } from "../../provider.js";
 import { agentosError, failure } from "./errors.js";
 import { loadPeer } from "../../peer.js";
 import { nativeDetail } from "../../errors.js";
+import { isJsonObject } from "../../shared/json.js";
+import { isString } from "../../shared/narrow.js";
 import { quote } from "../../shared/shell.js";
 
 export interface AgentosOptions {
@@ -125,6 +127,54 @@ async function chmod(vm: AgentosVm, path: string, mode: number) {
 
   if (result.outcome !== "succeeded" || result.value !== true)
     throw failure("agentOS could not set the file mode", "provider");
+}
+
+// Bounded byte-range read via the VM's own Node fs so RPC file fallbacks (append/copy/move)
+// enforce the 64 MiB bound without invoking embedded Pyodide.
+async function readRange(
+  vm: AgentosVm,
+  path: string,
+  offset: number,
+  length: number,
+): Promise<Uint8Array> {
+  if (length <= 0) return new Uint8Array(0);
+
+  const result = await vm.javascript.evaluate(
+    `(() => {
+      const fs = require("node:fs");
+      let fd;
+      try {
+        fd = fs.openSync(${JSON.stringify(path)}, "r");
+        const st = fs.fstatSync(fd);
+        const avail = Math.max(0, Math.min(${length}, st.size - ${offset}));
+        const buf = Buffer.allocUnsafe(avail);
+        let total = 0;
+        while (total < avail) {
+          const n = fs.readSync(fd, buf, total, avail - total, ${offset} + total);
+          if (n <= 0) break;
+          total += n;
+        }
+        return { data: buf.subarray(0, total).toString("base64") };
+      } catch (e) {
+        return { code: e && e.code ? String(e.code) : "ERR" };
+      } finally {
+        if (fd !== undefined) fs.closeSync(fd);
+      }
+    })()`,
+  );
+
+  if (result.outcome !== "succeeded" || !isJsonObject(result.value))
+    throw failure("agentOS could not read the requested file range", "provider");
+
+  if (isString(result.value.code)) {
+    if (result.value.code === "ENOENT") throw failure(`File ${path} not found`, "file_not_found");
+    throw failure(`agentOS could not read ${path} (${result.value.code})`, "provider");
+  }
+
+  if (!isString(result.value.data))
+    throw failure("agentOS could not read the requested file range", "provider");
+
+  return new Uint8Array(Buffer.from(result.value.data, "base64"));
 }
 
 export type AgentosProvider = Provider<AgentOs, AgentosCapability>;
@@ -377,8 +427,13 @@ export function createAgentosProvider<V extends AgentosVm>(
       writeCreatesParents: true,
       writeSupportsMode: true,
       transfer: "files",
+      // agentOS ships embedded Pyodide whose VFS O_APPEND and sys.exit(0) behave differently from POSIX Python;
+      // route edit/search/append/copy/move through the bounded RPC path backed by Node fs readRange.
+      guestInput: async () => "none",
       read: (id, path) =>
         safe(id, async (vm) => new Uint8Array(await vm.filesystem.readFile(path)), true),
+      readRange: (id, path, range) =>
+        safe(id, (vm) => readRange(vm, path, range.offset, range.length), true),
       write: (id, path, data, options) =>
         safe(
           id,

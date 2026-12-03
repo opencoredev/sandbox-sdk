@@ -262,3 +262,27 @@ test("agentOS applies write modes through the VM's Node fs", async () => {
     await box.destroy();
   }
 });
+
+test("agentOS routes append, copy, move, and chmod via bounded RPC readRange instead of embedded Pyodide", async () => {
+  const provider = agentos();
+  expect(await provider.files.guestInput?.("any")).toBe("none");
+  const box = await createSandbox(provider);
+
+  try {
+    await box.files.write("a.txt", "hello");
+    await box.files.append("a.txt", " world");
+    expect(await box.files.read("a.txt")).toBe("hello world");
+
+    await box.files.copy("a.txt", "b.txt");
+    expect(await box.files.read("b.txt")).toBe("hello world");
+
+    await box.files.move("b.txt", "c.txt");
+    expect(await box.files.exists("b.txt")).toBe(false);
+    expect(await box.files.read("c.txt")).toBe("hello world");
+
+    await box.files.chmod("c.txt", 0o600);
+    expect((await box.run("stat -c %a c.txt")).stdout.trim()).toBe("600");
+  } finally {
+    await box.destroy();
+  }
+});

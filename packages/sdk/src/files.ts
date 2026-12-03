@@ -1730,6 +1730,8 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
 
             if (!fs.writeCreatesParents) await fs.mkdir(id, parent);
 
+            let appliedPreMode: number | undefined;
+
             if (mode !== undefined && !fs.writeSupportsMode) {
               // Lock permissions before writing appended bytes so private data is never exposed at
               // default permissions and read-only target modes (e.g. 0400) stay owner-writable.
@@ -1741,6 +1743,7 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
 
               try {
                 await applyMode([dest], preMode);
+                appliedPreMode = preMode;
               } catch (error) {
                 if (!existing) await fs.remove(id, dest, { recursive: false }).catch(() => {});
                 throw error;
@@ -1753,8 +1756,33 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
               // Mode-aware or multi-step provider writes (e.g. upload then chmod) can commit bytes
               // before a follow-up request fails (including retryable 429/503); only non-retryable
               // upfront refusals stay unmapped so withRetry can never replay a committed append.
-              if (error instanceof SandboxError && !error.retryable && refusedCodes.has(error.code))
+              if (
+                error instanceof SandboxError &&
+                !error.retryable &&
+                refusedCodes.has(error.code)
+              ) {
+                if (appliedPreMode !== undefined) {
+                  try {
+                    if (!existing) {
+                      await fs.remove(id, dest, { recursive: false });
+                    } else if (existing.mode !== undefined && existing.mode !== appliedPreMode) {
+                      await applyMode([dest], existing.mode);
+                    }
+                  } catch (rollbackError) {
+                    throw new SandboxError(
+                      `File append outcome unknown at ${path}. Writing was refused, and rolling back the pre-write file state also failed. Inspect ${path} before retrying.`,
+                      {
+                        code: "outcome_unknown",
+                        retryable: false,
+                        cause: redactor.error(rollbackError, provider.name, id),
+                      },
+                    );
+                  }
+                }
+
                 throw error;
+              }
+
               throw new SandboxError(
                 `File append outcome unknown at ${path}. The write may have committed before the provider failed. Read the file to check its state before retrying.`,
                 {

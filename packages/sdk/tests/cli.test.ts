@@ -612,6 +612,19 @@ describe("sandbox-sdk CLI", () => {
       expect(await runCli(["doctor", "--provider", "modal", "--json"], yearZeroLeapModal.io)).toBe(
         0,
       );
+
+      // Unsafe integer (> MAX_SAFE_INTEGER) is rejected to match modal's smol-toml parser.
+      writeFileSync(
+        join(fakeHome, ".modal.toml"),
+        '[default]\nactive = true\ntoken_id = "ak-1"\ntoken_secret = "as-1"\nn = 9007199254740993\n',
+      );
+
+      const unsafeIntModal = makeIo({
+        env: { HOME: fakeHome },
+        resolvePeer: (pkg) => pkg === "modal",
+      });
+
+      expect(await runCli(["doctor", "--provider", "modal", "--json"], unsafeIntModal.io)).toBe(1);
     } finally {
       rmSync(fakeHome, { recursive: true, force: true });
     }

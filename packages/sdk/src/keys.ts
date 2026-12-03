@@ -88,23 +88,10 @@ export function trackCleanup(work: Promise<unknown>) {
   set.add(settled);
 }
 
-export async function waitPendingCleanups(timeoutMs = 10_000) {
+export async function waitPendingCleanups() {
   const set = pendingCleanups();
 
-  if (set.size === 0) return;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-
-  try {
-    await Promise.race([
-      Promise.allSettled(set),
-      new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, timeoutMs);
-        timer.unref?.();
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
+  while (set.size > 0) await Promise.allSettled(set);
 }
 
 // Serializes same-key callers in this JS realm, including locator read/create/write and the
@@ -116,7 +103,7 @@ export async function withKeyLock<T>(
   provider: Provider,
   key: string,
   options: Pick<CreateOptions, "keyMode" | "locator" | "signal">,
-  action: () => Promise<T>,
+  action: (holdLock: (work: Promise<unknown>) => void) => Promise<T>,
 ): Promise<T> {
   if (options.signal?.aborted)
     throw new SandboxError(
@@ -138,9 +125,20 @@ export async function withKeyLock<T>(
     releaseSlot = resolve;
   });
 
-  // Chain after `previous` so an aborted waiter never lets a later caller bypass an active holder.
+  // Chain after `previous` so an aborted waiter never lets a later caller bypass an active holder,
+  // and only remove this queue entry after its chained `tail` itself has settled.
   const tail = previous.catch(() => {}).then(() => myTurnDone);
   queue.set(key, tail);
+
+  void tail.finally(() => {
+    if (queue.get(key) === tail) queue.delete(key);
+  });
+
+  const held: Promise<unknown>[] = [];
+
+  const holdLock = (work: Promise<unknown>) => {
+    held.push(work.catch(() => {}));
+  };
 
   try {
     await untilAborted(
@@ -148,18 +146,44 @@ export async function withKeyLock<T>(
       options.signal,
       "Creation aborted while waiting for another keyed sandbox call. Retry with a fresh signal.",
     );
-
-    const locator = options.locator;
-
-    return await (options.keyMode === "exact" &&
-    provider.keyMode === "best-effort" &&
-    locator?.withLock
-      ? locator.withLock(key, action)
-      : action());
-  } finally {
+  } catch (error) {
     releaseSlot();
+    throw error;
+  }
 
-    if (queue.get(key) === tail) queue.delete(key);
+  const withLock = options.locator?.withLock?.bind(options.locator);
+
+  if (options.keyMode === "exact" && provider.keyMode === "best-effort" && withLock) {
+    return new Promise<T>((resolve, reject) => {
+      let done = false;
+
+      const once = <A>(fn: (arg: A) => void, arg: A) => {
+        if (!done) {
+          done = true;
+          fn(arg);
+        }
+      };
+
+      void withLock(key, async () => {
+        try {
+          once(resolve, await action(holdLock));
+        } catch (error) {
+          once(reject, error);
+        } finally {
+          if (held.length) await Promise.allSettled(held);
+        }
+      })
+        .catch((lockError) => {
+          once(reject, lockError);
+        })
+        .finally(releaseSlot);
+    });
+  }
+
+  try {
+    return await action(holdLock);
+  } finally {
+    void (held.length ? Promise.allSettled(held) : Promise.resolve()).finally(releaseSlot);
   }
 }
 

@@ -35,17 +35,12 @@ import { createSandboxMcpServer, serveMcpStdio } from "@opencoredev/sandbox-sdk/
 await using box = await createSandbox(local(), {
   secrets: { API_KEY: process.env.API_KEY ?? "example-secret" },
 });
-
 const server = createSandboxMcpServer(box, {
   root: "/workspace/app",
   allow: ["run", "read_file", "write_file", "edit_file", "search", "list_files"],
   // Audit hook only (not a security boundary).
-  beforeRun: (command) => {
-    console.error(`[mcp] run: ${command}`);
-    return true;
-  },
+  beforeRun: (command) => (console.error(`[mcp] ${command}`), true),
 });
-
 await serveMcpStdio(server);
 ```
 

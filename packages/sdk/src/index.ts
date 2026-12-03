@@ -185,17 +185,34 @@ export async function createSandbox(
   const redactor = new Redactor();
   redactor.add(Object.values(options.secrets ?? {}));
 
-  async function acquire() {
+  async function acquire(holdLock: (work: Promise<unknown>) => void = () => {}) {
     let owned: SandboxInfo | undefined;
+
+    const abortErr = (detail: string) =>
+      new SandboxError(`Creation aborted. ${detail} Retry with a fresh signal.`, {
+        code: "aborted",
+      });
+
+    const dropOwned = async (handle?: SandboxBase<unknown>) => {
+      if (!owned) return;
+      const oid = owned.id;
+      owned = undefined;
+
+      if (options.key) {
+        await options.locator?.delete?.(options.key).catch(() => {});
+        forgetKey(provider, options.key);
+      }
+
+      forgetSandbox(provider, oid);
+      await (handle
+        ? handle.destroy().catch(() => provider.destroy(oid).catch(() => {}))
+        : provider.destroy(oid).catch(() => {}));
+    };
 
     try {
       validate(provider, options);
 
-      if (options.signal?.aborted)
-        throw new SandboxError(
-          "Creation aborted. Signal was already aborted. Retry with a fresh signal.",
-          { code: "aborted" },
-        );
+      if (options.signal?.aborted) throw abortErr("Signal was already aborted.");
       let info: SandboxInfo | undefined;
 
       if (options.key) {
@@ -278,34 +295,35 @@ export async function createSandbox(
           let abort = () => {};
 
           const cancellation = new Promise<never>((_, reject) => {
-            abort = () =>
-              reject(
-                new SandboxError(
-                  "Creation aborted. The signal was cancelled. Any late sandbox will be destroyed.",
-                  { code: "aborted" },
-                ),
-              );
+            abort = () => reject(abortErr("Any late sandbox will be destroyed."));
             signal.addEventListener("abort", abort, { once: true });
 
             if (signal.aborted) abort();
           });
 
+          const cleanupLate = (value: SandboxInfo) =>
+            created ? provider.destroy(value.id).catch(() => {}) : Promise.resolve();
+
           const arrival = pending.then(async (value) => {
             if (signal.aborted) {
-              if (created) await provider.destroy(value.id).catch(() => {});
-              throw new SandboxError(
-                "Creation aborted. Late sandbox destroyed. Retry with a fresh signal.",
-                { code: "aborted" },
-              );
+              await cleanupLate(value);
+              throw abortErr("Late sandbox destroyed.");
             }
 
             return value;
           });
 
-          trackCleanup(arrival);
-
           try {
             info = await Promise.race([arrival, cancellation]);
+          } catch (raceError) {
+            const late = arrival.then(
+              (value) => cleanupLate(value),
+              () => {},
+            );
+
+            trackCleanup(late);
+            holdLock(late);
+            throw raceError;
           } finally {
             signal.removeEventListener("abort", abort);
           }
@@ -315,12 +333,8 @@ export async function createSandbox(
       }
 
       if (options.signal?.aborted) {
-        if (owned) await provider.destroy(owned.id);
-        owned = undefined;
-        throw new SandboxError(
-          "Creation aborted. Sandbox arrived after cancellation and was destroyed. Retry with a fresh signal.",
-          { code: "aborted" },
-        );
+        await dropOwned();
+        throw abortErr("Late sandbox destroyed.");
       }
 
       if (options.key) {
@@ -329,38 +343,22 @@ export async function createSandbox(
       }
 
       if (options.signal?.aborted) {
-        if (owned) {
-          if (options.key) {
-            await options.locator?.delete?.(options.key).catch(() => {});
-            forgetKey(provider, options.key);
-          }
-
-          forgetSandbox(provider, owned.id);
-          await provider.destroy(owned.id).catch(() => {});
-          owned = undefined;
-        }
-
-        throw new SandboxError(
-          "Creation aborted. Sandbox arrived after cancellation and was destroyed. Retry with a fresh signal.",
-          { code: "aborted" },
-        );
+        await dropOwned();
+        throw abortErr("Late sandbox destroyed.");
       }
 
       const { makeHandle } = await import("./handle.js");
+      const handle = await makeHandle(provider, info, created, options, redactor);
 
-      return await makeHandle(provider, info, created, options, redactor);
-    } catch (error) {
-      if (owned) {
-        if (options.key) {
-          await options.locator?.delete?.(options.key).catch(() => {});
-          forgetKey(provider, options.key);
-        }
-
-        forgetSandbox(provider, owned.id);
-        // Creation already failed; that error is the one to report.
-        await provider.destroy(owned.id).catch(() => {});
+      if (options.signal?.aborted) {
+        if (owned) await dropOwned(handle);
+        else await handle.close().catch(() => {});
+        throw abortErr("Sandbox cleaned up.");
       }
 
+      return handle;
+    } catch (error) {
+      await dropOwned();
       throw redactor.error(error, provider.name);
     }
   }
@@ -418,7 +416,7 @@ export async function connectSandbox(
         // the handle rather than destroy what may be someone's keyed sandbox.
         const unread = provider.readsMetadataOnlyWhenRunning === true && info.state !== "running";
 
-        return await makeHandle(
+        const handle = await makeHandle(
           provider,
           info,
           false,
@@ -427,6 +425,16 @@ export async function connectSandbox(
           options.recoverSecrets ?? true,
           unread,
         );
+
+        if (options.signal?.aborted) {
+          await handle.close().catch(() => {});
+          throw new SandboxError(
+            "Connect aborted. Handle closed after cancellation. Retry with a fresh signal.",
+            { code: "aborted" },
+          );
+        }
+
+        return handle;
       } catch (error) {
         throw redactor.error(error, provider.name, id);
       }

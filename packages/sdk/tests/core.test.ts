@@ -1284,3 +1284,242 @@ test("keyed createSandbox aborts during locator.get, cached connect, key-lock wa
   expect(stored.size).toBe(0);
   expect(await base4.list({})).toEqual([]);
 });
+
+test("createSandbox handles microtask abort races, destroy failure on abort, keyed lock hold on cancel, queued waiter cancel, and handle setup abort", async () => {
+  // 1. Microtask-window abort (depths 0..5) never leaks a sandbox.
+  for (const depth of [0, 1, 2, 3, 4, 5]) {
+    const base = memory();
+    const ac = new AbortController();
+
+    const p: Provider = {
+      ...base,
+      create: async (input) => {
+        const created = await base.create(input);
+
+        let chain: Promise<void> = Promise.resolve();
+
+        for (let i = 0; i < depth; i++) chain = chain.then(() => {});
+        void chain.then(() => ac.abort());
+
+        return created;
+      },
+    };
+
+    try {
+      const box = await createSandbox(p, { signal: ac.signal });
+      await box.destroy();
+    } catch (error) {
+      expect(error).toMatchObject({ code: "aborted" });
+    }
+
+    await pause(15);
+    expect(await base.list({})).toEqual([]);
+  }
+
+  // 2. Failed destroy after abort still reports aborted and destroys at most once.
+  const baseDestroy = memory();
+  let destroyCalls = 0;
+  const acDestroy = new AbortController();
+
+  const failDestroy: Provider = {
+    ...baseDestroy,
+    create: async (input) => {
+      const created = await baseDestroy.create(input);
+      let chain: Promise<void> = Promise.resolve();
+
+      for (let i = 0; i < 4; i++) chain = chain.then(() => {});
+      void chain.then(() => acDestroy.abort());
+
+      return created;
+    },
+    destroy: async () => {
+      destroyCalls++;
+      throw new SandboxError("destroy broke", { code: "provider" });
+    },
+  };
+
+  await expect(createSandbox(failDestroy, { signal: acDestroy.signal })).rejects.toMatchObject({
+    code: "aborted",
+  });
+  expect(destroyCalls).toBe(1);
+
+  // 3. Cancelling a keyed create holds the local lock + locator lock until late cleanup finishes,
+  // so a second caller cannot receive a sandbox that the first caller later destroys.
+  const baseKeyed = memory();
+  let releaseCreate1!: () => void;
+
+  const create1Gate = new Promise<void>((resolveGate) => {
+    releaseCreate1 = resolveGate;
+  });
+
+  let create1Started!: () => void;
+
+  const create1Entered = new Promise<void>((resolveEntered) => {
+    create1Started = resolveEntered;
+  });
+
+  let createCount = 0;
+
+  const keyedProvider: Provider = {
+    ...baseKeyed,
+    keyMode: "best-effort",
+    create: async (input) => {
+      const info = await baseKeyed.create(input);
+      createCount++;
+
+      if (createCount === 1) {
+        create1Started();
+        await create1Gate;
+      }
+
+      return info;
+    },
+  };
+
+  let lockHeld = false;
+  let lockViolated = false;
+
+  const locator = {
+    get: async () => undefined,
+    set: async () => {},
+    delete: async () => {},
+    withLock: async <T>(_key: string, fn: () => Promise<T>): Promise<T> => {
+      if (lockHeld) lockViolated = true;
+      lockHeld = true;
+
+      try {
+        return await fn();
+      } finally {
+        lockHeld = false;
+      }
+    },
+  };
+
+  const acKeyed = new AbortController();
+
+  const c1 = createSandbox(keyedProvider, {
+    key: "race-key",
+    keyMode: "exact",
+    locator,
+    signal: acKeyed.signal,
+  });
+
+  await create1Entered;
+  acKeyed.abort();
+  await expect(c1).rejects.toMatchObject({ code: "aborted" });
+
+  // Second caller queues behind first caller's late cleanup instead of racing ahead.
+  let c2Resolved = false;
+
+  const c2 = createSandbox(keyedProvider, { key: "race-key", keyMode: "exact", locator }).then(
+    (box) => {
+      c2Resolved = true;
+
+      return box;
+    },
+  );
+
+  await pause(20);
+  expect(c2Resolved).toBe(false);
+  releaseCreate1();
+  const box2 = await c2;
+  expect(lockViolated).toBe(false);
+  expect((await box2.run("echo alive")).stdout).toBe("alive\n");
+  await box2.destroy();
+
+  // 4. Aborting queued waiter B never lets third caller C bypass active holder A.
+  const baseQueue = memory();
+  let releaseA!: () => void;
+
+  const gateA = new Promise<void>((resolveGate) => {
+    releaseA = resolveGate;
+  });
+
+  let aEntered!: () => void;
+
+  const aStarted = new Promise<void>((resolveEntered) => {
+    aEntered = resolveEntered;
+  });
+
+  let queueCreates = 0;
+
+  const queueProvider: Provider = {
+    ...baseQueue,
+    keyMode: "best-effort",
+    create: async (input) => {
+      queueCreates++;
+
+      if (queueCreates === 1) {
+        aEntered();
+        await gateA;
+      }
+
+      return baseQueue.create(input);
+    },
+  };
+
+  const callA = createSandbox(queueProvider, { key: "q-key" });
+  await aStarted;
+
+  const acB = new AbortController();
+  const callB = createSandbox(queueProvider, { key: "q-key", signal: acB.signal });
+  await pause(10);
+  acB.abort();
+  await expect(callB).rejects.toMatchObject({ code: "aborted" });
+
+  let cCompleted = false;
+
+  const callC = createSandbox(queueProvider, { key: "q-key" }).then((box) => {
+    cCompleted = true;
+
+    return box;
+  });
+
+  await pause(20);
+  expect(cCompleted).toBe(false);
+  releaseA();
+  const [boxA, boxC] = await Promise.all([callA, callC]);
+  expect(boxA.id).toBe(boxC.id);
+  await boxC.close();
+  await boxA.destroy();
+
+  // 5. Aborting during makeHandle() setup (trackChanges initial checkpoint) destroys the sandbox.
+  const baseSetup = memory();
+  let releaseList!: () => void;
+
+  const listGate = new Promise<void>((resolveGate) => {
+    releaseList = resolveGate;
+  });
+
+  let listEntered!: () => void;
+
+  const listStarted = new Promise<void>((resolveEntered) => {
+    listEntered = resolveEntered;
+  });
+
+  let stalledOnce = false;
+
+  const slowSetup: Provider = {
+    ...baseSetup,
+    files: {
+      ...baseSetup.files,
+      list: async (id, path) => {
+        if (!stalledOnce) {
+          stalledOnce = true;
+          listEntered();
+          await listGate;
+        }
+
+        return baseSetup.files.list(id, path);
+      },
+    },
+  };
+
+  const acSetup = new AbortController();
+  const setupCall = createSandbox(slowSetup, { trackChanges: true, signal: acSetup.signal });
+  await listStarted;
+  acSetup.abort();
+  releaseList();
+  await expect(setupCall).rejects.toMatchObject({ code: "aborted" });
+  expect(await baseSetup.list({})).toEqual([]);
+});

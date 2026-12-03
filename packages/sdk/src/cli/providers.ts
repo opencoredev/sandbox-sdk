@@ -415,7 +415,14 @@ class MinimalTomlParser {
 
     if (raw === "false") return false;
 
-    if (TOML_INT_RE.test(raw)) return Number(raw.replaceAll("_", ""));
+    if (TOML_INT_RE.test(raw)) {
+      const parsed = Number(raw.replaceAll("_", ""));
+
+      if (!Number.isSafeInteger(parsed))
+        throw new TomlParseError(`TOML integer out of safe range: ${raw}`);
+
+      return parsed;
+    }
 
     if (TOML_FLOAT_RE.test(raw)) return Number(raw.replaceAll("_", ""));
 

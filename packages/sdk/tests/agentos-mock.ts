@@ -1,5 +1,13 @@
 import { spawn } from "node:child_process";
-import { chmodSync, lstatSync, promises as fs } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  promises as fs,
+  readSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -82,6 +90,11 @@ export class MockAgentOs {
         return {
           lstatSync: (path: string) => lstatSync(this.mapped(path)),
           chmodSync: (path: string, mode: number) => chmodSync(this.mapped(path), mode),
+          openSync: (path: string, flags: string) => openSync(this.mapped(path), flags),
+          fstatSync: (fd: number) => fstatSync(fd),
+          readSync: (fd: number, buf: Uint8Array, offset: number, length: number, pos: number) =>
+            readSync(fd, buf, offset, length, pos),
+          closeSync: (fd: number) => closeSync(fd),
         };
       }),
     }),

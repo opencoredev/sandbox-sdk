@@ -972,5 +972,44 @@ describe("files.append, files.copy, files.move, files.chmod", () => {
     await expect(noRangeBox.files.copy("small.txt", "small2.txt")).rejects.toMatchObject({
       code: "unsupported",
     });
+
+    // 3. Confirmed upfront write refusal during RPC append rolls back existing file mode (0400)
+    // and removes empty placeholder for missing files.
+    const baseRefuse = memory();
+
+    const refuseDataWrite: Provider = {
+      ...baseRefuse,
+      files: {
+        ...baseRefuse.files,
+        writeSupportsMode: false,
+        write: async (id, path, data) => {
+          if (
+            data.length > 0 &&
+            (path === "/workspace/ro-append.txt" || path === "/workspace/new-refused.txt")
+          )
+            throw new SandboxError("write refused", { code: "unsupported", retryable: false });
+
+          return baseRefuse.files.write(id, path, data);
+        },
+      },
+    };
+
+    await using refuseBox = await createSandbox(refuseDataWrite);
+    await baseRefuse.files.write(
+      refuseBox.id,
+      "/workspace/ro-append.txt",
+      new TextEncoder().encode("keep"),
+    );
+    await refuseBox.files.chmod("ro-append.txt", 0o400);
+
+    await expect(
+      refuseBox.files.append("ro-append.txt", "more", { mode: 0o600 }),
+    ).rejects.toMatchObject({ code: "unsupported" });
+    expect((await refuseBox.files.stat("ro-append.txt")).mode).toBe(0o400);
+
+    await expect(
+      refuseBox.files.append("new-refused.txt", "more", { mode: 0o600 }),
+    ).rejects.toMatchObject({ code: "unsupported" });
+    expect(await refuseBox.files.exists("new-refused.txt")).toBe(false);
   });
 });
