@@ -467,9 +467,10 @@ try:
    fst=os.fstat(fd)
    if not stat.S_ISREG(fst.st_mode):sys.exit(5)
    mutated=True
-   if mode is not None:os.fchmod(fd,mode)
    v=memoryview(data)
    while v:v=v[os.write(fd,v):]
+   # Apply fchmod after write so Linux does not strip requested setuid/setgid bits on write.
+   if mode is not None:os.fchmod(fd,mode)
   finally:os.close(fd)
  finally:os.close(pfd)
 except SystemExit:raise
@@ -546,13 +547,16 @@ try:
       sys.exit(6)
      except OSError as e:
       if e.errno in (errno.ENOSYS,errno.EINVAL,errno.EOPNOTSUPP):
+       try:rmtree_fd(dpfd,tmp)
+       except Exception:pass
+       # Atomic no-replace directory creation without renameat2: mkdir fails atomically on EEXIST.
+       try:os.mkdir(dname,0o700,dir_fd=dpfd)
+       except FileExistsError:sys.exit(6)
+       dfd_new=os.open(dname,os.O_RDONLY|ODIR|NOFOLLOW,dir_fd=dpfd)
        try:
-        os.lstat(dname,dir_fd=dpfd)
-        try:rmtree_fd(dpfd,tmp)
-        except Exception:pass
-        sys.exit(6)
-       except FileNotFoundError:
-        os.replace(tmp,dname,src_dir_fd=dpfd,dst_dir_fd=dpfd)
+        copy_dir_contents_fd(sfd,dfd_new,mark)
+        os.fchmod(dfd_new,stat.S_IMODE(sst.st_mode))
+       finally:os.close(dfd_new)
       else:
        try:rmtree_fd(dpfd,tmp)
        except Exception:pass
@@ -636,7 +640,7 @@ try:
       elif e.errno in (errno.ENOSYS,errno.EINVAL,errno.EOPNOTSUPP):
        if stat.S_ISREG(sst.st_mode):
         try:
-         os.link(sname,dname,src_dir_fd=spfd,dst_dir_fd=dpfd)
+         os.link(sname,dname,src_dir_fd=spfd,dst_dir_fd=dpfd,follow_symlinks=False)
         except FileExistsError:sys.exit(6)
         except OSError as le:
          if le.errno==errno.EXDEV:exdev=True
@@ -645,20 +649,21 @@ try:
          try:os.unlink(sname,dir_fd=spfd)
          except Exception:sys.exit(71)
        else:
-        try:
-         os.lstat(dname,dir_fd=dpfd);sys.exit(6)
-        except FileNotFoundError:
-         os.replace(sname,dname,src_dir_fd=spfd,dst_dir_fd=dpfd)
+        sys.exit(10)
       else:raise
     else:
      mark()
-     if dst is not None and stat.S_ISDIR(dst.st_mode):
-      bak=".%s.%s.sdk-mv"%(dname,os.urandom(6).hex())
-      os.replace(dname,bak,src_dir_fd=dpfd,dst_dir_fd=dpfd)
-     os.replace(sname,dname,src_dir_fd=spfd,dst_dir_fd=dpfd)
-     if bak is not None:
-      try:rmtree_fd(dpfd,bak)
-      except Exception:pass
+     if dst is not None and stat.S_ISREG(sst.st_mode) and sst.st_dev==dst.st_dev and sst.st_ino==dst.st_ino:
+      # Hard links to the same inode: rename() is a POSIX no-op, so unlink source name.
+      os.unlink(sname,dir_fd=spfd)
+     else:
+      if dst is not None and stat.S_ISDIR(dst.st_mode):
+       bak=".%s.%s.sdk-mv"%(dname,os.urandom(6).hex())
+       os.replace(dname,bak,src_dir_fd=dpfd,dst_dir_fd=dpfd)
+      os.replace(sname,dname,src_dir_fd=spfd,dst_dir_fd=dpfd)
+      if bak is not None:
+       try:rmtree_fd(dpfd,bak)
+       except Exception:pass
     if not exdev:sys.exit(0)
    except OSError as e:
     if bak is not None:
@@ -739,11 +744,17 @@ try:
    if e.errno==errno.ELOOP:sys.exit(4)
    if e.errno==errno.ENOENT:sys.exit(2)
    if e.errno==errno.EACCES:
-    st=os.lstat(leaf,dir_fd=pfd)
-    if stat.S_ISLNK(st.st_mode):sys.exit(4)
-    mutated=True
-    os.chmod(leaf,mode,dir_fd=pfd)
-    sys.exit(0)
+    opath=getattr(os,"O_PATH",0)
+    if opath:
+     fd2=os.open(leaf,opath|NOFOLLOW,dir_fd=pfd)
+     try:
+      st2=os.fstat(fd2)
+      if stat.S_ISLNK(st2.st_mode):sys.exit(4)
+      mutated=True
+      os.chmod("/proc/self/fd/%d"%fd2,mode)
+      sys.exit(0)
+     finally:os.close(fd2)
+    sys.exit(70)
    raise
   try:
    mutated=True
@@ -1100,15 +1111,18 @@ export function makeFiles(
     rootMode: number | undefined,
     entries: readonly StagedTreeEntry[],
   ) {
+    // Create directories writable first, populate all files, then apply directory modes bottom-up
+    // so read-only source directories (e.g. 0555) copy cleanly.
+    const dirModes: { path: string; mode: number }[] = [];
     await fs.mkdir(id, dest);
 
-    if (rootMode !== undefined) await applyMode([dest], rootMode);
+    if (rootMode !== undefined) dirModes.push({ path: dest, mode: rootMode });
 
     for (const item of entries) {
       if (item.kind === "dir") {
         await fs.mkdir(id, item.dest);
 
-        if (item.mode !== undefined) await applyMode([item.dest], item.mode);
+        if (item.mode !== undefined) dirModes.push({ path: item.dest, mode: item.mode });
       } else {
         const writeOptions = item.mode !== undefined ? { mode: item.mode } : undefined;
         await fs.write(id, item.dest, item.bytes ?? new Uint8Array(0), writeOptions);
@@ -1116,6 +1130,45 @@ export function makeFiles(
         if (item.mode !== undefined && !fs.writeSupportsMode)
           await applyMode([item.dest], item.mode);
       }
+    }
+
+    for (let index = dirModes.length - 1; index >= 0; index--) {
+      const entry = dirModes[index];
+
+      if (entry) await applyMode([entry.path], entry.mode);
+    }
+  }
+
+  async function replaceDirTreeRpc(
+    dest: string,
+    targetLabel: string,
+    opLabel: string,
+    srcMode: number | undefined,
+    staged: readonly StagedTreeEntry[],
+    destStat: FileInfo | undefined,
+  ) {
+    // Back up existing destination tree in memory before removing it so a destination write
+    // failure can restore the original directory instead of losing data.
+    const backup = destStat ? await stageTreeRpc(dest, dest) : undefined;
+
+    if (destStat) await fs.remove(id, dest, { recursive: true });
+
+    try {
+      await writeStagedTreeRpc(dest, srcMode, staged);
+    } catch (error) {
+      if (destStat && backup) {
+        try {
+          await fs.remove(id, dest, { recursive: true }).catch(() => {});
+          await writeStagedTreeRpc(dest, destStat.mode, backup);
+        } catch (rollbackError) {
+          throw new SandboxError(
+            `${opLabel} outcome unknown at ${targetLabel}. Replacing the destination failed and restoring the previous directory also failed. Inspect ${targetLabel} before retrying.`,
+            { code: "outcome_unknown", cause: redactor.error(rollbackError, provider.name, id) },
+          );
+        }
+      }
+
+      throw error;
     }
   }
 
@@ -1483,7 +1536,21 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
             if (!fs.writeCreatesParents) await fs.mkdir(id, parent);
             await fs.write(id, dest, combined, options);
 
-            if (mode !== undefined && !fs.writeSupportsMode) await applyMode([dest], mode);
+            if (mode !== undefined && !fs.writeSupportsMode) {
+              try {
+                await applyMode([dest], mode);
+              } catch (error) {
+                // Bytes are already committed; mark non-retryable outcome_unknown so withRetry cannot append twice.
+                throw new SandboxError(
+                  `File append outcome unknown at ${path}. Data was appended, but applying mode ${mode.toString(8)} failed. Inspect file contents and permissions before retrying.`,
+                  {
+                    code: "outcome_unknown",
+                    retryable: false,
+                    cause: redactor.error(error, provider.name, id),
+                  },
+                );
+              }
+            }
           });
         }),
       ),
@@ -1569,24 +1636,8 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
           }
 
           if (srcStat.type === "directory") {
-            // Stage full source tree and verify destination has no symlinks before mutating target.
             const staged = await stageTreeRpc(src, dest);
-
-            if (destStat) {
-              await rejectSymlinkDescendants(dest);
-              await fs.remove(id, dest, { recursive: true });
-            }
-
-            try {
-              await writeStagedTreeRpc(dest, srcStat.mode, staged);
-            } catch (error) {
-              if (destStat)
-                throw new SandboxError(
-                  `File copy outcome unknown at ${target}. The previous directory was removed before writing the copy completed. Inspect ${target} before retrying.`,
-                  { code: "outcome_unknown", cause: redactor.error(error, provider.name, id) },
-                );
-              throw error;
-            }
+            await replaceDirTreeRpc(dest, target, "File copy", srcStat.mode, staged, destStat);
 
             return;
           }
@@ -1633,6 +1684,12 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
             if (exitCode === 7) invalid(`Cannot overwrite ${target} with a different file type`);
 
             if (exitCode === 9) invalid("Cannot move a directory into or over its own hierarchy");
+
+            if (exitCode === 10)
+              throw new SandboxError(
+                "Atomic no-replace directory move is unsupported on this kernel or filesystem.",
+                { code: "unsupported" },
+              );
 
             if (exitCode === 71)
               throw new SandboxError(
@@ -1682,24 +1739,8 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
           }
 
           if (srcStat.type === "directory") {
-            // Read and validate the entire source tree before touching the existing destination.
             const staged = await stageTreeRpc(src, dest);
-
-            if (destStat) {
-              await rejectSymlinkDescendants(dest);
-              await fs.remove(id, dest, { recursive: true });
-            }
-
-            try {
-              await writeStagedTreeRpc(dest, srcStat.mode, staged);
-            } catch (error) {
-              if (destStat)
-                throw new SandboxError(
-                  `File move outcome unknown at ${source}. The previous destination ${target} was removed before writing completed. Inspect both paths before retrying.`,
-                  { code: "outcome_unknown", cause: redactor.error(error, provider.name, id) },
-                );
-              throw error;
-            }
+            await replaceDirTreeRpc(dest, target, "File move", srcStat.mode, staged, destStat);
           } else {
             const bytes = await fs.read(id, src);
 

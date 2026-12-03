@@ -3,6 +3,7 @@ import { createSandbox } from "../src/index.js";
 import { Redactor } from "../src/errors.js";
 import { memory } from "../src/memory.js";
 import { chunkRedactor } from "../src/chunk-redactor.js";
+import { shellProvider } from "./shell-provider.js";
 
 describe("Redactor derived printed forms", () => {
   const secret = "sk_live_a/b+c=d'e\"f 1234567890";
@@ -170,5 +171,33 @@ describe("Redactor derived printed forms", () => {
     expect(joined).toContain("[REDACTED]");
     expect(joined).not.toContain(b64.slice(0, 24));
     expect(joined).not.toContain(b64.slice(64));
+  });
+
+  test("redacts encoded secrets split mid-record across detached shellProvider log pages (#9)", async () => {
+    const token = "sk_live_detached_pagination_secret_778899";
+    const hex = Buffer.from(token, "utf8").toString("hex");
+    const posix = await shellProvider();
+
+    await using box = await createSandbox(posix, { secrets: { TOKEN: token } });
+    const proc = await box.start(`printf 'hdr_%s_end\\n' '${hex}'`, { name: "detached-hex" });
+    await proc.wait({ timeoutMs: 5_000 });
+
+    let all = "";
+    let cursor: string | undefined;
+
+    // 14-byte pages split right through the middle of the single detached record.
+    for (let i = 0; i < 40; i++) {
+      const page = await proc.logs({ after: cursor, maxBytes: 14 });
+      all += page.text;
+      cursor = page.nextCursor;
+
+      if (!page.truncated) break;
+    }
+
+    expect(all).toContain("[REDACTED]");
+    expect(all).not.toContain(hex.slice(0, 12));
+    expect(all).not.toContain(hex.slice(-12));
+    expect(all).toContain("hdr_");
+    expect(all).toContain("_end");
   });
 });

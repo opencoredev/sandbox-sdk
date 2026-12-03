@@ -3,6 +3,7 @@ import type { OutputChunk, Provider } from "./provider.js";
 import { invalid, Redactor, type SandboxError } from "./errors.js";
 import type { RunHandle, RunOptions, RunResult } from "./types.js";
 import { quote } from "./shared/shell.js";
+import { setLongTimeout } from "./retry.js";
 import { chunkRedactor } from "./chunk-redactor.js";
 
 export { chunkRedactor };
@@ -282,35 +283,8 @@ export class OutputBus {
   }
 }
 
-// Node's setTimeout overflows 32-bit signed ms (> 2_147_483_647) to 1ms; chain hops safely.
-const maxTimerMs = 2_147_483_647;
-
-function armTimeout(ms: number, onTimeout: () => void): () => void {
-  const deadline = Date.now() + ms;
-  let cancelled = false;
-  let handle: ReturnType<typeof setTimeout> | undefined;
-
-  const schedule = () => {
-    if (cancelled) return;
-    const remaining = deadline - Date.now();
-
-    if (remaining <= 0) {
-      onTimeout();
-
-      return;
-    }
-
-    handle = setTimeout(schedule, Math.min(remaining, maxTimerMs));
-  };
-
-  schedule();
-
-  return () => {
-    cancelled = true;
-
-    if (handle !== undefined) clearTimeout(handle);
-  };
-}
+// Adapters may hand timeoutMs directly to Node timers / AbortSignal.timeout (32-bit signed max).
+const maxProviderTimeoutMs = 2_147_483_647;
 
 export interface RunObservation {
   readonly command: string;
@@ -367,7 +341,7 @@ export function makeRun(
         };
 
         options.signal?.addEventListener("abort", abort, { once: true });
-        const cancelTimer = armTimeout(timeoutMs, abort);
+        const cancelTimer = setLongTimeout(abort, timeoutMs);
         const activePath = `/tmp/.sandbox-sdk/runs/${crypto.randomUUID()}`;
         let completed = false;
         const finish = trackRun(provider.name, id);
@@ -407,7 +381,7 @@ export function makeRun(
                 cwd,
                 env: { ...baseEnv, ...options.env, ...defaults },
                 stdin: options.stdin,
-                timeoutMs,
+                timeoutMs: Math.min(timeoutMs, maxProviderTimeoutMs),
                 signal: controller.signal,
                 streaming,
                 envMode: options.env === undefined ? "sandbox" : undefined,

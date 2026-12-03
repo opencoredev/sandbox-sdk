@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { createSandbox, SandboxError } from "../src/index.js";
+import { createSandbox, SandboxError, withRetry } from "../src/index.js";
 import { memory } from "../src/memory.js";
 import type { Provider } from "../src/provider.js";
 import { shellProvider } from "./shell-provider.js";
@@ -328,5 +328,108 @@ describe("files.append, files.copy, files.move, files.chmod", () => {
       code: "outcome_unknown",
     });
     expect(rpcWrites).toBe(0);
+
+    // #7: POSIX append preserves requested special bits (setuid 04755) instead of clearing them on write.
+    await box.files.append("suid.txt", "payload", { mode: 0o4755 });
+    expect((await box.run("stat -c %a /workspace/suid.txt")).stdout.trim()).toBe("4755");
+
+    // #8: Moving between two hard-link names removes the source name cleanly.
+    await box.files.write("hl-a.txt", "shared");
+    await box.run("ln /workspace/hl-a.txt /workspace/hl-b.txt");
+    await box.files.move("hl-a.txt", "hl-b.txt");
+    expect(await box.files.exists("hl-a.txt")).toBe(false);
+    expect(await box.files.read("hl-b.txt")).toBe("shared");
+
+    // #10: timeoutMs > 2_147_483_647 works on real shellProvider (non-memory adapter) without collapsing to 1ms.
+    const longShell = await box.run("echo long-shell-ok", { timeoutMs: 2_147_483_648 });
+    expect(longShell.ok).toBe(true);
+    expect(longShell.stdout).toBe("long-shell-ok\n");
+  });
+
+  test("RPC rollback restores destination dir on write failure, non-retryable append mode error prevents replay, and 0555 dir copies cleanly", async () => {
+    // #1: Destination write failure rolls back and restores original destination directory.
+    const base = memory();
+    let failNextDestWrite = false;
+
+    const flakyDest: Provider = {
+      ...base,
+      files: {
+        ...base.files,
+        write: async (id, path, data, opts) => {
+          if (failNextDestWrite && path.startsWith("/workspace/dst/")) {
+            failNextDestWrite = false;
+            throw new SandboxError("transient write failure", { code: "unavailable" });
+          }
+
+          return base.files.write(id, path, data, opts);
+        },
+      },
+    };
+
+    await using box = await createSandbox(flakyDest);
+    await box.files.write({ "src/new.txt": "fresh", "dst/old.txt": "keep-me" });
+    failNextDestWrite = true;
+    await expect(box.files.move("src", "dst")).rejects.toMatchObject({ code: "unavailable" });
+    expect(await box.files.read("dst/old.txt")).toBe("keep-me");
+    expect(await box.files.read("src/new.txt")).toBe("fresh");
+
+    // #2: Retryable chmod failure after RPC append throws non-retryable outcome_unknown so withRetry never appends twice.
+    const base2 = memory();
+    let chmodCalls = 0;
+
+    const flakyChmod: Provider = {
+      ...base2,
+      files: {
+        ...base2.files,
+        writeSupportsMode: false,
+        chmod: async (id, path, mode) => {
+          chmodCalls++;
+
+          if (chmodCalls === 1) throw new SandboxError("transient chmod", { code: "unavailable" });
+
+          return base2.files.chmod?.(id, path, mode);
+        },
+      },
+    };
+
+    await using box2 = await createSandbox(flakyChmod);
+
+    await expect(
+      withRetry(() => box2.files.append("once.log", "A", { mode: 0o600 }), {
+        attempts: 3,
+      }),
+    ).rejects.toMatchObject({ code: "outcome_unknown", retryable: false });
+    expect(await box2.files.read("once.log")).toBe("A");
+
+    // #6: RPC recursive copy of a 0555 read-only directory populates children before applying 0555.
+    const base3 = memory();
+    const roDirs = new Set<string>();
+
+    const enforceRoDir: Provider = {
+      ...base3,
+      files: {
+        ...base3.files,
+        chmod: async (id, path, mode) => {
+          if (mode === 0o555) roDirs.add(path);
+          else roDirs.delete(path);
+
+          return base3.files.chmod?.(id, path, mode);
+        },
+        write: async (id, path, data, opts) => {
+          const parent = path.slice(0, path.lastIndexOf("/"));
+
+          if (roDirs.has(parent)) throw new SandboxError("EACCES", { code: "provider" });
+
+          return base3.files.write(id, path, data, opts);
+        },
+      },
+    };
+
+    await using box3 = await createSandbox(enforceRoDir);
+    await box3.files.write("ro/inner.txt", "hello");
+    await box3.files.chmod("ro", 0o555);
+    await box3.files.copy("ro", "ro-copy", { recursive: true });
+    expect(await box3.files.read("ro-copy/inner.txt")).toBe("hello");
+    expect((await box3.files.stat("ro-copy")).mode).toBe(0o555);
   });
 });

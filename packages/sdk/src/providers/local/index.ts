@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { Provider, SandboxInfo, FileInfo, CreateInput, Labels } from "../../provider.js";
 import { SandboxError } from "../../errors.js";
 import { quote } from "../../shared/shell.js";
-import { isString } from "../../shared/narrow.js";
+import { isNumber, isString } from "../../shared/narrow.js";
 import {
   Docker,
   object,
@@ -262,7 +262,7 @@ export function local(options: LocalOptions = {}): LocalProvider {
   const node = (id: string, script: string, args: string[] = [], stdin?: string) =>
     raw(id, ["node", "-e", script, ...args], stdin);
 
-  const statScript = `const fs=require('fs'); const p=require('path'); const stat=x=>{const s=fs.lstatSync(x);return {path:x,type:s.isSymbolicLink()?'symlink':s.isDirectory()?'directory':'file',size:s.size,modifiedAt:s.mtimeMs}};`;
+  const statScript = `const fs=require('fs'); const p=require('path'); const stat=x=>{const s=fs.lstatSync(x);return {path:x,type:s.isSymbolicLink()?'symlink':s.isDirectory()?'directory':'file',size:s.size,modifiedAt:s.mtimeMs,mode:s.mode&0o7777}};`;
 
   function fileInfo(value: DockerJson): FileInfo {
     const item = object(value);
@@ -271,12 +271,22 @@ export function local(options: LocalOptions = {}): LocalProvider {
     if (type !== "file" && type !== "directory" && type !== "symlink")
       throw failure("Invalid file type");
 
-    return {
-      path: string(item.path),
-      type,
-      size: number(item.size),
-      modifiedAt: number(item.modifiedAt),
-    };
+    const mode = isNumber(item.mode) ? item.mode : undefined;
+
+    return mode !== undefined
+      ? {
+          path: string(item.path),
+          type,
+          size: number(item.size),
+          modifiedAt: number(item.modifiedAt),
+          mode,
+        }
+      : {
+          path: string(item.path),
+          type,
+          size: number(item.size),
+          modifiedAt: number(item.modifiedAt),
+        };
   }
 
   const provider: LocalProvider = {

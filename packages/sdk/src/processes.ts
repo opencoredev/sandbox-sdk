@@ -1,7 +1,7 @@
 import { posix } from "node:path";
 import type { Provider, Preview, NativeProcess } from "./provider.js";
 import type { Files } from "./files.js";
-import { encodeChunk, decodePage } from "./logs.js";
+import { encodeChunk, decodePage, decodePrefixWindow } from "./logs.js";
 import { parseLineCursor, parseProcessRecord, parseRestartRecord } from "./core/process-records.js";
 import { SandboxError, invalid, isNotFound, waitDeadlineErrors, type Redactor } from "./errors.js";
 import { setLongTimeout } from "./retry.js";
@@ -434,15 +434,9 @@ export function makeProcesses(
       const offset = base + start + decoded.offset;
       const contextWindow = Math.min(16_384, Math.max(256, redactor.maxLength));
 
-      // Decode bounded lookbehind and lookahead from the already-fetched buffer so secrets
-      // spanning page or line boundaries are still scrubbed without advancing nextCursor.
-      const beforeText =
-        relOffset > 0
-          ? decodePage(bytes.subarray(0, relOffset), 0, relOffset, base + start, false)
-              .events.map((event) => event.text)
-              .join("")
-              .slice(-contextWindow)
-          : "";
+      // Decode bounded lookbehind (including any partial record ending at relOffset) and lookahead
+      // from the already-fetched buffer so secrets spanning page or line boundaries are still scrubbed.
+      const beforeText = relOffset > 0 ? decodePrefixWindow(bytes, relOffset, contextWindow) : "";
 
       const afterText =
         decoded.offset < bytes.length

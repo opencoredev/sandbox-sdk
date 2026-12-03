@@ -91,3 +91,34 @@ export function decodePage(
 
   return { events, offset: position };
 }
+
+/**
+ * Decode up to `maxChars` of trailing log text immediately preceding `endOffset`,
+ * including any incomplete record whose delimiter lies at or after `endOffset`.
+ * Used for boundary-safe redaction lookbehind without advancing page cursors.
+ */
+export function decodePrefixWindow(bytes: Uint8Array, endOffset: number, maxChars: number): string {
+  const limit = Math.min(endOffset, bytes.length);
+
+  if (limit <= 0 || maxChars <= 0) return "";
+  const buffer = Buffer.from(bytes.buffer, bytes.byteOffset, limit);
+  let out = "";
+  let position = 0;
+
+  while (position < buffer.length) {
+    const prefix = buffer[position];
+    const bodyStart = position + 1;
+
+    if (bodyStart > buffer.length) break;
+    const delimiter = buffer.indexOf(10, bodyStart);
+    const bodyEnd = delimiter < 0 ? buffer.length : delimiter;
+    out += buffer.subarray(bodyStart, bodyEnd).toString();
+
+    if (delimiter < 0) break;
+
+    if (prefix === 79 || prefix === 69) out += "\n";
+    position = delimiter + 1;
+  }
+
+  return out.length > maxChars ? out.slice(out.length - maxChars) : out;
+}
