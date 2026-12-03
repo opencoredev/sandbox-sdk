@@ -757,6 +757,9 @@ export async function serveMcpStdio(
 
   const iterator = input[Symbol.asyncIterator]();
   const pendingFrames: PendingFrame[] = [];
+  let pendingHead = 0;
+  let backpressuredFrames = 0;
+  let backpressuredBytes = 0;
   const maxBackpressuredFrames = 16;
   const maxBackpressuredBytes = Math.max(16 * 1024, maxBytes);
   const oversizedFrameCharge = Math.max(128, Math.min(maxBytes, 1024));
@@ -766,20 +769,79 @@ export async function serveMcpStdio(
   let eofFlushed = false;
   let pullingUnderBackpressure = false;
 
-  const isBackpressuredLookaheadFull = (): boolean => {
-    let frames = 0;
-    let bytes = 0;
+  const frameCharge = (frame: PendingFrame): number =>
+    frame.kind === "oversized" ? oversizedFrameCharge : frame.bytes;
 
-    for (const frame of pendingFrames) {
-      if (!frame.backpressured) continue;
-      frames++;
-      bytes += frame.kind === "oversized" ? oversizedFrameCharge : frame.bytes;
+  const pendingFrameCount = (): number => pendingFrames.length - pendingHead;
 
-      if (frames >= maxBackpressuredFrames || bytes >= maxBackpressuredBytes) return true;
+  const pushPendingFrame = (frame: PendingFrame): void => {
+    pendingFrames.push(frame);
+
+    if (frame.backpressured) {
+      backpressuredFrames++;
+      backpressuredBytes += frameCharge(frame);
+    }
+  };
+
+  const shiftPendingFrame = (): PendingFrame | undefined => {
+    if (pendingHead >= pendingFrames.length) return undefined;
+    const frame = pendingFrames[pendingHead++];
+
+    if (pendingHead > 64 && pendingHead * 2 >= pendingFrames.length) {
+      pendingFrames.splice(0, pendingHead);
+      pendingHead = 0;
+    } else if (pendingHead === pendingFrames.length) {
+      pendingFrames.length = 0;
+      pendingHead = 0;
     }
 
-    return false;
+    if (frame?.backpressured) {
+      backpressuredFrames = Math.max(0, backpressuredFrames - 1);
+      backpressuredBytes = Math.max(0, backpressuredBytes - frameCharge(frame));
+    }
+
+    return frame;
   };
+
+  const removePendingFrameAt = (index: number): void => {
+    const [removed] = pendingFrames.splice(index, 1);
+
+    if (removed?.backpressured) {
+      backpressuredFrames = Math.max(0, backpressuredFrames - 1);
+      backpressuredBytes = Math.max(0, backpressuredBytes - frameCharge(removed));
+    }
+
+    if (pendingHead >= pendingFrames.length) {
+      pendingFrames.length = 0;
+      pendingHead = 0;
+    }
+  };
+
+  const replacePendingFrameAt = (index: number, next: PendingFrame): void => {
+    const prev = pendingFrames[index];
+
+    if (prev?.backpressured) {
+      backpressuredFrames = Math.max(0, backpressuredFrames - 1);
+      backpressuredBytes = Math.max(0, backpressuredBytes - frameCharge(prev));
+    }
+
+    pendingFrames[index] = next;
+
+    if (next.backpressured) {
+      backpressuredFrames++;
+      backpressuredBytes += frameCharge(next);
+    }
+  };
+
+  const clearPendingFrames = (): void => {
+    pendingFrames.length = 0;
+    pendingHead = 0;
+    backpressuredFrames = 0;
+    backpressuredBytes = 0;
+  };
+
+  const isBackpressuredLookaheadFull = (): boolean =>
+    backpressuredFrames >= maxBackpressuredFrames || backpressuredBytes >= maxBackpressuredBytes;
 
   const startPull = (): Promise<IteratorResult<Uint8Array | string>> => {
     if (queuedStep !== undefined) return Promise.resolve(queuedStep);
@@ -823,7 +885,7 @@ export async function serveMcpStdio(
 
     if (targetKey === undefined) return;
 
-    for (let i = 0; i < pendingFrames.length;) {
+    for (let i = pendingHead; i < pendingFrames.length;) {
       const frame = pendingFrames[i];
 
       if (!frame || frame.kind !== "line") {
@@ -838,7 +900,7 @@ export async function serveMcpStdio(
         isRequestId(parsed.id) &&
         JSON.stringify(parsed.id) === targetKey
       ) {
-        pendingFrames.splice(i, 1);
+        removePendingFrameAt(i);
         continue;
       }
 
@@ -854,19 +916,19 @@ export async function serveMcpStdio(
 
         if (remaining.length !== parsed.length) {
           if (remaining.length === 0) {
-            pendingFrames.splice(i, 1);
+            removePendingFrameAt(i);
             continue;
           }
 
           const updated = JSON.stringify(remaining);
           const updatedBytes = Buffer.byteLength(updated);
 
-          pendingFrames[i] = {
+          replacePendingFrameAt(i, {
             kind: "line",
             line: updated,
             bytes: updatedBytes,
             backpressured: frame.backpressured,
-          };
+          });
         }
       }
 
@@ -921,7 +983,7 @@ export async function serveMcpStdio(
         const rewritten = JSON.stringify(nonCancel);
         const bytes = Buffer.byteLength(rewritten);
 
-        pendingFrames.push({
+        pushPendingFrame({
           kind: "line",
           line: rewritten,
           bytes,
@@ -934,7 +996,7 @@ export async function serveMcpStdio(
 
     const bytes = Buffer.byteLength(line);
 
-    pendingFrames.push({
+    pushPendingFrame({
       kind: "line",
       line,
       bytes,
@@ -967,7 +1029,7 @@ export async function serveMcpStdio(
           discarding = true;
           buffered = "";
           bufferedBytes = 0;
-          pendingFrames.push({ kind: "oversized", backpressured: pullingUnderBackpressure });
+          pushPendingFrame({ kind: "oversized", backpressured: pullingUnderBackpressure });
 
           return;
         }
@@ -984,7 +1046,7 @@ export async function serveMcpStdio(
       if (bufferedBytes + partBytes > maxBytes) {
         buffered = "";
         bufferedBytes = 0;
-        pendingFrames.push({ kind: "oversized", backpressured: pullingUnderBackpressure });
+        pushPendingFrame({ kind: "oversized", backpressured: pullingUnderBackpressure });
       } else {
         const line = buffered + part;
         buffered = "";
@@ -1031,12 +1093,12 @@ export async function serveMcpStdio(
   }
 
   function drainPendingFrames(): void {
-    while (pendingFrames.length > 0 && !signal?.aborted) {
+    while (pendingFrameCount() > 0 && !signal?.aborted) {
       const limit = inFlight.size === 0 ? maxPendingWrites : maxInFlightWrites;
 
       if (pendingWrites >= limit) return;
 
-      const frame = pendingFrames.shift();
+      const frame = shiftPendingFrame();
 
       if (!frame) return;
 
@@ -1060,7 +1122,7 @@ export async function serveMcpStdio(
     }
 
     queue.length = 0;
-    pendingFrames.length = 0;
+    clearPendingFrames();
     releaseInputStream(input);
 
     while (writeWaiters.length > 0) writeWaiters.shift()?.resolve();
@@ -1094,9 +1156,9 @@ export async function serveMcpStdio(
 
       if (signal?.aborted) break;
 
-      if (pendingFrames.length === 0 && inputDone) break;
+      if (pendingFrameCount() === 0 && inputDone) break;
 
-      if (pendingFrames.length > 0) {
+      if (pendingFrameCount() > 0) {
         const limit = inFlight.size === 0 ? maxPendingWrites : maxInFlightWrites;
 
         if (pendingWrites < limit) continue;

@@ -1528,7 +1528,14 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
       yield `${JSON.stringify({ jsonrpc: "2.0", id: "active-cb", method: "tools/call", params: { name: "run", arguments: { command: "sleep 5" } } })}\n`;
       await new Promise((resolve) => setTimeout(resolve, 15));
 
-      for (let i = 1; i <= 32; i++) {
+      // Put pings 1..18 in one initial chunk so ping 18 stays buffered after cancelling 19..33.
+      const initial18 = Array.from({ length: 18 }, (_, idx) =>
+        JSON.stringify({ jsonrpc: "2.0", id: `cb-${idx + 1}`, method: "ping" }),
+      );
+
+      yield `${initial18.join("\n")}\n`;
+
+      for (let i = 19; i <= 33; i++) {
         yield `${JSON.stringify({ jsonrpc: "2.0", id: `cb-${i}`, method: "ping" })}\n`;
       }
 
@@ -1536,14 +1543,14 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
         JSON.stringify({
           jsonrpc: "2.0",
           method: "notifications/cancelled",
-          params: { requestId: `cb-${18 + idx}` },
+          params: { requestId: `cb-${19 + idx}` },
         }),
       );
 
       yield `${cancels.join("\n")}\n`;
-      yield `${JSON.stringify({ jsonrpc: "2.0", id: "cb-33", method: "ping" })}\n`;
-      ping34Read();
       yield `${JSON.stringify({ jsonrpc: "2.0", id: "cb-34", method: "ping" })}\n`;
+      ping34Read();
+      yield `${JSON.stringify({ jsonrpc: "2.0", id: "cb-35", method: "ping" })}\n`;
       yield `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "active-cb" } })}\n`;
       activeCancelled = true;
     }
