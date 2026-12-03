@@ -816,13 +816,17 @@ export function makeProcesses(
         );
       const dir = nameOf(options.name);
 
-      if (
-        streams &&
-        provider.startProcess &&
-        (await files.exists(`${dir}/spec.json`)) &&
-        !(await files.exists(`${dir}/exit`))
-      )
-        invalid(`Process ${options.name} is already running`);
+      if (streams && provider.startProcess) {
+        try {
+          if ((await files.exists(`${dir}/spec.json`)) && !(await files.exists(`${dir}/exit`)))
+            invalid(`Process ${options.name} is already running`);
+        } catch (error) {
+          if (options.signal?.aborted)
+            throw new SandboxError("Process start aborted.", { code: "aborted" });
+          throw error;
+        }
+      }
+
       const handle = process(options.name);
       const controller = controllers.get(options.name);
 
@@ -1034,6 +1038,9 @@ export function makeProcesses(
             await provider.files
               .remove(id, `${dir}/spec.json`, { recursive: false })
               .catch(() => {});
+
+            if (startSignal?.aborted)
+              throw new SandboxError("Process start aborted.", { code: "aborted" });
             throw error;
           }
 
@@ -1200,6 +1207,9 @@ export function makeProcesses(
             await provider.files
               .remove(id, `${dir}/spec.json`, { recursive: false })
               .catch(() => {});
+
+            if (startSignal?.aborted)
+              throw new SandboxError("Process start aborted.", { code: "aborted" });
             throw error;
           }
         }

@@ -15,123 +15,474 @@ interface ModalProfileEntry {
   oauth_jwt_key?: string;
 }
 
-const TOML_BARE_KEY = /^[A-Za-z0-9_-]+$/;
+type TomlTable = Map<string, TomlValue>;
 
-function unquoteTomlString(raw: string): string | undefined {
-  const trimmed = raw.trim();
+type TomlValue = string | boolean | number | TomlValue[] | TomlTable;
 
-  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
-    try {
-      const parsed = JSON.parse(trimmed);
+const TOML_BARE_CHAR = /[A-Za-z0-9_-]/;
 
-      return isString(parsed) ? parsed : undefined;
-    } catch {
-      return undefined;
-    }
+const TOML_INT_RE =
+  /^(?:[+-]?(?:0|[1-9](?:_?\d)*)|0x[0-9a-fA-F](?:_?[0-9a-fA-F])*|0o[0-7](?:_?[0-7])*|0b[01](?:_?[01])*)$/;
+
+const TOML_FLOAT_RE =
+  /^[+-]?(?:inf|nan|(?:0|[1-9](?:_?\d)*)(?:\.\d(?:_?\d)*(?:[eE][+-]?\d(?:_?\d)*)?|[eE][+-]?\d(?:_?\d)*))$/;
+
+const TOML_DATETIME_RE =
+  /^(?:\d{4}-\d{2}-\d{2}(?:[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})?)?|\d{2}:\d{2}:\d{2}(?:\.\d+)?)$/;
+
+class TomlParseError extends Error {}
+
+class MinimalTomlParser {
+  private pos = 0;
+
+  constructor(private readonly input: string) {}
+
+  private eof(): boolean {
+    return this.pos >= this.input.length;
   }
 
-  if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
-    const inner = trimmed.slice(1, -1);
-
-    if (inner.includes("'")) return undefined;
-
-    return inner;
+  private peek(): string {
+    return this.input[this.pos] ?? "";
   }
 
-  return undefined;
-}
+  private skipInlineWs(): void {
+    while (!this.eof() && (this.peek() === " " || this.peek() === "\t")) this.pos++;
+  }
 
-function parseTomlKey(raw: string): string | undefined {
-  const trimmed = raw.trim();
+  private skipWsAndComments(): void {
+    while (!this.eof()) {
+      const ch = this.peek();
 
-  if (!trimmed) return undefined;
-
-  if (trimmed.startsWith('"') || trimmed.startsWith("'")) return unquoteTomlString(trimmed);
-
-  return TOML_BARE_KEY.test(trimmed) ? trimmed : undefined;
-}
-
-function findUnquotedChar(line: string, target: string): number {
-  let inDouble = false;
-  let inSingle = false;
-  let escaped = false;
-
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-
-    if (inDouble) {
-      if (escaped) {
-        escaped = false;
-      } else if (ch === "\\") {
-        escaped = true;
-      } else if (ch === '"') {
-        inDouble = false;
+      if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+        this.pos++;
+      } else if (ch === "#") {
+        while (!this.eof() && this.peek() !== "\n") this.pos++;
+      } else {
+        break;
       }
-    } else if (inSingle) {
-      if (ch === "'") inSingle = false;
-    } else if (ch === target) {
-      return i;
-    } else if (ch === '"') {
-      inDouble = true;
-    } else if (ch === "'") {
-      inSingle = true;
     }
   }
 
-  return -1;
-}
+  private expectLineEnd(): void {
+    this.skipInlineWs();
 
-function stripTomlComment(line: string): string | undefined {
-  let inDouble = false;
-  let inSingle = false;
-  let escaped = false;
+    if (this.eof()) return;
 
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
+    if (this.peek() === "#") {
+      while (!this.eof() && this.peek() !== "\n") this.pos++;
+    }
 
-    if (inDouble) {
-      if (escaped) {
-        escaped = false;
-      } else if (ch === "\\") {
-        escaped = true;
-      } else if (ch === '"') {
-        inDouble = false;
+    if (this.eof()) return;
+
+    if (this.peek() === "\r") this.pos++;
+
+    if (this.peek() !== "\n") throw new TomlParseError("Expected end of line");
+    this.pos++;
+  }
+
+  private parseEscape(): string {
+    if (this.eof()) throw new TomlParseError("Unterminated escape");
+    const ch = this.input[this.pos++];
+
+    if (ch === "b") return "\b";
+
+    if (ch === "t") return "\t";
+
+    if (ch === "n") return "\n";
+
+    if (ch === "f") return "\f";
+
+    if (ch === "r") return "\r";
+
+    if (ch === '"' || ch === "\\") return ch;
+
+    if (ch === "u" || ch === "U") {
+      const len = ch === "u" ? 4 : 8;
+      const hex = this.input.slice(this.pos, this.pos + len);
+
+      if (hex.length !== len || !/^[0-9a-fA-F]+$/.test(hex))
+        throw new TomlParseError("Invalid unicode escape");
+      this.pos += len;
+      const code = Number.parseInt(hex, 16);
+
+      if (code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff))
+        throw new TomlParseError("Invalid unicode scalar");
+
+      return String.fromCodePoint(code);
+    }
+
+    throw new TomlParseError("Invalid escape");
+  }
+
+  private parseBasicString(multiline: boolean): string {
+    if (multiline) {
+      this.pos += 3;
+
+      if (this.peek() === "\r" && this.input[this.pos + 1] === "\n") this.pos += 2;
+      else if (this.peek() === "\n") this.pos += 1;
+
+      let out = "";
+
+      while (!this.eof()) {
+        if (this.input.startsWith('"""', this.pos)) {
+          this.pos += 3;
+
+          // Up to two extra quotes immediately before the closing triple-quote are part of the string.
+          while (this.peek() === '"' && out.length >= 0) {
+            if (this.input.startsWith('"""', this.pos)) throw new TomlParseError("Too many quotes");
+            out += '"';
+            this.pos++;
+          }
+
+          return out;
+        }
+
+        const ch = this.input[this.pos++];
+
+        if (ch === "\\") {
+          const saved = this.pos;
+
+          while (this.peek() === " " || this.peek() === "\t") this.pos++;
+
+          if (this.peek() === "\r" || this.peek() === "\n") {
+            while (
+              this.peek() === " " ||
+              this.peek() === "\t" ||
+              this.peek() === "\r" ||
+              this.peek() === "\n"
+            ) {
+              this.pos++;
+            }
+
+            continue;
+          }
+
+          this.pos = saved;
+          out += this.parseEscape();
+        } else {
+          out += ch;
+        }
       }
-    } else if (inSingle) {
-      if (ch === "'") inSingle = false;
-    } else if (ch === '"') {
-      inDouble = true;
-    } else if (ch === "'") {
-      inSingle = true;
-    } else if (ch === "#") {
-      return line.slice(0, i);
+
+      throw new TomlParseError("Unterminated multiline basic string");
+    }
+
+    this.pos++;
+    let out = "";
+
+    while (!this.eof()) {
+      const ch = this.input[this.pos++];
+
+      if (ch === '"') return out;
+
+      if (ch === "\n" || ch === "\r") throw new TomlParseError("Newline in basic string");
+
+      if (ch === "\\") out += this.parseEscape();
+      else out += ch;
+    }
+
+    throw new TomlParseError("Unterminated basic string");
+  }
+
+  private parseLiteralString(multiline: boolean): string {
+    if (multiline) {
+      this.pos += 3;
+
+      if (this.peek() === "\r" && this.input[this.pos + 1] === "\n") this.pos += 2;
+      else if (this.peek() === "\n") this.pos += 1;
+
+      let out = "";
+
+      while (!this.eof()) {
+        if (this.input.startsWith("'''", this.pos)) {
+          this.pos += 3;
+
+          while (this.peek() === "'") {
+            if (this.input.startsWith("'''", this.pos)) throw new TomlParseError("Too many quotes");
+            out += "'";
+            this.pos++;
+          }
+
+          return out;
+        }
+
+        out += this.input[this.pos++];
+      }
+
+      throw new TomlParseError("Unterminated multiline literal string");
+    }
+
+    this.pos++;
+    let out = "";
+
+    while (!this.eof()) {
+      const ch = this.input[this.pos++];
+
+      if (ch === "'") return out;
+
+      if (ch === "\n" || ch === "\r") throw new TomlParseError("Newline in literal string");
+      out += ch;
+    }
+
+    throw new TomlParseError("Unterminated literal string");
+  }
+
+  private parseSingleKey(): string {
+    this.skipInlineWs();
+    const ch = this.peek();
+
+    if (ch === '"') return this.parseBasicString(false);
+
+    if (ch === "'") return this.parseLiteralString(false);
+
+    const start = this.pos;
+
+    while (!this.eof() && TOML_BARE_CHAR.test(this.peek())) this.pos++;
+
+    if (this.pos === start) throw new TomlParseError("Expected key");
+
+    return this.input.slice(start, this.pos);
+  }
+
+  private parseKeyPath(): string[] {
+    const parts = [this.parseSingleKey()];
+
+    while (true) {
+      this.skipInlineWs();
+
+      if (this.peek() !== ".") break;
+      this.pos++;
+      parts.push(this.parseSingleKey());
+    }
+
+    return parts;
+  }
+
+  private parseValue(): TomlValue {
+    this.skipInlineWs();
+
+    if (this.input.startsWith('"""', this.pos)) return this.parseBasicString(true);
+
+    if (this.input.startsWith("'''", this.pos)) return this.parseLiteralString(true);
+
+    const ch = this.peek();
+
+    if (ch === '"') return this.parseBasicString(false);
+
+    if (ch === "'") return this.parseLiteralString(false);
+
+    if (ch === "[") return this.parseArray();
+
+    if (ch === "{") return this.parseInlineTable();
+
+    const start = this.pos;
+
+    while (!this.eof()) {
+      const c = this.peek();
+
+      if (c === "\n" || c === "\r" || c === "#" || c === "," || c === "]" || c === "}") break;
+      this.pos++;
+    }
+
+    const raw = this.input.slice(start, this.pos).trim();
+
+    if (raw === "true") return true;
+
+    if (raw === "false") return false;
+
+    if (TOML_INT_RE.test(raw)) return Number(raw.replaceAll("_", ""));
+
+    if (TOML_FLOAT_RE.test(raw)) return Number(raw.replaceAll("_", ""));
+
+    if (TOML_DATETIME_RE.test(raw)) return raw;
+
+    throw new TomlParseError(`Invalid TOML value: ${raw}`);
+  }
+
+  private parseArray(): TomlValue[] {
+    this.pos++;
+    const items: TomlValue[] = [];
+
+    while (true) {
+      this.skipWsAndComments();
+
+      if (this.peek() === "]") {
+        this.pos++;
+
+        return items;
+      }
+
+      items.push(this.parseValue());
+      this.skipWsAndComments();
+
+      if (this.peek() === ",") {
+        this.pos++;
+        continue;
+      }
+
+      if (this.peek() === "]") {
+        this.pos++;
+
+        return items;
+      }
+
+      throw new TomlParseError("Expected ',' or ']' in array");
     }
   }
 
-  // Unterminated single-line quote is a TOML syntax error.
-  if (inDouble || inSingle) return undefined;
+  private parseInlineTable(): TomlTable {
+    this.pos++;
+    const table: TomlTable = new Map();
+    this.skipInlineWs();
 
-  return line;
-}
+    if (this.peek() === "}") {
+      this.pos++;
 
-function isValidTomlScalar(raw: string): boolean {
-  const value = raw.trim();
+      return table;
+    }
 
-  if (!value) return false;
+    while (true) {
+      const keyPath = this.parseKeyPath();
+      this.skipInlineWs();
 
-  if (value === "true" || value === "false") return true;
+      if (this.peek() !== "=") throw new TomlParseError("Expected '=' in inline table");
+      this.pos++;
+      const value = this.parseValue();
+      this.assignKey(table, keyPath, value);
+      this.skipInlineWs();
 
-  if (unquoteTomlString(value) !== undefined) return true;
+      if (this.peek() === ",") {
+        this.pos++;
+        this.skipInlineWs();
+        continue;
+      }
 
-  if (/^[+-]?(?:\d[\d_]*)(?:\.\d[\d_]*)?(?:[eE][+-]?\d[\d_]*)?$/.test(value)) return true;
+      if (this.peek() === "}") {
+        this.pos++;
 
-  if (
-    (value.startsWith("[") && value.endsWith("]")) ||
-    (value.startsWith("{") && value.endsWith("}"))
-  )
-    return true;
+        return table;
+      }
 
-  return false;
+      throw new TomlParseError("Expected ',' or '}' in inline table");
+    }
+  }
+
+  private assignKey(target: TomlTable, path: readonly string[], value: TomlValue): void {
+    let node = target;
+
+    for (let i = 0; i < path.length - 1; i++) {
+      const segment = path[i] ?? "";
+      const existing = node.get(segment);
+
+      if (existing === undefined) {
+        const next: TomlTable = new Map();
+        node.set(segment, next);
+        node = next;
+      } else if (existing instanceof Map) {
+        node = existing;
+      } else {
+        throw new TomlParseError("Key collision with scalar");
+      }
+    }
+
+    const leaf = path[path.length - 1] ?? "";
+
+    if (node.has(leaf)) throw new TomlParseError(`Duplicate key: ${leaf}`);
+    node.set(leaf, value);
+  }
+
+  parse(): TomlTable {
+    const root: TomlTable = new Map();
+    const explicitTables = new Set<TomlTable>();
+    let current = root;
+
+    while (true) {
+      this.skipWsAndComments();
+
+      if (this.eof()) return root;
+
+      if (this.peek() === "[") {
+        const isArrayTable = this.input.startsWith("[[", this.pos);
+        this.pos += isArrayTable ? 2 : 1;
+        const path = this.parseKeyPath();
+        this.skipInlineWs();
+
+        if (isArrayTable) {
+          if (!this.input.startsWith("]]", this.pos))
+            throw new TomlParseError("Expected ']]' to close array table");
+          this.pos += 2;
+        } else {
+          if (this.peek() !== "]") throw new TomlParseError("Expected ']' to close table");
+          this.pos++;
+        }
+
+        this.expectLineEnd();
+
+        let node = root;
+
+        for (let i = 0; i < path.length - 1; i++) {
+          const segment = path[i] ?? "";
+          let existing = node.get(segment);
+
+          if (existing === undefined) {
+            const next: TomlTable = new Map();
+            node.set(segment, next);
+            existing = next;
+          } else if (Array.isArray(existing)) {
+            const last = existing[existing.length - 1];
+
+            if (!(last instanceof Map)) throw new TomlParseError("Invalid array table path");
+            existing = last;
+          }
+
+          if (!(existing instanceof Map))
+            throw new TomlParseError("Table path collides with value");
+          node = existing;
+        }
+
+        const leaf = path[path.length - 1] ?? "";
+
+        if (isArrayTable) {
+          let list = node.get(leaf);
+
+          if (list === undefined) {
+            list = [];
+            node.set(leaf, list);
+          }
+
+          if (!Array.isArray(list)) throw new TomlParseError("Array table collides with non-array");
+          const next: TomlTable = new Map();
+          list.push(next);
+          current = next;
+        } else {
+          const existing = node.get(leaf);
+
+          if (existing === undefined) {
+            const next: TomlTable = new Map();
+            node.set(leaf, next);
+            explicitTables.add(next);
+            current = next;
+          } else if (existing instanceof Map && !explicitTables.has(existing)) {
+            explicitTables.add(existing);
+            current = existing;
+          } else {
+            throw new TomlParseError(`Duplicate table: ${leaf}`);
+          }
+        }
+
+        continue;
+      }
+
+      const keyPath = this.parseKeyPath();
+      this.skipInlineWs();
+
+      if (this.peek() !== "=") throw new TomlParseError("Expected '='");
+      this.pos++;
+      const value = this.parseValue();
+      this.expectLineEnd();
+      this.assignKey(current, keyPath, value);
+    }
+  }
 }
 
 function readModalProfiles(configPath: string): Map<string, ModalProfileEntry> {
@@ -144,133 +495,36 @@ function readModalProfiles(configPath: string): Map<string, ModalProfileEntry> {
     return profiles;
   }
 
-  const lines = text.split(/\r?\n/);
-  let current: ModalProfileEntry | undefined;
-  let index = 0;
+  let parsed: TomlTable;
 
-  // Match smol-toml behavior in the modal peer: any syntax error discards the entire file.
-  while (index < lines.length) {
-    const rawLine = lines[index] ?? "";
-    index++;
+  try {
+    parsed = new MinimalTomlParser(text).parse();
+  } catch {
+    return profiles;
+  }
 
-    const trimmedRaw = rawLine.trim();
+  for (const [name, section] of parsed) {
+    if (!(section instanceof Map)) continue;
 
-    if (!trimmedRaw || trimmedRaw.startsWith("#")) continue;
+    const entry: ModalProfileEntry = {};
+    const active = section.get("active");
 
-    const eqRaw = findUnquotedChar(rawLine, "=");
+    if (active === true) entry.active = true;
+    else if (active === false) entry.active = false;
 
-    if (eqRaw > 0) {
-      const keyPart = rawLine.slice(0, eqRaw);
-      const valRaw = rawLine.slice(eqRaw + 1).trim();
+    const strField = (key: string): string | undefined => {
+      const value = section.get(key);
 
-      if (valRaw.startsWith('"""') || valRaw.startsWith("'''")) {
-        const delim = valRaw.slice(0, 3);
-        const key = parseTomlKey(keyPart);
+      return isString(value) ? value : undefined;
+    };
 
-        if (!key) return new Map();
-
-        let rest = valRaw.slice(3);
-
-        if (rest === "") {
-          if (index >= lines.length) return new Map();
-          rest = lines[index] ?? "";
-          index++;
-        }
-
-        let body = "";
-        let closed = false;
-
-        while (true) {
-          const closeIdx = rest.indexOf(delim);
-
-          if (closeIdx >= 0) {
-            body += rest.slice(0, closeIdx);
-            const trailing = stripTomlComment(rest.slice(closeIdx + 3));
-
-            if (trailing === undefined || trailing.trim() !== "") return new Map();
-            closed = true;
-            break;
-          }
-
-          body += `${rest}\n`;
-
-          if (index >= lines.length) break;
-          rest = lines[index] ?? "";
-          index++;
-        }
-
-        if (!closed) return new Map();
-
-        if (current) {
-          const decoded =
-            delim === '"""' ? unquoteTomlString(`"${body.replaceAll("\n", "\\n")}"`) : body;
-
-          if (decoded === undefined) return new Map();
-
-          if (
-            key === "token_id" ||
-            key === "token_secret" ||
-            key === "oauth_refresh_token" ||
-            key === "oauth_client_id" ||
-            key === "oauth_client_secret" ||
-            key === "oauth_jwt_key"
-          ) {
-            current[key] = decoded;
-          }
-        }
-
-        continue;
-      }
-    }
-
-    const stripped = stripTomlComment(rawLine);
-
-    if (stripped === undefined) return new Map();
-
-    const line = stripped.trim();
-
-    if (!line) continue;
-
-    if (line.startsWith("[")) {
-      if (!line.endsWith("]") || line.startsWith("[[")) return new Map();
-      const name = parseTomlKey(line.slice(1, -1));
-
-      if (!name || profiles.has(name)) return new Map();
-
-      current = {};
-      profiles.set(name, current);
-      continue;
-    }
-
-    const eq = findUnquotedChar(line, "=");
-
-    if (eq <= 0) return new Map();
-
-    const key = parseTomlKey(line.slice(0, eq));
-
-    if (!key) return new Map();
-
-    const value = line.slice(eq + 1).trim();
-
-    if (!isValidTomlScalar(value)) return new Map();
-
-    if (!current) continue;
-
-    if (key === "active") {
-      if (value === "true") current.active = true;
-      else if (value === "false") current.active = false;
-    } else if (
-      key === "token_id" ||
-      key === "token_secret" ||
-      key === "oauth_refresh_token" ||
-      key === "oauth_client_id" ||
-      key === "oauth_client_secret" ||
-      key === "oauth_jwt_key"
-    ) {
-      const parsed = unquoteTomlString(value);
-
-      if (parsed !== undefined) current[key] = parsed;
-    }
+    entry.token_id = strField("token_id");
+    entry.token_secret = strField("token_secret");
+    entry.oauth_refresh_token = strField("oauth_refresh_token");
+    entry.oauth_client_id = strField("oauth_client_id");
+    entry.oauth_client_secret = strField("oauth_client_secret");
+    entry.oauth_jwt_key = strField("oauth_jwt_key");
+    profiles.set(name, entry);
   }
 
   return profiles;

@@ -775,6 +775,18 @@ export async function serveMcpStdio(
       if (isCancellationLine(line)) {
         dispatchLine(line);
       } else {
+        // On 2025-03-26, a batch frame can carry a cancellation alongside requests;
+        // apply its cancellations immediately while keeping the batch for normal dispatch.
+        if (checkBatchAllowed?.() && line.includes("notifications/cancelled")) {
+          const parsed = parseJsonLine(line.replace(/\r$/, "").trim());
+
+          if (Array.isArray(parsed)) {
+            for (const entry of parsed) {
+              if (isCancellation(entry)) applyCancellation(entry);
+            }
+          }
+        }
+
         kept += `${line}\n`;
       }
 
@@ -809,7 +821,22 @@ export async function serveMcpStdio(
 
       if (raced === "capacity") continue;
 
-      if (raced.step.done) continue;
+      if (raced.step.done) {
+        const tail = decoder.decode();
+
+        if (tail) deferredInput += tail;
+        extractCancellationsFromDeferred();
+
+        // Handle a final cancellation frame arriving at EOF without a trailing newline.
+        if (deferredInput && isCancellationLine(deferredInput)) {
+          dispatchLine(deferredInput);
+          deferredInput = "";
+          deferredBytes = 0;
+        }
+
+        continue;
+      }
+
       const chunk = raced.step.value;
       const text = isString(chunk) ? chunk : decoder.decode(chunk, { stream: true });
 
