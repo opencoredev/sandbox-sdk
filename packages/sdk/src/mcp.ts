@@ -1006,11 +1006,6 @@ export async function serveMcpStdio(
   }
 
   function drainPendingFrames(): void {
-    if (pendingWrites < (inFlight.size === 0 ? maxPendingWrites : maxInFlightWrites)) {
-      backpressuredPullFrames = 0;
-      backpressuredPullBytes = 0;
-    }
-
     while (pendingFrames.length > 0 && !signal?.aborted) {
       const limit = inFlight.size === 0 ? maxPendingWrites : maxInFlightWrites;
 
@@ -1020,8 +1015,12 @@ export async function serveMcpStdio(
 
       if (!frame) return;
 
+      const drainedBytes = frame.kind === "oversized" ? oversizedFrameCharge : frame.bytes;
+      pendingFrameBytes = Math.max(0, pendingFrameBytes - drainedBytes);
+      backpressuredPullFrames = Math.max(0, backpressuredPullFrames - 1);
+      backpressuredPullBytes = Math.max(0, backpressuredPullBytes - drainedBytes);
+
       if (frame.kind === "oversized") {
-        pendingFrameBytes = Math.max(0, pendingFrameBytes - oversizedFrameCharge);
         void send(
           jsonRpcError(
             null,
@@ -1030,9 +1029,13 @@ export async function serveMcpStdio(
           ),
         );
       } else {
-        pendingFrameBytes = Math.max(0, pendingFrameBytes - frame.bytes);
         dispatchLine(frame.line);
       }
+    }
+
+    if (pendingFrames.length === 0) {
+      backpressuredPullFrames = 0;
+      backpressuredPullBytes = 0;
     }
   }
 

@@ -1463,6 +1463,55 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     expect(yieldedOversized).toBeLessThan(64);
     releaseOversized();
     await oversizedRun;
+
+    // 4) Releasing one write at a time preserves 1-for-1 backpressure (pulls +1 per completed write, not +16).
+    const writeResolvers: (() => void)[] = [];
+    let pulledSlow = 0;
+
+    async function* sixtyFourSeparatePings() {
+      yield `${JSON.stringify({ jsonrpc: "2.0", id: "slow-1for1", method: "tools/call", params: { name: "run", arguments: { command: "sleep 0.4" } } })}\n`;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+
+      for (let i = 0; i < 64; i++) {
+        pulledSlow++;
+        yield `${JSON.stringify({ jsonrpc: "2.0", id: `sw-${i + 1}`, method: "ping" })}\n`;
+      }
+    }
+
+    const slowWriterRun = serveMcpStdio(createSandboxMcpServer(box, { allow: ["run"] }), {
+      input: sixtyFourSeparatePings(),
+      write: () =>
+        new Promise<void>((resolve) => {
+          writeResolvers.push(resolve);
+        }),
+      maxInFlight: 1,
+      maxQueued: 0,
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const initialPulled = pulledSlow;
+    expect(initialPulled).toBe(34);
+
+    // Release exactly 1 write -> should pull at most 1 more frame (35), not 50.
+    writeResolvers.shift()?.();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(pulledSlow).toBe(35);
+
+    // Release 1 more write -> should pull at most 1 more frame (36), not 64.
+    writeResolvers.shift()?.();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(pulledSlow).toBe(36);
+
+    // Drain remaining writes cleanly.
+    const drainTimer = setInterval(() => {
+      while (writeResolvers.length > 0) writeResolvers.shift()?.();
+    }, 10);
+
+    try {
+      await slowWriterRun;
+    } finally {
+      clearInterval(drainTimer);
+    }
   });
 
   test("abort during a failing native PID write stops the hook and rejects with aborted", async () => {
