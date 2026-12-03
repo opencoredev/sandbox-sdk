@@ -19,7 +19,7 @@ export function mapGuestInput(text: string, map: (path: string) => string): stri
   if (!isJsonObject(value)) return text;
   const mapped = { ...value };
 
-  for (const key of ["path", "root"]) {
+  for (const key of ["path", "root", "src", "dest"]) {
     const field = mapped[key];
 
     if (isString(field)) mapped[key] = map(field);

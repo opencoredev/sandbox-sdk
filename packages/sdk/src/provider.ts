@@ -82,6 +82,8 @@ export interface FileInfo {
   type: "file" | "directory" | "symlink";
   size: number;
   modifiedAt: number;
+  /** POSIX permission bits when reported by the provider, such as `0o644` or `0o755`. */
+  mode?: number;
 }
 
 /** Options for one file write. */

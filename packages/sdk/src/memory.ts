@@ -151,6 +151,7 @@ export function memory(options: MemoryOptions = {}): Provider<MemoryNative, "net
         type: value.data === null ? "directory" : "file",
         size: value.data?.length ?? 0,
         modifiedAt: value.modifiedAt,
+        mode: value.mode,
       };
     },
     async list(id, path) {

@@ -300,196 +300,458 @@ interface MoveInput {
   overwrite: boolean;
 }
 
-type GuestInput = EditInput | SearchInput | AppendInput | CopyInput | MoveInput;
+interface ChmodInput {
+  path: string;
+  mode: number;
+}
 
-// Atomic POSIX append: O_APPEND | O_CREAT | O_NOFOLLOW, rejecting symlinks and non-regular files.
-// Exit codes: 0 ok, 4 symlink, 5 not regular file (e.g. directory), 70 fall back to RPC before mutation.
-const appendScript = `import base64,errno,json,os,stat,sys
-try:
- a=json.loads(os.environ.get("SANDBOX_SDK_INPUT") or sys.stdin.buffer.read())
- p=a["path"];data=base64.b64decode(a["dataB64"]);mode=a.get("mode")
-except Exception:sys.exit(70)
-cur="/"
-for part in [x for x in p.split("/") if x][:-1]:
- cur=os.path.join(cur,part)
- try:
-  st=os.lstat(cur)
-  if stat.S_ISLNK(st.st_mode):sys.exit(4)
-  if not stat.S_ISDIR(st.st_mode):sys.exit(5)
- except FileNotFoundError:break
- except Exception:sys.exit(70)
-try:
- st=os.lstat(p)
- if stat.S_ISLNK(st.st_mode):sys.exit(4)
- if not stat.S_ISREG(st.st_mode):sys.exit(5)
-except FileNotFoundError:pass
-except Exception:sys.exit(70)
-parent=os.path.dirname(p)
-if parent:
- try:os.makedirs(parent,exist_ok=True)
- except Exception:sys.exit(70)
-flags=os.O_WRONLY|os.O_CREAT|os.O_APPEND|getattr(os,"O_NOFOLLOW",0)
-try:fd=os.open(p,flags,mode if mode is not None else 0o666)
-except OSError as e:
- if e.errno==errno.ELOOP:sys.exit(4)
- if e.errno==errno.EISDIR:sys.exit(5)
- sys.exit(70)
-try:
- v=memoryview(data)
- while v:v=v[os.write(fd,v):]
- if mode is not None:os.fchmod(fd,mode)
-finally:os.close(fd)`;
+type GuestInput = EditInput | SearchInput | AppendInput | CopyInput | MoveInput | ChmodInput;
 
-// Atomic guest copy: preserves modes, rejects symlinks/special files and overlapping trees.
-// Exit codes: 0 ok, 2 missing src, 4 symlink, 5 special/unsupported, 6 exists (!overwrite), 7 type mismatch, 8 dir needs recursive, 9 overlap, 70 fallback.
-const copyScript = `import json,os,stat,sys
-try:
- a=json.loads(os.environ.get("SANDBOX_SDK_INPUT") or sys.stdin.buffer.read())
- src=a["src"];dest=a["dest"];rec=bool(a["recursive"]);ow=bool(a["overwrite"])
-except Exception:sys.exit(70)
-def check_anc(path):
- cur="/"
- for part in [x for x in path.split("/") if x][:-1]:
-  cur=os.path.join(cur,part)
-  try:
-   st=os.lstat(cur)
-   if stat.S_ISLNK(st.st_mode):sys.exit(4)
-  except FileNotFoundError:break
-check_anc(src);check_anc(dest)
-try:sst=os.lstat(src)
-except FileNotFoundError:sys.exit(2)
-except Exception:sys.exit(70)
-if stat.S_ISLNK(sst.st_mode):sys.exit(4)
-if not (stat.S_ISREG(sst.st_mode) or stat.S_ISDIR(sst.st_mode)):sys.exit(5)
-if src==dest:
- if not ow:sys.exit(6)
- sys.exit(0)
-if stat.S_ISDIR(sst.st_mode):
- if not rec:sys.exit(8)
- if dest==src or dest.startswith(src.rstrip("/")+"/"):sys.exit(9)
-try:dst=os.lstat(dest)
-except FileNotFoundError:dst=None
-except Exception:sys.exit(70)
-if dst is not None:
- if stat.S_ISLNK(dst.st_mode):sys.exit(4)
- if not ow:sys.exit(6)
- if stat.S_ISDIR(sst.st_mode)!=stat.S_ISDIR(dst.st_mode):sys.exit(7)
-def copy_file(s,d,st):
- parent=os.path.dirname(d)
- if parent:os.makedirs(parent,exist_ok=True)
- tmp="%s/.%s.%s.sdk-cp"%(parent or ".",os.path.basename(d),os.urandom(6).hex())
- fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+// Shared dir_fd + O_NOFOLLOW POSIX helpers embedded into guest mutation scripts.
+const pyDirFd = `NOFOLLOW=getattr(os,"O_NOFOLLOW",0)
+ODIR=getattr(os,"O_DIRECTORY",0)
+def open_parent(path,create=False):
+ parts=[x for x in path.split("/") if x]
+ if not parts:sys.exit(5)
+ fd=os.open("/",os.O_RDONLY|ODIR)
  try:
-  with os.fdopen(fd,"wb") as out,open(s,"rb") as inp:
-   while True:
-    b=inp.read(65536)
-    if not b:break
-    out.write(b)
-  os.chmod(tmp,stat.S_IMODE(st.st_mode))
-  os.replace(tmp,d)
- except Exception:
-  try:os.unlink(tmp)
-  except Exception:pass
-  raise
-if stat.S_ISREG(sst.st_mode):
- copy_file(src,dest,sst)
- sys.exit(0)
-items=[]
-def walk(s,d):
- for name in os.listdir(s):
-  sp=os.path.join(s,name);dp=os.path.join(d,name);st=os.lstat(sp)
+  for part in parts[:-1]:
+   try:
+    nxt=os.open(part,os.O_RDONLY|ODIR|NOFOLLOW,dir_fd=fd)
+   except OSError as e:
+    if e.errno==errno.ENOENT and create:
+     try:os.mkdir(part,0o777,dir_fd=fd)
+     except FileExistsError:pass
+     try:nxt=os.open(part,os.O_RDONLY|ODIR|NOFOLLOW,dir_fd=fd)
+     except OSError as e2:
+      if e2.errno==errno.ELOOP:sys.exit(4)
+      if e2.errno==errno.ENOTDIR:
+       try:
+        st=os.lstat(part,dir_fd=fd)
+        sys.exit(4 if stat.S_ISLNK(st.st_mode) else 5)
+       except FileNotFoundError:sys.exit(2)
+      raise
+    elif e.errno==errno.ELOOP:sys.exit(4)
+    elif e.errno==errno.ENOTDIR:
+     try:
+      st=os.lstat(part,dir_fd=fd)
+      sys.exit(4 if stat.S_ISLNK(st.st_mode) else 5)
+     except FileNotFoundError:sys.exit(2)
+    elif e.errno==errno.ENOENT:sys.exit(2)
+    else:raise
+   os.close(fd);fd=nxt
+  return fd,parts[-1]
+ except BaseException:
+  os.close(fd);raise
+def rename_noreplace(sfd,sname,dfd,dname):
+ import ctypes
+ libc=ctypes.CDLL(None,use_errno=True)
+ fn=getattr(libc,"renameat2",None)
+ if fn is None:raise OSError(errno.ENOSYS,"no renameat2")
+ fn.argtypes=[ctypes.c_int,ctypes.c_char_p,ctypes.c_int,ctypes.c_char_p,ctypes.c_uint]
+ fn.restype=ctypes.c_int
+ rc=fn(sfd,os.fsencode(sname),dfd,os.fsencode(dname),1)
+ if rc!=0:
+  err=ctypes.get_errno()
+  raise OSError(err,os.strerror(err))
+def validate_tree_fd(dfd):
+ for name in os.listdir(dfd):
+  st=os.lstat(name,dir_fd=dfd)
   if stat.S_ISLNK(st.st_mode):sys.exit(4)
   if stat.S_ISDIR(st.st_mode):
-   items.append(("d",sp,dp,st));walk(sp,dp)
-  elif stat.S_ISREG(st.st_mode):
-   items.append(("f",sp,dp,st))
-  else:sys.exit(5)
-walk(src,dest)
-os.makedirs(dest,exist_ok=True)
-os.chmod(dest,stat.S_IMODE(sst.st_mode))
-for kind,sp,dp,st in items:
- if kind=="d":
-  os.makedirs(dp,exist_ok=True);os.chmod(dp,stat.S_IMODE(st.st_mode))
+   sub=os.open(name,os.O_RDONLY|ODIR|NOFOLLOW,dir_fd=dfd)
+   try:validate_tree_fd(sub)
+   finally:os.close(sub)
+  elif not stat.S_ISREG(st.st_mode):sys.exit(5)
+def rmtree_fd(pfd,name):
+ st=os.lstat(name,dir_fd=pfd)
+ if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+  sub=os.open(name,os.O_RDONLY|ODIR|NOFOLLOW,dir_fd=pfd)
+  try:
+   for child in os.listdir(sub):rmtree_fd(sub,child)
+  finally:os.close(sub)
+  os.rmdir(name,dir_fd=pfd)
  else:
-  try:
-   ex=os.lstat(dp)
-   if stat.S_ISLNK(ex.st_mode):sys.exit(4)
-   if stat.S_ISDIR(ex.st_mode):sys.exit(7)
-  except FileNotFoundError:pass
-  copy_file(sp,dp,st)`;
-
-// Atomic guest move: os.replace on same filesystem (preserving inode & mode), EXDEV fallback preserving mode.
-// Exit codes: 0 ok, 2 missing src, 4 symlink, 5 special, 6 exists (!overwrite), 7 type mismatch, 9 overlap, 70 fallback, 71 copied but failed to remove src.
-const moveScript = `import errno,json,os,shutil,stat,sys
-try:
- a=json.loads(os.environ.get("SANDBOX_SDK_INPUT") or sys.stdin.buffer.read())
- src=a["src"];dest=a["dest"];ow=bool(a["overwrite"])
-except Exception:sys.exit(70)
-def check_anc(path):
- cur="/"
- for part in [x for x in path.split("/") if x][:-1]:
-  cur=os.path.join(cur,part)
-  try:
-   st=os.lstat(cur)
-   if stat.S_ISLNK(st.st_mode):sys.exit(4)
-  except FileNotFoundError:break
-check_anc(src);check_anc(dest)
-try:sst=os.lstat(src)
-except FileNotFoundError:sys.exit(2)
-except Exception:sys.exit(70)
-if stat.S_ISLNK(sst.st_mode):sys.exit(4)
-if not (stat.S_ISREG(sst.st_mode) or stat.S_ISDIR(sst.st_mode)):sys.exit(5)
-if src==dest:
- if not ow:sys.exit(6)
- sys.exit(0)
-if stat.S_ISDIR(sst.st_mode):
- if dest.startswith(src.rstrip("/")+"/") or src.startswith(dest.rstrip("/")+"/"):sys.exit(9)
-try:dst=os.lstat(dest)
-except FileNotFoundError:dst=None
-except Exception:sys.exit(70)
-if dst is not None:
- if stat.S_ISLNK(dst.st_mode):sys.exit(4)
- if not ow:sys.exit(6)
- if stat.S_ISDIR(sst.st_mode)!=stat.S_ISDIR(dst.st_mode):sys.exit(7)
-parent=os.path.dirname(dest)
-if parent:os.makedirs(parent,exist_ok=True)
-bak=None
-try:
- if dst is not None and stat.S_ISDIR(dst.st_mode):
-  bak="%s/.%s.%s.sdk-mv"%(parent or ".",os.path.basename(dest),os.urandom(6).hex())
-  os.replace(dest,bak)
- os.replace(src,dest)
- if bak is not None:
-  try:shutil.rmtree(bak)
-  except Exception:pass
- sys.exit(0)
-except OSError as e:
- if bak is not None and not os.path.exists(dest):
-  try:os.replace(bak,dest);bak=None
-  except Exception:pass
- if e.errno!=errno.EXDEV:raise
-if stat.S_ISREG(sst.st_mode):
- shutil.copy2(src,dest)
- try:os.unlink(src)
- except Exception:sys.exit(71)
-else:
- if dst is not None and stat.S_ISDIR(dst.st_mode):
-  bak="%s/.%s.%s.sdk-mv"%(parent or ".",os.path.basename(dest),os.urandom(6).hex())
-  os.replace(dest,bak)
- try:
-  shutil.copytree(src,dest,symlinks=False)
- except Exception:
-  if bak is not None:
-   try:
-    if os.path.exists(dest):shutil.rmtree(dest)
-    os.replace(bak,dest)
-   except Exception:pass
+  os.unlink(name,dir_fd=pfd)
+def copy_file_fd(spfd,sname,dpfd,dname,ow,mark_mutated):
+ try:sfd=os.open(sname,os.O_RDONLY|NOFOLLOW,dir_fd=spfd)
+ except OSError as e:
+  if e.errno==errno.ELOOP:sys.exit(4)
+  if e.errno==errno.ENOENT:sys.exit(2)
   raise
- if bak is not None:
-  try:shutil.rmtree(bak)
-  except Exception:pass
- try:shutil.rmtree(src)
- except Exception:sys.exit(71)`;
+ try:
+  sst=os.fstat(sfd)
+  if not stat.S_ISREG(sst.st_mode):sys.exit(5)
+  tmp=".%s.%s.sdk-cp"%(dname,os.urandom(6).hex())
+  ofd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|NOFOLLOW,0o600,dir_fd=dpfd)
+  try:
+   try:
+    while True:
+     b=os.read(sfd,65536)
+     if not b:break
+     v=memoryview(b)
+     while v:v=v[os.write(ofd,v):]
+    os.fchmod(ofd,stat.S_IMODE(sst.st_mode))
+   finally:os.close(ofd)
+   if ow:
+    try:
+     dst=os.lstat(dname,dir_fd=dpfd)
+     if stat.S_ISLNK(dst.st_mode):sys.exit(4)
+     if stat.S_ISDIR(dst.st_mode):sys.exit(7)
+    except FileNotFoundError:pass
+    mark_mutated()
+    os.replace(tmp,dname,src_dir_fd=dpfd,dst_dir_fd=dpfd)
+   else:
+    mark_mutated()
+    try:
+     os.link(tmp,dname,src_dir_fd=dpfd,dst_dir_fd=dpfd)
+     os.unlink(tmp,dir_fd=dpfd)
+    except FileExistsError:
+     try:os.unlink(tmp,dir_fd=dpfd)
+     except Exception:pass
+     sys.exit(6)
+    except OSError as le:
+     if le.errno in (errno.EPERM,errno.EOPNOTSUPP,errno.EXDEV,errno.ENOSYS):
+      try:rename_noreplace(dpfd,tmp,dpfd,dname)
+      except FileExistsError:
+       try:os.unlink(tmp,dir_fd=dpfd)
+       except Exception:pass
+       sys.exit(6)
+     else:raise
+  except BaseException:
+   try:os.unlink(tmp,dir_fd=dpfd)
+   except Exception:pass
+   raise
+ finally:os.close(sfd)
+def copy_dir_contents_fd(sfd,dfd,mark_mutated):
+ for name in os.listdir(sfd):
+  st=os.lstat(name,dir_fd=sfd)
+  if stat.S_ISLNK(st.st_mode):sys.exit(4)
+  if stat.S_ISDIR(st.st_mode):
+   os.mkdir(name,0o700,dir_fd=dfd)
+   sub_s=os.open(name,os.O_RDONLY|ODIR|NOFOLLOW,dir_fd=sfd)
+   sub_d=os.open(name,os.O_RDONLY|ODIR|NOFOLLOW,dir_fd=dfd)
+   try:
+    copy_dir_contents_fd(sub_s,sub_d,mark_mutated)
+    os.fchmod(sub_d,stat.S_IMODE(st.st_mode))
+   finally:
+    os.close(sub_s);os.close(sub_d)
+  elif stat.S_ISREG(st.st_mode):
+   copy_file_fd(sfd,name,dfd,name,True,mark_mutated)
+  else:sys.exit(5)`;
+
+// Atomic POSIX append: dir_fd + O_NOFOLLOW + O_APPEND | O_CREAT, rejecting symlinks and non-regular files.
+// Exit codes: 0 ok, 4 symlink, 5 not regular file, 70 safe fallback before mutation, 72 error after mutation.
+const appendScript = `import base64,errno,json,os,stat,sys
+${pyDirFd}
+mutated=False
+try:
+ try:
+  a=json.loads(os.environ.get("SANDBOX_SDK_INPUT") or sys.stdin.buffer.read())
+  p=a["path"];data=base64.b64decode(a["dataB64"]);mode=a.get("mode")
+ except Exception:sys.exit(70)
+ pfd,leaf=open_parent(p,create=True)
+ try:
+  try:
+   st=os.lstat(leaf,dir_fd=pfd)
+   if stat.S_ISLNK(st.st_mode):sys.exit(4)
+   if not stat.S_ISREG(st.st_mode):sys.exit(5)
+  except FileNotFoundError:pass
+  flags=os.O_WRONLY|os.O_CREAT|os.O_APPEND|NOFOLLOW
+  try:fd=os.open(leaf,flags,mode if mode is not None else 0o666,dir_fd=pfd)
+  except OSError as e:
+   if e.errno==errno.ELOOP:sys.exit(4)
+   if e.errno==errno.EISDIR:sys.exit(5)
+   sys.exit(70)
+  try:
+   fst=os.fstat(fd)
+   if not stat.S_ISREG(fst.st_mode):sys.exit(5)
+   mutated=True
+   if mode is not None:os.fchmod(fd,mode)
+   v=memoryview(data)
+   while v:v=v[os.write(fd,v):]
+  finally:os.close(fd)
+ finally:os.close(pfd)
+except SystemExit:raise
+except Exception:sys.exit(72 if mutated else 70)`;
+
+// Atomic guest copy: dir_fd + O_NOFOLLOW, preserves modes, replaces target directory cleanly, atomic overwrite:false.
+// Exit codes: 0 ok, 2 missing src, 4 symlink, 5 special, 6 exists (!overwrite), 7 type mismatch, 8 dir needs recursive, 9 overlap, 70 fallback, 72 error after mutation.
+const copyScript = `import errno,json,os,stat,sys
+${pyDirFd}
+mutated=False
+def mark():
+ global mutated
+ mutated=True
+try:
+ try:
+  a=json.loads(os.environ.get("SANDBOX_SDK_INPUT") or sys.stdin.buffer.read())
+  src=a["src"];dest=a["dest"];rec=bool(a["recursive"]);ow=bool(a["overwrite"])
+ except Exception:sys.exit(70)
+ spfd,sname=open_parent(src,create=False)
+ try:
+  try:sst=os.lstat(sname,dir_fd=spfd)
+  except FileNotFoundError:sys.exit(2)
+  if stat.S_ISLNK(sst.st_mode):sys.exit(4)
+  if not (stat.S_ISREG(sst.st_mode) or stat.S_ISDIR(sst.st_mode)):sys.exit(5)
+  if stat.S_ISDIR(sst.st_mode):
+   if not rec:sys.exit(8)
+   if src==dest:
+    if not ow:sys.exit(6)
+    sfd=os.open(sname,os.O_RDONLY|ODIR|NOFOLLOW,dir_fd=spfd)
+    try:validate_tree_fd(sfd)
+    finally:os.close(sfd)
+    sys.exit(0)
+   if dest.startswith(src.rstrip("/")+"/") or src.startswith(dest.rstrip("/")+"/"):sys.exit(9)
+  else:
+   if src==dest:
+    if not ow:sys.exit(6)
+    sys.exit(0)
+  dpfd,dname=open_parent(dest,create=True)
+  try:
+   try:dst=os.lstat(dname,dir_fd=dpfd)
+   except FileNotFoundError:dst=None
+   if dst is not None:
+    if stat.S_ISLNK(dst.st_mode):sys.exit(4)
+    if not ow:sys.exit(6)
+    if stat.S_ISDIR(sst.st_mode)!=stat.S_ISDIR(dst.st_mode):sys.exit(7)
+   if stat.S_ISREG(sst.st_mode):
+    copy_file_fd(spfd,sname,dpfd,dname,ow,mark)
+    sys.exit(0)
+   sfd=os.open(sname,os.O_RDONLY|ODIR|NOFOLLOW,dir_fd=spfd)
+   try:
+    validate_tree_fd(sfd)
+    if dst is not None:
+     dfd_check=os.open(dname,os.O_RDONLY|ODIR|NOFOLLOW,dir_fd=dpfd)
+     try:validate_tree_fd(dfd_check)
+     finally:os.close(dfd_check)
+    tmp=".%s.%s.sdk-cp"%(dname,os.urandom(6).hex())
+    os.mkdir(tmp,0o700,dir_fd=dpfd)
+    tfd=os.open(tmp,os.O_RDONLY|ODIR|NOFOLLOW,dir_fd=dpfd)
+    try:
+     copy_dir_contents_fd(sfd,tfd,lambda:None)
+     os.fchmod(tfd,stat.S_IMODE(sst.st_mode))
+    except BaseException:
+     os.close(tfd)
+     try:rmtree_fd(dpfd,tmp)
+     except Exception:pass
+     raise
+    os.close(tfd)
+    if not ow:
+     mark()
+     try:rename_noreplace(dpfd,tmp,dpfd,dname)
+     except FileExistsError:
+      try:rmtree_fd(dpfd,tmp)
+      except Exception:pass
+      sys.exit(6)
+     except OSError as e:
+      if e.errno in (errno.ENOSYS,errno.EINVAL,errno.EOPNOTSUPP):
+       try:
+        os.lstat(dname,dir_fd=dpfd)
+        try:rmtree_fd(dpfd,tmp)
+        except Exception:pass
+        sys.exit(6)
+       except FileNotFoundError:
+        os.replace(tmp,dname,src_dir_fd=dpfd,dst_dir_fd=dpfd)
+      else:
+       try:rmtree_fd(dpfd,tmp)
+       except Exception:pass
+       raise
+    else:
+     bak=None
+     mark()
+     try:
+      if dst is not None:
+       bak=".%s.%s.sdk-bak"%(dname,os.urandom(6).hex())
+       os.replace(dname,bak,src_dir_fd=dpfd,dst_dir_fd=dpfd)
+      os.replace(tmp,dname,src_dir_fd=dpfd,dst_dir_fd=dpfd)
+     except BaseException:
+      if bak is not None:
+       try:os.replace(bak,dname,src_dir_fd=dpfd,dst_dir_fd=dpfd)
+       except Exception:pass
+      try:rmtree_fd(dpfd,tmp)
+      except Exception:pass
+      raise
+     if bak is not None:
+      try:rmtree_fd(dpfd,bak)
+      except Exception:pass
+   finally:os.close(sfd)
+  finally:os.close(dpfd)
+ finally:os.close(spfd)
+except SystemExit:raise
+except Exception:sys.exit(72 if mutated else 70)`;
+
+// Atomic guest move: dir_fd + O_NOFOLLOW, rejects nested symlinks, atomic overwrite:false via renameat2/link, staged EXDEV fallback.
+// Exit codes: 0 ok, 2 missing src, 4 symlink, 5 special, 6 exists (!overwrite), 7 type mismatch, 9 overlap, 70 fallback, 71 copied but failed to remove src, 72 error after mutation.
+const moveScript = `import errno,json,os,stat,sys
+${pyDirFd}
+mutated=False
+def mark():
+ global mutated
+ mutated=True
+try:
+ try:
+  a=json.loads(os.environ.get("SANDBOX_SDK_INPUT") or sys.stdin.buffer.read())
+  src=a["src"];dest=a["dest"];ow=bool(a["overwrite"])
+ except Exception:sys.exit(70)
+ spfd,sname=open_parent(src,create=False)
+ try:
+  try:sst=os.lstat(sname,dir_fd=spfd)
+  except FileNotFoundError:sys.exit(2)
+  if stat.S_ISLNK(sst.st_mode):sys.exit(4)
+  if not (stat.S_ISREG(sst.st_mode) or stat.S_ISDIR(sst.st_mode)):sys.exit(5)
+  if stat.S_ISDIR(sst.st_mode):
+   sfd_chk=os.open(sname,os.O_RDONLY|ODIR|NOFOLLOW,dir_fd=spfd)
+   try:validate_tree_fd(sfd_chk)
+   finally:os.close(sfd_chk)
+   if src==dest:
+    if not ow:sys.exit(6)
+    sys.exit(0)
+   if dest.startswith(src.rstrip("/")+"/") or src.startswith(dest.rstrip("/")+"/"):sys.exit(9)
+  else:
+   if src==dest:
+    if not ow:sys.exit(6)
+    sys.exit(0)
+  dpfd,dname=open_parent(dest,create=True)
+  try:
+   try:dst=os.lstat(dname,dir_fd=dpfd)
+   except FileNotFoundError:dst=None
+   if dst is not None:
+    if stat.S_ISLNK(dst.st_mode):sys.exit(4)
+    if not ow:sys.exit(6)
+    if stat.S_ISDIR(sst.st_mode)!=stat.S_ISDIR(dst.st_mode):sys.exit(7)
+    if stat.S_ISDIR(dst.st_mode):
+     dfd_chk=os.open(dname,os.O_RDONLY|ODIR|NOFOLLOW,dir_fd=dpfd)
+     try:validate_tree_fd(dfd_chk)
+     finally:os.close(dfd_chk)
+   bak=None
+   exdev=False
+   try:
+    if not ow:
+     mark()
+     try:rename_noreplace(spfd,sname,dpfd,dname)
+     except FileExistsError:sys.exit(6)
+     except OSError as e:
+      if e.errno==errno.EXDEV:exdev=True
+      elif e.errno in (errno.ENOSYS,errno.EINVAL,errno.EOPNOTSUPP):
+       if stat.S_ISREG(sst.st_mode):
+        try:
+         os.link(sname,dname,src_dir_fd=spfd,dst_dir_fd=dpfd)
+        except FileExistsError:sys.exit(6)
+        except OSError as le:
+         if le.errno==errno.EXDEV:exdev=True
+         else:raise
+        if not exdev:
+         try:os.unlink(sname,dir_fd=spfd)
+         except Exception:sys.exit(71)
+       else:
+        try:
+         os.lstat(dname,dir_fd=dpfd);sys.exit(6)
+        except FileNotFoundError:
+         os.replace(sname,dname,src_dir_fd=spfd,dst_dir_fd=dpfd)
+      else:raise
+    else:
+     mark()
+     if dst is not None and stat.S_ISDIR(dst.st_mode):
+      bak=".%s.%s.sdk-mv"%(dname,os.urandom(6).hex())
+      os.replace(dname,bak,src_dir_fd=dpfd,dst_dir_fd=dpfd)
+     os.replace(sname,dname,src_dir_fd=spfd,dst_dir_fd=dpfd)
+     if bak is not None:
+      try:rmtree_fd(dpfd,bak)
+      except Exception:pass
+    if not exdev:sys.exit(0)
+   except OSError as e:
+    if bak is not None:
+     try:
+      os.lstat(dname,dir_fd=dpfd)
+     except FileNotFoundError:
+      try:os.replace(bak,dname,src_dir_fd=dpfd,dst_dir_fd=dpfd);bak=None
+      except Exception:pass
+    if e.errno!=errno.EXDEV:raise
+    exdev=True
+   if stat.S_ISREG(sst.st_mode):
+    copy_file_fd(spfd,sname,dpfd,dname,ow,mark)
+    try:os.unlink(sname,dir_fd=spfd)
+    except Exception:sys.exit(71)
+   else:
+    sfd=os.open(sname,os.O_RDONLY|ODIR|NOFOLLOW,dir_fd=spfd)
+    tmp=".%s.%s.sdk-mv"%(dname,os.urandom(6).hex())
+    try:
+     os.mkdir(tmp,0o700,dir_fd=dpfd)
+     tfd=os.open(tmp,os.O_RDONLY|ODIR|NOFOLLOW,dir_fd=dpfd)
+     try:
+      copy_dir_contents_fd(sfd,tfd,lambda:None)
+      os.fchmod(tfd,stat.S_IMODE(sst.st_mode))
+     except BaseException:
+      os.close(tfd)
+      try:rmtree_fd(dpfd,tmp)
+      except Exception:pass
+      raise
+     os.close(tfd)
+    finally:os.close(sfd)
+    if not ow:
+     mark()
+     try:rename_noreplace(dpfd,tmp,dpfd,dname)
+     except FileExistsError:
+      try:rmtree_fd(dpfd,tmp)
+      except Exception:pass
+      sys.exit(6)
+    else:
+     bak2=None
+     mark()
+     try:
+      if dst is not None:
+       bak2=".%s.%s.sdk-bak"%(dname,os.urandom(6).hex())
+       os.replace(dname,bak2,src_dir_fd=dpfd,dst_dir_fd=dpfd)
+      os.replace(tmp,dname,src_dir_fd=dpfd,dst_dir_fd=dpfd)
+     except BaseException:
+      if bak2 is not None:
+       try:os.replace(bak2,dname,src_dir_fd=dpfd,dst_dir_fd=dpfd)
+       except Exception:pass
+      try:rmtree_fd(dpfd,tmp)
+      except Exception:pass
+      raise
+     if bak2 is not None:
+      try:rmtree_fd(dpfd,bak2)
+      except Exception:pass
+    try:rmtree_fd(spfd,sname)
+    except Exception:sys.exit(71)
+  finally:os.close(dpfd)
+ finally:os.close(spfd)
+except SystemExit:raise
+except Exception:sys.exit(72 if mutated else 70)`;
+
+// Atomic guest chmod: dir_fd + O_NOFOLLOW + fchmod (sets exact 12-bit mode, clears special bits).
+// Exit codes: 0 ok, 2 missing, 4 symlink, 5 invalid parent, 70 fallback before mutation, 72 error after mutation.
+const chmodScript = `import errno,json,os,stat,sys
+${pyDirFd}
+mutated=False
+try:
+ try:
+  a=json.loads(os.environ.get("SANDBOX_SDK_INPUT") or sys.stdin.buffer.read())
+  p=a["path"];mode=int(a["mode"])
+ except Exception:sys.exit(70)
+ pfd,leaf=open_parent(p,create=False)
+ try:
+  try:
+   fd=os.open(leaf,os.O_RDONLY|NOFOLLOW,dir_fd=pfd)
+  except OSError as e:
+   if e.errno==errno.ELOOP:sys.exit(4)
+   if e.errno==errno.ENOENT:sys.exit(2)
+   if e.errno==errno.EACCES:
+    st=os.lstat(leaf,dir_fd=pfd)
+    if stat.S_ISLNK(st.st_mode):sys.exit(4)
+    mutated=True
+    os.chmod(leaf,mode,dir_fd=pfd)
+    sys.exit(0)
+   raise
+  try:
+   mutated=True
+   os.fchmod(fd,mode)
+  finally:os.close(fd)
+ finally:os.close(pfd)
+except SystemExit:raise
+except Exception:sys.exit(72 if mutated else 70)`;
 
 function validateMode(mode: number) {
   if (!Number.isSafeInteger(mode) || mode < 0 || mode > 0o7777)
@@ -695,6 +957,32 @@ export function makeFiles(
     action: () => Promise<T>,
   ) => (observe ? observe(operation, path, action) : action());
 
+  const appendLocks = new Map<string, Promise<void>>();
+
+  async function withAppendLock<T>(key: string, action: () => Promise<T>): Promise<T> {
+    const previous = appendLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+
+    const tail = previous.then(() => current);
+    appendLocks.set(key, tail);
+    await previous;
+
+    try {
+      return await action();
+    } finally {
+      release();
+
+      if (appendLocks.get(key) === tail) appendLocks.delete(key);
+    }
+  }
+
+  const canGuestFallback = (exitCode: number) =>
+    exitCode === 70 || exitCode === 126 || exitCode === 127;
+
   async function applyMode(paths: readonly string[], mode: number) {
     if (!paths.length) return;
 
@@ -705,10 +993,12 @@ export function makeFiles(
     }
 
     let result: Awaited<ReturnType<Provider["exec"]>>;
+    // Five-digit octal (e.g. 00755) clears setuid/setgid/sticky bits on GNU chmod as well as setting rwx.
+    const octal = `0${mode.toString(8).padStart(4, "0")}`;
 
     try {
       result = await provider.exec(id, {
-        command: `chmod ${mode.toString(8)} -- ${paths.map(quote).join(" ")}`,
+        command: `chmod ${octal} -- ${paths.map(quote).join(" ")}`,
         cwd: "/workspace",
         env: defaults,
         timeoutMs: 30_000,
@@ -763,35 +1053,68 @@ export function makeFiles(
     }
   }
 
-  async function copyTreeRpc(src: string, dest: string) {
-    const entries: { kind: "dir" | "file"; src: string; dest: string }[] = [];
+  async function rejectSymlinkDescendants(rootDir: string) {
+    for (const entry of await fs.list(id, rootDir)) {
+      if (entry.type === "symlink")
+        invalid("Symlink path rejected. Use regular files and directories without symlinks");
+
+      if (entry.type === "directory") await rejectSymlinkDescendants(entry.path);
+    }
+  }
+
+  interface StagedTreeEntry {
+    kind: "dir" | "file";
+    dest: string;
+    bytes?: Uint8Array;
+    mode?: number;
+  }
+
+  /** Read and validate an entire source directory tree into memory before mutating any destination. */
+  async function stageTreeRpc(src: string, dest: string): Promise<StagedTreeEntry[]> {
+    const staged: StagedTreeEntry[] = [];
 
     async function collect(s: string, d: string) {
       for (const entry of await fs.list(id, s)) {
         const nextDest = posix.join(d, posix.basename(entry.path));
 
-        if (entry.type === "symlink") invalid("Copying symlinks is unsupported");
+        if (entry.type === "symlink")
+          invalid("Symlink path rejected. Use regular files and directories without symlinks");
 
         if (entry.type === "directory") {
-          entries.push({ kind: "dir", src: entry.path, dest: nextDest });
+          staged.push({ kind: "dir", dest: nextDest, mode: entry.mode });
           await collect(entry.path, nextDest);
-        } else entries.push({ kind: "file", src: entry.path, dest: nextDest });
+        } else {
+          const bytes = await fs.read(id, entry.path);
+          staged.push({ kind: "file", dest: nextDest, bytes, mode: entry.mode });
+        }
       }
     }
 
     await collect(src, dest);
+
+    return staged;
+  }
+
+  async function writeStagedTreeRpc(
+    dest: string,
+    rootMode: number | undefined,
+    entries: readonly StagedTreeEntry[],
+  ) {
     await fs.mkdir(id, dest);
 
+    if (rootMode !== undefined) await applyMode([dest], rootMode);
+
     for (const item of entries) {
-      if (item.kind === "dir") await fs.mkdir(id, item.dest);
-      else {
-        const existing = await statOptional(item.dest);
+      if (item.kind === "dir") {
+        await fs.mkdir(id, item.dest);
 
-        if (existing?.type === "symlink") invalid("Destination path is a symlink");
+        if (item.mode !== undefined) await applyMode([item.dest], item.mode);
+      } else {
+        const writeOptions = item.mode !== undefined ? { mode: item.mode } : undefined;
+        await fs.write(id, item.dest, item.bytes ?? new Uint8Array(0), writeOptions);
 
-        if (existing?.type === "directory") invalid("Cannot overwrite a directory with a file");
-        const bytes = await fs.read(id, item.src);
-        await fs.write(id, item.dest, bytes);
+        if (item.mode !== undefined && !fs.writeSupportsMode)
+          await applyMode([item.dest], item.mode);
       }
     }
   }
@@ -1135,25 +1458,33 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
             if (exitCode === 4) invalid("Appending to a symlink is unsupported");
 
             if (exitCode === 5) invalid(`Cannot append to non-regular file ${path}`);
+
+            if (!canGuestFallback(exitCode))
+              throw new SandboxError(
+                `File append outcome unknown at ${path}. The guest command exited with ${exitCode} after starting. Read the file to check its state before retrying.`,
+                { code: "outcome_unknown" },
+              );
           }
 
-          await rejectSymlinkAncestors(dest);
-          const existing = await statOptional(dest);
+          await withAppendLock(dest, async () => {
+            await rejectSymlinkAncestors(dest);
+            const existing = await statOptional(dest);
 
-          if (existing?.type === "symlink") invalid("Appending to a symlink is unsupported");
+            if (existing?.type === "symlink") invalid("Appending to a symlink is unsupported");
 
-          if (existing?.type === "directory") invalid(`Cannot append to directory ${path}`);
+            if (existing?.type === "directory") invalid(`Cannot append to directory ${path}`);
 
-          const before = existing ? await fs.read(id, dest) : new Uint8Array(0);
-          const combined = new Uint8Array(before.length + bytes.length);
-          combined.set(before, 0);
-          combined.set(bytes, before.length);
-          const parent = posix.dirname(dest);
+            const before = existing ? await fs.read(id, dest) : new Uint8Array(0);
+            const combined = new Uint8Array(before.length + bytes.length);
+            combined.set(before, 0);
+            combined.set(bytes, before.length);
+            const parent = posix.dirname(dest);
 
-          if (!fs.writeCreatesParents) await fs.mkdir(id, parent);
-          await fs.write(id, dest, combined, options);
+            if (!fs.writeCreatesParents) await fs.mkdir(id, parent);
+            await fs.write(id, dest, combined, options);
 
-          if (mode !== undefined && !fs.writeSupportsMode) await applyMode([dest], mode);
+            if (mode !== undefined && !fs.writeSupportsMode) await applyMode([dest], mode);
+          });
         }),
       ),
     copy: (source, target, options = {}) =>
@@ -1191,7 +1522,13 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
             if (exitCode === 8)
               invalid(`Source ${source} is a directory. Pass { recursive: true } to copy it`);
 
-            if (exitCode === 9) invalid("Cannot copy a directory into itself");
+            if (exitCode === 9) invalid("Cannot copy a directory into or over its own hierarchy");
+
+            if (!canGuestFallback(exitCode))
+              throw new SandboxError(
+                `File copy outcome unknown at ${target}. The guest command exited with ${exitCode} after starting. Read the path to check its state before retrying.`,
+                { code: "outcome_unknown" },
+              );
           }
 
           await rejectSymlinkAncestors(src);
@@ -1200,17 +1537,24 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
 
           if (srcStat.type === "symlink") invalid("Copying symlinks is unsupported");
 
-          if (src === dest) {
-            if (!overwrite) invalid(`Target path ${target} already exists and overwrite is false`);
-
-            return;
-          }
-
           if (srcStat.type === "directory") {
             if (!recursive)
               invalid(`Source ${source} is a directory. Pass { recursive: true } to copy it`);
 
-            if (isSameOrInside(src, dest)) invalid("Cannot copy a directory into itself");
+            if (src === dest) {
+              if (!overwrite)
+                invalid(`Target path ${target} already exists and overwrite is false`);
+              await rejectSymlinkDescendants(src);
+
+              return;
+            }
+
+            if (isSameOrInside(src, dest) || isSameOrInside(dest, src))
+              invalid("Cannot copy a directory into or over its own hierarchy");
+          } else if (src === dest) {
+            if (!overwrite) invalid(`Target path ${target} already exists and overwrite is false`);
+
+            return;
           }
 
           const destStat = await statOptional(dest);
@@ -1225,7 +1569,24 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
           }
 
           if (srcStat.type === "directory") {
-            await copyTreeRpc(src, dest);
+            // Stage full source tree and verify destination has no symlinks before mutating target.
+            const staged = await stageTreeRpc(src, dest);
+
+            if (destStat) {
+              await rejectSymlinkDescendants(dest);
+              await fs.remove(id, dest, { recursive: true });
+            }
+
+            try {
+              await writeStagedTreeRpc(dest, srcStat.mode, staged);
+            } catch (error) {
+              if (destStat)
+                throw new SandboxError(
+                  `File copy outcome unknown at ${target}. The previous directory was removed before writing the copy completed. Inspect ${target} before retrying.`,
+                  { code: "outcome_unknown", cause: redactor.error(error, provider.name, id) },
+                );
+              throw error;
+            }
 
             return;
           }
@@ -1233,7 +1594,11 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
           const bytes = await fs.read(id, src);
 
           if (!fs.writeCreatesParents) await fs.mkdir(id, posix.dirname(dest));
-          await fs.write(id, dest, bytes);
+          const writeOptions = srcStat.mode !== undefined ? { mode: srcStat.mode } : undefined;
+          await fs.write(id, dest, bytes, writeOptions);
+
+          if (srcStat.mode !== undefined && !fs.writeSupportsMode)
+            await applyMode([dest], srcStat.mode);
         }),
       ),
     move: (source, target, options = {}) =>
@@ -1274,6 +1639,12 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
                 `File move outcome unknown at ${source}. Target ${target} was written, but removing the source failed. Inspect both paths before retrying.`,
                 { code: "outcome_unknown" },
               );
+
+            if (!canGuestFallback(exitCode))
+              throw new SandboxError(
+                `File move outcome unknown at ${source}. The guest command exited with ${exitCode} after starting. Inspect both paths before retrying.`,
+                { code: "outcome_unknown" },
+              );
           }
 
           await rejectSymlinkAncestors(src);
@@ -1282,17 +1653,22 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
 
           if (srcStat.type === "symlink") invalid("Moving symlinks is unsupported");
 
-          if (src === dest) {
+          if (srcStat.type === "directory") {
+            if (src === dest) {
+              if (!overwrite)
+                invalid(`Target path ${target} already exists and overwrite is false`);
+              await rejectSymlinkDescendants(src);
+
+              return;
+            }
+
+            if (isSameOrInside(src, dest) || isSameOrInside(dest, src))
+              invalid("Cannot move a directory into or over its own hierarchy");
+          } else if (src === dest) {
             if (!overwrite) invalid(`Target path ${target} already exists and overwrite is false`);
 
             return;
           }
-
-          if (
-            srcStat.type === "directory" &&
-            (isSameOrInside(src, dest) || isSameOrInside(dest, src))
-          )
-            invalid("Cannot move a directory into or over its own hierarchy");
 
           const destStat = await statOptional(dest);
 
@@ -1306,13 +1682,33 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
           }
 
           if (srcStat.type === "directory") {
-            if (destStat) await fs.remove(id, dest, { recursive: true });
-            await copyTreeRpc(src, dest);
+            // Read and validate the entire source tree before touching the existing destination.
+            const staged = await stageTreeRpc(src, dest);
+
+            if (destStat) {
+              await rejectSymlinkDescendants(dest);
+              await fs.remove(id, dest, { recursive: true });
+            }
+
+            try {
+              await writeStagedTreeRpc(dest, srcStat.mode, staged);
+            } catch (error) {
+              if (destStat)
+                throw new SandboxError(
+                  `File move outcome unknown at ${source}. The previous destination ${target} was removed before writing completed. Inspect both paths before retrying.`,
+                  { code: "outcome_unknown", cause: redactor.error(error, provider.name, id) },
+                );
+              throw error;
+            }
           } else {
             const bytes = await fs.read(id, src);
 
             if (!fs.writeCreatesParents) await fs.mkdir(id, posix.dirname(dest));
-            await fs.write(id, dest, bytes);
+            const writeOptions = srcStat.mode !== undefined ? { mode: srcStat.mode } : undefined;
+            await fs.write(id, dest, bytes, writeOptions);
+
+            if (srcStat.mode !== undefined && !fs.writeSupportsMode)
+              await applyMode([dest], srcStat.mode);
           }
 
           try {
@@ -1330,6 +1726,28 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
         safe(async () => {
           validateMode(mode);
           const dest = pathOf(path);
+
+          if (!fs.chmod && guestPython && fs.checkpoints !== "files" && wellFormed(dest)) {
+            const { exitCode } = await guest(chmodScript, { path: dest, mode }, true, "File chmod");
+
+            if (exitCode === 0) return;
+
+            if (exitCode === 2)
+              throw new SandboxError(`File ${path} not found. Check the path.`, {
+                code: "file_not_found",
+              });
+
+            if (exitCode === 4) invalid("Changing permissions on a symlink is unsupported");
+
+            if (exitCode === 5) invalid(`Invalid path ${path}`);
+
+            if (!canGuestFallback(exitCode))
+              throw new SandboxError(
+                `File mode outcome unknown at ${path}. The guest command exited with ${exitCode} after starting. Inspect permissions before retrying.`,
+                { code: "outcome_unknown" },
+              );
+          }
+
           await rejectSymlinkAncestors(dest);
           const stat = await fs.stat(id, dest);
 
