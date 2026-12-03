@@ -655,7 +655,7 @@ export function makeFiles(
       // A mutation may have committed before a timeout, a cut stream or a lost answer, so a retry could apply it twice.
       if (!mutates || neverRan(error)) throw error;
       throw new SandboxError(
-        `${label} outcome unknown. The guest command may have run before the call failed. Inspect the file state before retrying.`,
+        `${label} outcome unknown. The guest command may have run before the call failed. Read the file to check its state before retrying.`,
         {
           code: "outcome_unknown",
           provider: provider.name,
@@ -668,7 +668,7 @@ export function makeFiles(
     if (result.timedOut || result.exitCode === null || result.exitCode >= 128) {
       if (!mutates) return { exitCode: 70, stdout: "" };
       throw new SandboxError(
-        `${label} outcome unknown. The guest command was stopped before it reported. Inspect the file state before retrying.`,
+        `${label} outcome unknown. The guest command was stopped before it reported. Read the file to check its state before retrying.`,
         { code: "outcome_unknown" },
       );
     }
@@ -879,14 +879,8 @@ export function makeFiles(
       // Providers without native modes get one chmod for the whole call, after every file exists.
       if (mode === undefined || fs.writeSupportsMode || !written.length) return;
 
-      if (fs.chmod) {
-        for (const target of written) await fs.chmod(id, target, mode);
-
-        return;
-      }
-
       const result = await provider.exec(id, {
-        command: `chmod ${mode.toString(8)} -- ${written.map(quote).join(" ")}`,
+        command: `chmod ${mode.toString(8)} ${written.map(quote).join(" ")}`,
         cwd: "/workspace",
         env: defaults,
         timeoutMs: 30_000,
