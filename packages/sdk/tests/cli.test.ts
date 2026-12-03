@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, test } from "vitest";
@@ -394,21 +395,108 @@ describe("sandbox-sdk CLI", () => {
 
     expect(await runCli(["doctor", "--provider", "vercel", "--json"], vercelWhitespace.io)).toBe(1);
 
-    // #13 (Round 4): Modal local ~/.modal.toml profile counts as configured in doctor without env tokens.
+    // Modal doctor validates active/selected ~/.modal.toml profiles and OAuth-only env credentials.
     const fakeHome = mkdtempSync(join(tmpdir(), "sdk-modal-home-"));
 
     try {
-      writeFileSync(join(fakeHome, ".modal.toml"), "[default]\ntoken_id = 'a'\n");
+      // Empty config file is NOT configured.
+      writeFileSync(join(fakeHome, ".modal.toml"), "");
 
-      const modalProfile = makeIo({
+      const emptyModal = makeIo({
         env: { HOME: fakeHome },
         resolvePeer: (pkg) => pkg === "modal",
       });
 
-      expect(await runCli(["doctor", "--provider", "modal", "--json"], modalProfile.io)).toBe(0);
+      expect(await runCli(["doctor", "--provider", "modal", "--json"], emptyModal.io)).toBe(1);
+
+      // Inactive or incomplete token pair is NOT configured.
+      writeFileSync(join(fakeHome, ".modal.toml"), '[default]\ntoken_id = "ak-only"\n');
+
+      const incompleteModal = makeIo({
+        env: { HOME: fakeHome },
+        resolvePeer: (pkg) => pkg === "modal",
+      });
+
+      expect(await runCli(["doctor", "--provider", "modal", "--json"], incompleteModal.io)).toBe(1);
+
+      // Active profile with complete token pair IS configured.
+      writeFileSync(
+        join(fakeHome, ".modal.toml"),
+        '[default]\nactive = true\ntoken_id = "ak-1"\ntoken_secret = "as-1"\n',
+      );
+
+      const activeModal = makeIo({
+        env: { HOME: fakeHome },
+        resolvePeer: (pkg) => pkg === "modal",
+      });
+
+      expect(await runCli(["doctor", "--provider", "modal", "--json"], activeModal.io)).toBe(0);
+
+      // OAuth-only env credentials (without conflicting token config) ARE configured.
+      const oauthModal = makeIo({
+        env: {
+          HOME: join(fakeHome, "no-config"),
+          MODAL_OAUTH_REFRESH_TOKEN: "rt-1",
+          MODAL_OAUTH_CLIENT_ID: "cid-1",
+          MODAL_OAUTH_CLIENT_SECRET: "csec-1",
+        },
+        resolvePeer: (pkg) => pkg === "modal",
+      });
+
+      expect(await runCli(["doctor", "--provider", "modal", "--json"], oauthModal.io)).toBe(0);
+
+      // Token + OAuth together conflict in ModalClient and must report unconfigured.
+      const conflictModal = makeIo({
+        env: {
+          HOME: fakeHome,
+          MODAL_OAUTH_REFRESH_TOKEN: "rt-1",
+          MODAL_OAUTH_CLIENT_ID: "cid-1",
+          MODAL_OAUTH_CLIENT_SECRET: "csec-1",
+        },
+        resolvePeer: (pkg) => pkg === "modal",
+      });
+
+      expect(await runCli(["doctor", "--provider", "modal", "--json"], conflictModal.io)).toBe(1);
     } finally {
       rmSync(fakeHome, { recursive: true, force: true });
     }
+
+    // Local doctor matches local/docker.ts DOCKER_HOST validation (rejects padded/relative unix:// URLs).
+    const sockDir = mkdtempSync(join(tmpdir(), "sdk-docker-sock-"));
+    const sockPath = join(sockDir, "docker.sock");
+    const sockServer = createServer();
+
+    await new Promise<void>((resolveListen) => {
+      sockServer.listen(sockPath, () => resolveListen());
+    });
+
+    try {
+      const paddedDocker = makeIo({
+        env: { DOCKER_HOST: ` unix://${sockPath}` },
+        checkDocker: undefined,
+      });
+
+      expect(await runCli(["doctor", "--provider", "local", "--json"], paddedDocker.io)).toBe(1);
+
+      const exactDocker = makeIo({
+        env: { DOCKER_HOST: `unix://${sockPath}` },
+        checkDocker: undefined,
+      });
+
+      expect(await runCli(["doctor", "--provider", "local", "--json"], exactDocker.io)).toBe(0);
+    } finally {
+      await new Promise<void>((resolveClose) => {
+        sockServer.close(() => resolveClose());
+      });
+      rmSync(sockDir, { recursive: true, force: true });
+    }
+
+    // Top-level help groups options strictly per supported command.
+    const rootHelp = makeIo();
+    expect(await runCli(["--help"], rootHelp.io)).toBe(0);
+    expect(rootHelp.getStdout()).toContain("doctor, run, exec, list, mcp");
+    expect(rootHelp.getStdout()).toContain("doctor, providers, run, exec, list");
+    expect(rootHelp.getStdout()).toContain("Run / exec options:");
   });
 
   test("built dist/cli.js mcp exits promptly on SIGTERM even while stdin stays open", async () => {

@@ -1,7 +1,174 @@
-import { existsSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Provider } from "../provider.js";
+import { isString } from "../shared/narrow.js";
+
+interface ModalProfileEntry {
+  active?: boolean;
+  token_id?: string;
+  token_secret?: string;
+  oauth_refresh_token?: string;
+  oauth_client_id?: string;
+  oauth_client_secret?: string;
+  oauth_jwt_key?: string;
+}
+
+function unquoteTomlString(raw: string): string | undefined {
+  const trimmed = raw.trim();
+
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+
+      return isString(parsed) ? parsed : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    return trimmed.slice(1, -1);
+  }
+
+  return undefined;
+}
+
+function stripTomlComment(line: string): string {
+  let inDouble = false;
+  let inSingle = false;
+  let escaped = false;
+
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+
+    if (inDouble) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+    } else if (inSingle) {
+      if (ch === "'") inSingle = false;
+    } else if (ch === '"') {
+      inDouble = true;
+    } else if (ch === "'") {
+      inSingle = true;
+    } else if (ch === "#") {
+      return line.slice(0, i);
+    }
+  }
+
+  return line;
+}
+
+function readModalProfiles(configPath: string): Map<string, ModalProfileEntry> {
+  const profiles = new Map<string, ModalProfileEntry>();
+  let text: string;
+
+  try {
+    text = readFileSync(configPath, "utf8");
+  } catch {
+    return profiles;
+  }
+
+  let current: ModalProfileEntry | undefined;
+
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = stripTomlComment(rawLine).trim();
+
+    if (!line) continue;
+
+    if (line.startsWith("[") && line.endsWith("]") && !line.startsWith("[[")) {
+      const inner = line.slice(1, -1).trim();
+      const name = unquoteTomlString(inner) ?? inner;
+
+      if (name) {
+        current = profiles.get(name) ?? {};
+        profiles.set(name, current);
+      } else {
+        current = undefined;
+      }
+
+      continue;
+    }
+
+    if (!current) continue;
+
+    const eq = line.indexOf("=");
+
+    if (eq <= 0) continue;
+
+    const key = line.slice(0, eq).trim();
+    const value = line.slice(eq + 1).trim();
+
+    if (key === "active") {
+      if (value === "true") current.active = true;
+      else if (value === "false") current.active = false;
+    } else if (
+      key === "token_id" ||
+      key === "token_secret" ||
+      key === "oauth_refresh_token" ||
+      key === "oauth_client_id" ||
+      key === "oauth_client_secret" ||
+      key === "oauth_jwt_key"
+    ) {
+      const parsed = unquoteTomlString(value);
+
+      if (parsed !== undefined) current[key] = parsed;
+    }
+  }
+
+  return profiles;
+}
+
+function isModalConfigured(env: CliEnv): boolean {
+  const configPath =
+    env.MODAL_CONFIG_PATH && env.MODAL_CONFIG_PATH !== ""
+      ? env.MODAL_CONFIG_PATH
+      : join(env.HOME && env.HOME !== "" ? env.HOME : homedir(), ".modal.toml");
+
+  const profiles = readModalProfiles(configPath);
+  let profileName = env.MODAL_PROFILE;
+
+  if (!profileName) {
+    for (const [name, entry] of profiles) {
+      if (entry.active) {
+        profileName = name;
+        break;
+      }
+    }
+  }
+
+  const profileData = profileName ? (profiles.get(profileName) ?? {}) : {};
+  const tokenId = env.MODAL_TOKEN_ID || profileData.token_id;
+  const tokenSecret = env.MODAL_TOKEN_SECRET || profileData.token_secret;
+  const oauthRefreshToken = env.MODAL_OAUTH_REFRESH_TOKEN || profileData.oauth_refresh_token;
+  const oauthClientId = env.MODAL_OAUTH_CLIENT_ID || profileData.oauth_client_id;
+  const hasOAuthEnvSecretOrJwt = Boolean(env.MODAL_OAUTH_CLIENT_SECRET || env.MODAL_OAUTH_JWT_KEY);
+
+  const oauthClientSecret = hasOAuthEnvSecretOrJwt
+    ? env.MODAL_OAUTH_CLIENT_SECRET
+    : profileData.oauth_client_secret;
+
+  const oauthJwtKey = hasOAuthEnvSecretOrJwt ? env.MODAL_OAUTH_JWT_KEY : profileData.oauth_jwt_key;
+
+  const hasToken = Boolean(tokenId || tokenSecret);
+  const hasOAuth = Boolean(oauthRefreshToken || oauthClientId || oauthClientSecret || oauthJwtKey);
+
+  // Match ModalClient.validateProfileCredentials(): token and OAuth credentials cannot both be set.
+  if (hasToken && hasOAuth) return false;
+
+  if (hasOAuth) {
+    return Boolean(
+      oauthRefreshToken && oauthClientId && Boolean(oauthClientSecret) !== Boolean(oauthJwtKey),
+    );
+  }
+
+  return Boolean(tokenId && tokenSecret);
+}
 
 export type CliEnv = Readonly<Record<string, string | undefined>>;
 
@@ -117,17 +284,15 @@ export const CLI_PROVIDERS: readonly CliProviderSpec[] = [
     label: "Modal",
     subpath: "@opencoredev/sandbox-sdk/modal",
     peer: "modal",
-    credentialGroups: [["MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET"]],
-    // Match modal/index.ts: accepts env tokens OR active ~/.modal.toml (or MODAL_CONFIG_PATH) profile.
-    isConfigured: (env) => {
-      if (env.MODAL_TOKEN_ID?.trim() && env.MODAL_TOKEN_SECRET?.trim()) return true;
-
-      const configPath =
-        env.MODAL_CONFIG_PATH?.trim() || join(env.HOME?.trim() || homedir(), ".modal.toml");
-
-      return existsSync(configPath);
-    },
-    optionalEnv: ["MODAL_SANDBOX_REGION", "MODAL_CONFIG_PATH"],
+    credentialGroups: [
+      ["MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET"],
+      ["MODAL_OAUTH_REFRESH_TOKEN", "MODAL_OAUTH_CLIENT_ID", "MODAL_OAUTH_CLIENT_SECRET"],
+      ["MODAL_OAUTH_REFRESH_TOKEN", "MODAL_OAUTH_CLIENT_ID", "MODAL_OAUTH_JWT_KEY"],
+    ],
+    // Match modal peer config + validateProfileCredentials(): env vars override the selected or
+    // active ~/.modal.toml (or MODAL_CONFIG_PATH) profile, supporting token or OAuth auth.
+    isConfigured: isModalConfigured,
+    optionalEnv: ["MODAL_SANDBOX_REGION", "MODAL_CONFIG_PATH", "MODAL_PROFILE"],
     load: async () => (await import("../providers/modal/index.js")).modal(),
   },
   {

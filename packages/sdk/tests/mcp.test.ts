@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 import { createSandbox, SandboxError, type Sandbox } from "../src/index.js";
 import { memory } from "../src/memory.js";
+import type { Provider } from "../src/provider.js";
 import {
   createSandboxMcpServer,
   jsonRpcErrorCodes,
@@ -11,7 +12,8 @@ import {
 import { parseToolInput, type ToolName } from "../src/tool-core.js";
 import { toolSchemas } from "../src/tools.js";
 import { isJsonObject, type JsonObject, type JsonValue } from "../src/shared/json.js";
-import { isString } from "../src/shared/narrow.js";
+import { isNumber, isString } from "../src/shared/narrow.js";
+import { shellProvider } from "./shell-provider.js";
 
 function expectObject(value: McpResponse | JsonValue | undefined): JsonObject {
   if (!isJsonObject(value)) throw new Error(`Expected JSON object, got ${JSON.stringify(value)}`);
@@ -770,24 +772,20 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     await box.process("race-proc").stop();
   });
 
-  test("delivers all burst busy replies without drops, reads cancellations under held writer, validates cancel envelopes, preserves live controllers against March client responses, and rechecks write_file cancellation", async () => {
+  test("delivers all 70 burst pings in one chunk without dropping replies", async () => {
     await using box = await createSandbox(memory());
-
-    // #6A: 3 pings in one chunk with maxInFlight=1, maxQueued=0 delivers all 3 IDs (zero dropped).
     const burstOut: JsonObject[] = [];
 
-    async function* threePings() {
-      yield (
-        [
-          JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
-          JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" }),
-          JSON.stringify({ jsonrpc: "2.0", id: 3, method: "ping" }),
-        ].join("\n") + "\n"
+    async function* seventyPings() {
+      const lines = Array.from({ length: 70 }, (_, idx) =>
+        JSON.stringify({ jsonrpc: "2.0", id: idx + 1, method: "ping" }),
       );
+
+      yield `${lines.join("\n")}\n`;
     }
 
     await serveMcpStdio(createSandboxMcpServer(box), {
-      input: threePings(),
+      input: seventyPings(),
       write: (line) => {
         burstOut.push(expectObject(JSON.parse(line)));
       },
@@ -795,9 +793,15 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
       maxQueued: 0,
     });
 
-    expect(burstOut.map((entry) => entry.id).sort()).toEqual([1, 2, 3]);
+    const ids = burstOut
+      .flatMap((entry) => (isNumber(entry.id) ? [entry.id] : []))
+      .sort((a, b) => a - b);
 
-    // #6B: Cancellation in the next chunk is STILL read and executed while a busy reply holds the writer.
+    expect(ids).toEqual(Array.from({ length: 70 }, (_, idx) => idx + 1));
+  });
+
+  test("reads cancellation in a later chunk while a busy reply holds the writer", async () => {
+    await using box = await createSandbox(memory());
     let releaseBusyWrite!: () => void;
 
     const busyGate = new Promise<void>((resolve) => {
@@ -809,10 +813,8 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     async function* heldCancelStream() {
       yield `${JSON.stringify({ jsonrpc: "2.0", id: "slow", method: "tools/call", params: { name: "run", arguments: { command: "sleep 5" } } })}\n`;
       await new Promise((resolve) => setTimeout(resolve, 20));
-      // Busy reply holds the writer.
       yield `${JSON.stringify({ jsonrpc: "2.0", id: "busy", method: "ping" })}\n`;
       await new Promise((resolve) => setTimeout(resolve, 20));
-      // Cancellation in a subsequent chunk MUST still be read and abort "slow".
       yield `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "slow" } })}\n`;
       await new Promise((resolve) => setTimeout(resolve, 25));
       releaseBusyWrite();
@@ -830,8 +832,10 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
 
     expect(cancelGateOut.some((m) => m.id === "busy")).toBe(true);
     expect(cancelGateOut.some((m) => m.id === "slow")).toBe(false);
+  });
 
-    // #8: ID-bearing notifications/cancelled is invalid and must receive a JSON-RPC error, not be swallowed.
+  test("rejects ID-bearing cancellation requests and ignores malformed non-string cancellation reasons", async () => {
+    await using box = await createSandbox(memory());
     const invalidCancelOut: JsonObject[] = [];
 
     async function* badCancelStream() {
@@ -849,20 +853,40 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     expect(invalidCancelOut[0]?.id).toBe("bad-c");
     expect(expectObject(invalidCancelOut[0]?.error).code).toBe(jsonRpcErrorCodes.methodNotFound);
 
-    // #9: March batch client response with same ID as a live request must NOT erase the live request's controller.
+    // Numeric reason violates MCP cancellation schema and must NOT cancel a running request.
+    const badReasonOut: JsonObject[] = [];
+
+    async function* numericReasonStream() {
+      yield `${JSON.stringify({ jsonrpc: "2.0", id: "keep-me", method: "tools/call", params: { name: "run", arguments: { command: "sleep 0.1 && echo kept" } } })}\n`;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      yield `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "keep-me", reason: 42 } })}\n`;
+    }
+
+    await serveMcpStdio(createSandboxMcpServer(box, { allow: ["run"] }), {
+      input: numericReasonStream(),
+      write: (line) => {
+        badReasonOut.push(expectObject(JSON.parse(line)));
+      },
+    });
+
+    const kept = badReasonOut.find((entry) => entry.id === "keep-me");
+    expect(kept).toBeDefined();
+    expect(expectObject(kept?.result).isError).toBe(false);
+  });
+
+  test("preserves live request controllers when a 2025-03-26 batch includes a client response with the same ID", async () => {
+    await using box = await createSandbox(memory());
     const liveOut: JsonValue[] = [];
 
     async function* collisionStream() {
       yield `${JSON.stringify({ jsonrpc: "2.0", id: "init", method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t", version: "1" } } })}\n`;
       yield `${JSON.stringify({ jsonrpc: "2.0", id: "live-1", method: "tools/call", params: { name: "run", arguments: { command: "sleep 5" } } })}\n`;
       await new Promise((resolve) => setTimeout(resolve, 20));
-      // Batch containing a client response reusing id "live-1" followed by ping.
       yield `${JSON.stringify([
         { jsonrpc: "2.0", id: "live-1", result: {} },
         { jsonrpc: "2.0", id: "p", method: "ping" },
       ])}\n`;
       await new Promise((resolve) => setTimeout(resolve, 20));
-      // Cancel "live-1": must STILL abort the live run!
       yield `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "live-1" } })}\n`;
     }
 
@@ -876,26 +900,182 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     });
 
     expect(liveOut.some((m) => isJsonObject(m) && m.id === "live-1")).toBe(false);
+  });
 
-    // #10: write_file cancelled before write starts must NOT create the file.
-    const abortedWrite = new AbortController();
-    abortedWrite.abort();
+  test("does not mutate file when write_file is cancelled during an in-flight stat check", async () => {
+    const base = memory();
+    let releaseStat!: () => void;
+    let enteredStat!: () => void;
 
+    const statEntered = new Promise<void>((resolve) => {
+      enteredStat = resolve;
+    });
+
+    const statGate = new Promise<void>((resolve) => {
+      releaseStat = resolve;
+    });
+
+    const gatedProvider: Provider = {
+      ...base,
+      files: {
+        ...base.files,
+        stat: async (id, path) => {
+          if (path === "/workspace/gated-cancel.txt") {
+            enteredStat();
+            await statGate;
+          }
+
+          return base.files.stat(id, path);
+        },
+      },
+    };
+
+    await using box = await createSandbox(gatedProvider);
+    const writeAbort = new AbortController();
     const writeServer = createSandboxMcpServer(box, { allow: ["write_file"] });
 
-    const writeRes = expectObject(
-      await writeServer.handle(
-        {
-          jsonrpc: "2.0",
-          id: 50,
-          method: "tools/call",
-          params: { name: "write_file", arguments: { path: "cancelled.txt", content: "nope" } },
-        },
-        { signal: abortedWrite.signal },
-      ),
+    const pending = writeServer.handle(
+      {
+        jsonrpc: "2.0",
+        id: 50,
+        method: "tools/call",
+        params: { name: "write_file", arguments: { path: "gated-cancel.txt", content: "nope" } },
+      },
+      { signal: writeAbort.signal },
     );
 
+    await statEntered;
+    writeAbort.abort();
+    releaseStat();
+
+    const writeRes = expectObject(await pending);
     expect(expectObject(writeRes.result).isError).toBe(true);
-    expect(await box.files.exists("cancelled.txt")).toBe(false);
+    expect(await box.files.exists("gated-cancel.txt")).toBe(false);
+  });
+
+  test("cancelled start_process stops its launched process when preview rejects with unavailable", async () => {
+    const base = memory();
+    let enteredPreview!: () => void;
+    let releasePreview!: () => void;
+
+    const previewEntered = new Promise<void>((resolve) => {
+      enteredPreview = resolve;
+    });
+
+    const previewGate = new Promise<void>((resolve) => {
+      releasePreview = resolve;
+    });
+
+    const gatedPreviewProvider: Provider = {
+      ...base,
+      previewMode: undefined,
+      previewUrl: async () => {
+        enteredPreview();
+        await previewGate;
+        throw new SandboxError("preview backend unavailable", { code: "unavailable" });
+      },
+    };
+
+    await using box = await createSandbox(gatedPreviewProvider);
+    const server = createSandboxMcpServer(box, { allow: ["start_process"] });
+    const ac = new AbortController();
+
+    const pending = server.handle(
+      {
+        jsonrpc: "2.0",
+        id: 60,
+        method: "tools/call",
+        params: {
+          name: "start_process",
+          arguments: { name: "unavail-svc", command: "sleep 30", port: 8080 },
+        },
+      },
+      { signal: ac.signal },
+    );
+
+    await previewEntered;
+    ac.abort();
+    releasePreview();
+
+    const res = expectObject(await pending);
+    expect(expectObject(res.result).isError).toBe(true);
+    const procs = await box.processes();
+    const proc = procs.find((entry) => entry.name === "unavail-svc");
+    expect(proc?.status).not.toBe("running");
+  });
+
+  test("cancelled start_process does not stop a replacement started after the original process exited", async () => {
+    const base = await shellProvider();
+    let enteredPreview!: () => void;
+    let releasePreview!: () => void;
+    let previewCalls = 0;
+
+    const previewEntered = new Promise<void>((resolve) => {
+      enteredPreview = resolve;
+    });
+
+    const previewGate = new Promise<void>((resolve) => {
+      releasePreview = resolve;
+    });
+
+    const gatedProvider: Provider = {
+      ...base,
+      previewMode: undefined,
+      previewUrl: async (id, port) => {
+        previewCalls++;
+
+        if (previewCalls === 1) {
+          enteredPreview();
+          await previewGate;
+          throw new SandboxError("not ready yet", { code: "port_not_ready" });
+        }
+
+        return base.previewUrl(id, port);
+      },
+    };
+
+    await using box = await createSandbox(gatedProvider);
+    const server = createSandboxMcpServer(box, { allow: ["start_process"] });
+    const ac = new AbortController();
+
+    // First launch exits quickly while previewUrl() is held open.
+    const first = server.handle(
+      {
+        jsonrpc: "2.0",
+        id: 61,
+        method: "tools/call",
+        params: {
+          name: "start_process",
+          arguments: { name: "gen-svc", command: "sleep 0.05", port: 8081 },
+        },
+      },
+      { signal: ac.signal },
+    );
+
+    await previewEntered;
+
+    // Wait until the first process writes its exit file on its own.
+    const deadline = Date.now() + 3000;
+
+    while (Date.now() < deadline) {
+      const current = (await box.processes()).find((entry) => entry.name === "gen-svc");
+
+      if (current && current.status !== "running") break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+
+    // A replacement starts cleanly under the same name.
+    const replacement = await box.start("sleep 30", { name: "gen-svc" });
+    expect(replacement.status).toBe("running");
+
+    // Now cancel the first call and unblock its preview gate.
+    ac.abort();
+    releasePreview();
+    await first;
+
+    // The replacement process MUST still be running.
+    const running = (await box.processes()).find((entry) => entry.name === "gen-svc");
+    expect(running?.status).toBe("running");
+    await replacement.stop();
   });
 });

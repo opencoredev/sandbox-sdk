@@ -581,7 +581,7 @@ try:
       raise
      if bak is not None:
       try:rmtree_fd(dpfd,bak)
-      except Exception:pass
+      except Exception:sys.exit(73)
    finally:os.close(sfd)
   finally:os.close(dpfd)
  finally:os.close(spfd)
@@ -666,7 +666,7 @@ try:
       os.replace(sname,dname,src_dir_fd=spfd,dst_dir_fd=dpfd)
       if bak is not None:
        try:rmtree_fd(dpfd,bak)
-       except Exception:pass
+       except Exception:sys.exit(73)
     if not exdev:sys.exit(0)
    except OSError as e:
     if bak is not None:
@@ -721,7 +721,7 @@ try:
       raise
      if bak2 is not None:
       try:rmtree_fd(dpfd,bak2)
-      except Exception:pass
+      except Exception:sys.exit(73)
     try:rmtree_fd(spfd,sname)
     except Exception:sys.exit(71)
   finally:os.close(dpfd)
@@ -1160,7 +1160,7 @@ export function makeFiles(
     } catch (error) {
       if (destStat && backup) {
         try {
-          await fs.remove(id, dest, { recursive: true }).catch(() => {});
+          if (await statOptional(dest)) await fs.remove(id, dest, { recursive: true });
           await writeStagedTreeRpc(dest, destStat.mode, backup);
         } catch (rollbackError) {
           throw new SandboxError(
@@ -1540,8 +1540,9 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
             try {
               await fs.write(id, dest, combined, options);
             } catch (error) {
-              // Mode-aware or transport writes can commit bytes before failing; refuse retry replay.
-              if (neverRan(error)) throw error;
+              // Mode-aware or multi-step provider writes (e.g. upload then chmod) can commit bytes
+              // before a follow-up request fails; only upfront non-mutation refusals stay retry-free.
+              if (error instanceof SandboxError && refusedCodes.has(error.code)) throw error;
               throw new SandboxError(
                 `File append outcome unknown at ${path}. The write may have committed before the provider failed. Read the file to check its state before retrying.`,
                 {
@@ -1606,6 +1607,12 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
               invalid(`Source ${source} is a directory. Pass { recursive: true } to copy it`);
 
             if (exitCode === 9) invalid("Cannot copy a directory into or over its own hierarchy");
+
+            if (exitCode === 73)
+              throw new SandboxError(
+                `File copy outcome unknown at ${target}. Target was replaced, but removing the previous directory backup failed. Inspect the parent directory before retrying.`,
+                { code: "outcome_unknown" },
+              );
 
             if (!canGuestFallback(exitCode))
               throw new SandboxError(
@@ -1710,6 +1717,12 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
             if (exitCode === 71)
               throw new SandboxError(
                 `File move outcome unknown at ${source}. Target ${target} was written, but removing the source failed. Inspect both paths before retrying.`,
+                { code: "outcome_unknown" },
+              );
+
+            if (exitCode === 73)
+              throw new SandboxError(
+                `File move outcome unknown at ${source}. Target ${target} was replaced, but removing the previous directory backup failed. Inspect the parent directory before retrying.`,
                 { code: "outcome_unknown" },
               );
 

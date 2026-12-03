@@ -431,8 +431,9 @@ describe("files.append, files.copy, files.move, files.chmod", () => {
     await box3.files.copy("ro", "ro-copy", { recursive: true });
     expect(await box3.files.read("ro-copy/inner.txt")).toBe("hello");
     expect((await box3.files.stat("ro-copy")).mode).toBe(0o555);
+  });
 
-    // #1 (Round 4): Partial RPC remove failure restores original destination tree via rollback.
+  test("restores original destination on partial RPC remove and returns outcome_unknown if rollback remove fails", async () => {
     const base4 = memory();
     let failRemoveOnce = true;
 
@@ -459,7 +460,49 @@ describe("files.append, files.copy, files.move, files.chmod", () => {
     });
     expect(await box4.files.read("dst/keep.txt")).toBe("precious");
 
-    // #2 (Round 4): Mode-aware RPC write throwing retryable error after committing bytes becomes non-retryable outcome_unknown.
+    // If rollback removal of the partially written replacement fails, throw non-retryable outcome_unknown
+    // instead of restoring into a mixed tree and returning the original retryable error.
+    const baseMixed = memory();
+    let removeDstCalls = 0;
+
+    const failedRollbackRemove: Provider = {
+      ...baseMixed,
+      files: {
+        ...baseMixed.files,
+        write: async (id, path, data, opts) => {
+          if (path === "/workspace/dst/b.txt") {
+            throw new SandboxError("second write failed", { code: "unavailable", retryable: true });
+          }
+
+          return baseMixed.files.write(id, path, data, opts);
+        },
+        remove: async (id, path, opts) => {
+          if (path === "/workspace/dst") {
+            removeDstCalls++;
+
+            if (removeDstCalls === 2) {
+              throw new SandboxError("rollback remove failed", { code: "unavailable" });
+            }
+          }
+
+          return baseMixed.files.remove(id, path, opts);
+        },
+      },
+    };
+
+    await using boxMixed = await createSandbox(failedRollbackRemove);
+    await boxMixed.files.write({
+      "src/a.txt": "new-a",
+      "src/b.txt": "new-b",
+      "dst/keep.txt": "old-keep",
+    });
+    await expect(boxMixed.files.copy("src", "dst", { recursive: true })).rejects.toMatchObject({
+      code: "outcome_unknown",
+      retryable: false,
+    });
+  });
+
+  test("prevents mode-aware RPC append replay even when a follow-up failure carries ECONNREFUSED cause", async () => {
     const base5 = memory();
     let failWriteOnce = true;
 
@@ -473,7 +516,16 @@ describe("files.append, files.copy, files.move, files.chmod", () => {
 
           if (failWriteOnce && path === "/workspace/once2.log") {
             failWriteOnce = false;
-            throw new SandboxError("mode step failed transiently", { code: "unavailable" });
+
+            const cause = Object.assign(new Error("connect ECONNREFUSED"), {
+              code: "ECONNREFUSED",
+            });
+
+            throw new SandboxError("follow-up chmod request refused", {
+              code: "unavailable",
+              retryable: true,
+              cause,
+            });
           }
         },
       },
@@ -485,8 +537,9 @@ describe("files.append, files.copy, files.move, files.chmod", () => {
       withRetry(() => box5.files.append("once2.log", "A", { mode: 0o600 }), { attempts: 3 }),
     ).rejects.toMatchObject({ code: "outcome_unknown", retryable: false });
     expect(await box5.files.read("once2.log")).toBe("A");
+  });
 
-    // #4 (Round 4): POSIX overwrite of a read-only 0555 target directory cleans up hidden backup cleanly.
+  test("cleans up hidden backup directory when overwriting an owner-owned mode-0555 POSIX target", async () => {
     const posix = await shellProvider();
     await using box6 = await createSandbox(posix);
     await box6.files.write({ "fresh/ok.txt": "new", "ro-dst/old.txt": "old" });

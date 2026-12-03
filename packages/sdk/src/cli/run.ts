@@ -137,27 +137,36 @@ Commands:
   list [options]                List sandboxes created by Sandbox SDK
   mcp [options]                 Serve Sandbox SDK tools over MCP stdio (stdout is protocol-only)
 
-Common options:
-  --provider <name>             Provider name (or SANDBOX_PROVIDER)
-  --json                        Print machine-readable JSON
+Global options:
   -v, --version                 Show package version
   -h, --help                    Show help (pass after a command for command-specific help)
+
+Shared command options:
+  --provider <name>             Provider name or SANDBOX_PROVIDER (doctor, run, exec, list, mcp)
+  --json                        Print machine-readable JSON (doctor, providers, run, exec, list)
 
 Providers options:
   --configured                  Show only providers whose credentials are set
 
-Run / exec / list / mcp options:
-  --key <key>                   Get-or-create key for run/mcp (leaves sandbox running on exit)
-  --id <sandbox-id>             Existing sandbox ID (for mcp)
+List options:
+  --label KEY=VALUE             Filter labels for list (repeatable)
+
+Run / exec options:
   --cwd <dir>                   Working directory inside sandbox (default: /workspace)
-  --timeout-ms <ms>             Command timeout in milliseconds
-  --env KEY=VALUE               Environment variable for run/exec (repeatable)
-  --secret-env NAME             Read secret from host env NAME and redact everywhere (repeatable)
+  --env KEY=VALUE               Environment variable (repeatable)
+  --key <key>                   Get-or-create key for run (leaves sandbox running on exit)
+  --keep                        Close instead of destroying the sandbox after run
   --network all|none            Network policy for run
   --size small|medium|large     Machine size preset for run
-  --keep                        Close instead of destroying the sandbox after run
-  --label KEY=VALUE             Filter labels for list (repeatable)
-  --root <dir>                  File tool root directory for mcp (default: /workspace)
+
+Run / exec / mcp options:
+  --timeout-ms <ms>             Command timeout in milliseconds
+  --secret-env NAME             Read secret from host env NAME and redact everywhere (repeatable)
+
+MCP options:
+  --key <key>                   Get-or-create key (leaves sandbox running on exit)
+  --id <sandbox-id>             Existing sandbox ID
+  --root <dir>                  File tool root directory (default: /workspace)
   --allow <t1,t2>               Allowed MCP tool names (comma-separated)
   --deny <t1,t2>                Denied MCP tool names (comma-separated)
 
@@ -387,16 +396,11 @@ async function defaultCheckTar(): Promise<boolean> {
 }
 
 async function defaultCheckDocker(env: CliEnv): Promise<boolean> {
-  const host = env.DOCKER_HOST?.trim();
+  // Match local/docker.ts: use raw DOCKER_HOST and require an absolute unix:/// socket URL.
+  const host = env.DOCKER_HOST ?? "unix:///var/run/docker.sock";
 
-  const socketPath =
-    host === undefined || host === ""
-      ? "/var/run/docker.sock"
-      : host.startsWith("unix://")
-        ? host.slice("unix://".length)
-        : undefined;
-
-  if (!socketPath) return false;
+  if (!host.startsWith("unix://") || !host.slice(7).startsWith("/")) return false;
+  const socketPath = host.slice(7);
 
   return new Promise<boolean>((resolve) => {
     const socket = createConnection({ path: socketPath });

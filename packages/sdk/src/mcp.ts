@@ -425,13 +425,6 @@ function isHighSurrogate(code: number): boolean {
   return code >= 0xd800 && code <= 0xdbff;
 }
 
-/**
- * Serve a {@link SandboxMcpServer} over newline-delimited JSON-RPC on stdio.
- * Enforces `maxMessageBytes` before buffering unbounded frames, handles
- * `notifications/cancelled` even when the queue is full, counts concurrency and queue
- * limits per individual request (including batch members), applies bounded output
- * backpressure across both normal and rejection replies, and stops promptly on abort.
- */
 async function raceAbort<T>(
   promise: Promise<T>,
   signal: AbortSignal | undefined,
@@ -454,6 +447,14 @@ async function raceAbort<T>(
   }
 }
 
+/**
+ * Serve a {@link SandboxMcpServer} over newline-delimited JSON-RPC on stdio.
+ * Enforces `maxMessageBytes` before buffering unbounded frames, handles
+ * `notifications/cancelled` even when the queue is full or writes are backed up,
+ * counts concurrency and queue limits per individual request (including batch members),
+ * applies bounded output backpressure across both normal and rejection replies without
+ * dropping owed responses, and stops promptly on abort.
+ */
 export async function serveMcpStdio(
   server: SandboxMcpServer,
   options: McpStdioOptions = {},
@@ -464,7 +465,7 @@ export async function serveMcpStdio(
   const maxInFlight = positiveIntOption(options.maxInFlight, 16, 1, "maxInFlight");
   const maxQueued = positiveIntOption(options.maxQueued, 256, 0, "maxQueued");
   const maxPendingWrites = maxInFlight + maxQueued;
-  const maxStalledWrites = maxPendingWrites + 64;
+  const maxInFlightWrites = maxPendingWrites + 16;
   const signal = options.signal;
 
   const decoder = new TextDecoder();
@@ -479,34 +480,40 @@ export async function serveMcpStdio(
   let bufferedBytes = 0;
   let pendingHighSurrogate = "";
   let discarding = false;
-  let stalledWriterAbort = false;
   let writeChain: Promise<void> = Promise.resolve();
   let pendingWrites = 0;
-  const writeWaiters: (() => void)[] = [];
+  const writeWaiters: { limit: number; resolve: () => void }[] = [];
 
   const notifyWriteWaiters = () => {
-    while (pendingWrites < maxPendingWrites && writeWaiters.length > 0) {
-      writeWaiters.shift()?.();
+    for (let i = 0; i < writeWaiters.length;) {
+      const waiter = writeWaiters[i];
+
+      if (waiter && pendingWrites < waiter.limit) {
+        writeWaiters.splice(i, 1);
+        waiter.resolve();
+      } else {
+        i++;
+      }
     }
   };
 
-  const waitForWriteCapacity = (): Promise<void> => {
-    if (pendingWrites < maxPendingWrites) return Promise.resolve();
+  const waitForWriteCapacity = (limit: number): Promise<void> => {
+    if (pendingWrites < limit) return Promise.resolve();
 
     return new Promise<void>((resolve) => {
-      writeWaiters.push(resolve);
+      writeWaiters.push({ limit, resolve });
     });
   };
 
   const send = (message: JsonValue): Promise<void> => {
-    if (signal?.aborted || stalledWriterAbort) return Promise.resolve();
+    if (signal?.aborted) return Promise.resolve();
 
     const serialized = `${JSON.stringify(message)}\n`;
     pendingWrites++;
 
     const next = writeChain
       .then(async () => {
-        if (signal?.aborted || stalledWriterAbort) return;
+        if (signal?.aborted) return;
         await Promise.resolve(write(serialized));
       })
       .catch(() => {})
@@ -533,6 +540,9 @@ export async function serveMcpStdio(
     const params = isJsonObject(message) ? message.params : undefined;
 
     if (!isJsonObject(params)) return;
+
+    if (params.reason !== undefined && !isString(params.reason)) return;
+
     const requestId = params.requestId;
 
     if (isRequestId(requestId)) {
@@ -728,10 +738,31 @@ export async function serveMcpStdio(
     enqueueSingle(parsed);
   }
 
-  function consumeSegment(text: string): void {
+  async function pauseForWriteCapacity(): Promise<boolean> {
+    const limit = inFlight.size === 0 ? maxPendingWrites : maxInFlightWrites;
+
+    if (pendingWrites < limit) return true;
+
+    const waited = await raceAbort(waitForWriteCapacity(limit), signal);
+
+    return waited !== "aborted" && !signal?.aborted;
+  }
+
+  function isCancellationLine(line: string): boolean {
+    const trimmed = line.replace(/\r$/, "").trim();
+
+    if (!trimmed || !trimmed.includes("notifications/cancelled")) return false;
+    const parsed = parseJsonLine(trimmed);
+
+    return parsed !== undefined && isCancellation(parsed);
+  }
+
+  async function consumeSegment(text: string): Promise<void> {
     let cursor = 0;
 
     while (cursor < text.length) {
+      if (signal?.aborted) return;
+
       const newline = text.indexOf("\n", cursor);
 
       if (discarding) {
@@ -751,6 +782,9 @@ export async function serveMcpStdio(
           discarding = true;
           buffered = "";
           bufferedBytes = 0;
+
+          if (!(await pauseForWriteCapacity())) return;
+
           void send(
             jsonRpcError(
               null,
@@ -774,6 +808,9 @@ export async function serveMcpStdio(
       if (bufferedBytes + partBytes > maxBytes) {
         buffered = "";
         bufferedBytes = 0;
+
+        if (!(await pauseForWriteCapacity())) return;
+
         void send(
           jsonRpcError(
             null,
@@ -785,6 +822,10 @@ export async function serveMcpStdio(
         const line = buffered + part;
         buffered = "";
         bufferedBytes = 0;
+
+        // Always process standalone cancellations immediately even when outbound writes are backed up.
+        if (!isCancellationLine(line) && !(await pauseForWriteCapacity())) return;
+
         dispatchLine(line);
       }
 
@@ -792,7 +833,7 @@ export async function serveMcpStdio(
     }
   }
 
-  function feedText(chunk: string, flushSurrogate = false): void {
+  async function feedText(chunk: string, flushSurrogate = false): Promise<void> {
     const combined = pendingHighSurrogate + chunk;
     pendingHighSurrogate = "";
 
@@ -802,12 +843,12 @@ export async function serveMcpStdio(
       pendingHighSurrogate = combined.slice(-1);
       const prefix = combined.slice(0, -1);
 
-      if (prefix) consumeSegment(prefix);
+      if (prefix) await consumeSegment(prefix);
 
       return;
     }
 
-    consumeSegment(combined);
+    await consumeSegment(combined);
   }
 
   const abortAll = () => {
@@ -818,7 +859,7 @@ export async function serveMcpStdio(
     queue.length = 0;
     releaseInputStream(input);
 
-    while (writeWaiters.length > 0) writeWaiters.shift()?.();
+    while (writeWaiters.length > 0) writeWaiters.shift()?.resolve();
   };
 
   if (signal?.aborted) {
@@ -834,23 +875,11 @@ export async function serveMcpStdio(
 
   try {
     while (true) {
-      // If a stalled writer builds up far past capacity, stop the session rather than growing memory.
-      if (pendingWrites >= maxStalledWrites) {
-        stalledWriterAbort = true;
-        abortAll();
+      // Pause reading between chunks when writes are backed up and nothing is in flight to cancel,
+      // or when in-flight rejection writes have hit the bounded output window.
+      if (!(await pauseForWriteCapacity())) {
         void iterator.return?.().catch(() => {});
         break;
-      }
-
-      // Pause input when writes are backed up and nothing is in flight to cancel.
-      // While requests are in flight, keep reading up to maxStalledWrites so cancellations arrive immediately.
-      if (inFlight.size === 0 && pendingWrites >= maxPendingWrites) {
-        const waited = await raceAbort(waitForWriteCapacity(), signal);
-
-        if (waited === "aborted" || signal?.aborted) {
-          void iterator.return?.().catch(() => {});
-          break;
-        }
       }
 
       const step = await raceAbort(iterator.next(), signal);
@@ -863,15 +892,20 @@ export async function serveMcpStdio(
       if (step.done) break;
       const chunk = step.value;
       const text = isString(chunk) ? chunk : decoder.decode(chunk, { stream: true });
-      feedText(text);
+      await feedText(text);
+
+      if (signal?.aborted) {
+        void iterator.return?.().catch(() => {});
+        break;
+      }
     }
   } finally {
-    if (!signal?.aborted && !stalledWriterAbort) {
+    if (!signal?.aborted) {
       const finalTail = decoder.decode();
 
-      if (finalTail || pendingHighSurrogate) feedText(finalTail, true);
+      if (finalTail || pendingHighSurrogate) await feedText(finalTail, true);
 
-      if (!discarding && buffered) dispatchLine(buffered);
+      if (!signal?.aborted && !discarding && buffered) dispatchLine(buffered);
     }
 
     const drainAll = async () => {
@@ -889,7 +923,7 @@ export async function serveMcpStdio(
       });
 
     // Race drain against abort whether abort occurred before, during, or after stdin EOF.
-    if (signal?.aborted || stalledWriterAbort) {
+    if (signal?.aborted) {
       await Promise.race([drainAll(), waitGrace()]);
     } else if (signal) {
       const raced = await raceAbort(drainAll(), signal);
