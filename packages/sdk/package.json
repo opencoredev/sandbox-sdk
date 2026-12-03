@@ -71,6 +71,10 @@
       "types": "./dist/openai.d.ts",
       "default": "./dist/openai.js"
     },
+    "./mcp": {
+      "types": "./dist/mcp.d.ts",
+      "default": "./dist/mcp.js"
+    },
     "./local": {
       "types": "./dist/providers/local/index.d.ts",
       "default": "./dist/providers/local/index.js"
