@@ -13,7 +13,7 @@
     "lint": "oxlint ."
   },
   "dependencies": {
-    "blume": "2.2.4"
+    "blume": "2.2.7"
   },
   "devDependencies": {
     "@mastra/core": "^1",

@@ -1,0 +1,84 @@
+---
+title: MCP
+description: Expose Sandbox SDK tools over the Model Context Protocol with @opencoredev/sandbox-sdk/mcp or the sandbox-sdk mcp CLI command.
+---
+
+`@opencoredev/sandbox-sdk/mcp` turns any sandbox handle into a Model Context Protocol (MCP) server with zero runtime or peer dependencies. Clients such as Claude Code, Cursor, and Codex can run commands, edit files, and manage background processes inside an isolated sandbox with the same secret redaction and path guards as [`sandboxTools`](/reference/agent-tools).
+
+## Quick start with the CLI
+
+Run the built-in stdio MCP server directly from the `sandbox-sdk` CLI. Stdout carries JSON-RPC frames only; diagnostics go to stderr.
+
+```bash
+SANDBOX_PROVIDER=e2b E2B_API_KEY=... npx @opencoredev/sandbox-sdk mcp
+```
+
+Pass `--key <name>` or `--id <sandbox-id>` to reuse a persistent sandbox instead of creating an ephemeral one. Pass `--secret-env NAME` (repeatable) to inject secrets from your host environment without exposing them in command-line arguments:
+
+```bash
+GITHUB_TOKEN=... npx @opencoredev/sandbox-sdk mcp \
+  --provider local \
+  --root /workspace/app \
+  --allow run,read_file,write_file,edit_file,search,list_files \
+  --secret-env GITHUB_TOKEN
+```
+
+## Programmatic MCP server
+
+Use `createSandboxMcpServer` and `serveMcpStdio` when your own application creates or manages the sandbox handle.
+
+```ts
+import { createSandbox } from "@opencoredev/sandbox-sdk";
+import { local } from "@opencoredev/sandbox-sdk/local";
+import { createSandboxMcpServer, serveMcpStdio } from "@opencoredev/sandbox-sdk/mcp";
+
+await using box = await createSandbox(local(), {
+  secrets: { API_KEY: process.env.API_KEY ?? "example-secret" },
+});
+
+const server = createSandboxMcpServer(box, {
+  root: "/workspace/app",
+  allow: ["run", "read_file", "write_file", "edit_file", "search", "list_files"],
+  beforeRun: (command) => !command.includes("rm -rf /"),
+});
+
+await serveMcpStdio(server);
+```
+
+This creates a local sandbox, binds the selected tools with redaction enabled, and serves newline-delimited JSON-RPC over stdin and stdout until the client closes stdin.
+
+## Handle messages directly
+
+`server.handle(message, context?)` processes a single parsed JSON-RPC 2.0 object without stdio, which makes it easy to embed over HTTP or unit-test with `memory()`:
+
+```ts
+import { createSandbox } from "@opencoredev/sandbox-sdk";
+import { memory } from "@opencoredev/sandbox-sdk/memory";
+import { createSandboxMcpServer } from "@opencoredev/sandbox-sdk/mcp";
+
+await using box = await createSandbox(memory());
+const server = createSandboxMcpServer(box);
+
+const response = await server.handle({
+  jsonrpc: "2.0",
+  id: 1,
+  method: "tools/list",
+});
+
+console.log(response);
+```
+
+## Protocol and transport guarantees
+
+- **Zero peers:** `@opencoredev/sandbox-sdk/mcp` does not require `zod` or `@modelcontextprotocol/sdk`.
+- **Protocol versions:** negotiates `2025-06-18` (default), `2025-03-26`, and `2024-11-05`. JSON-RPC batch arrays are rejected on `2025-06-18` per the MCP specification and accepted on earlier revisions.
+- **Typed `isError`:** tool failures set `isError: true` from the structured tool outcome rather than inspecting formatted text.
+- **Bounded stdio:** `serveMcpStdio` enforces `maxMessageBytes` (default 1 MiB) before buffering unbounded lines, caps concurrent execution (`maxInFlight`, default 16; `maxQueued`, default 256), and processes `notifications/cancelled` even when the queue is full.
+
+## Security model
+
+- `createSandboxMcpServer` fails closed with `SandboxError` (`invalid_argument`) if passed an object not created by `createSandbox` or `connectSandbox`, so secret redaction can never be bypassed.
+- Registered secrets are redacted from command output, file reads, logs, and errors.
+- `root` scopes file tools and `cwd` with symlink checks, but shell commands (`run`, `start_process`) keep the sandbox's own privileges. Rely on sandbox isolation and `network` policy as the security boundary. See [Security](/reference/security).
+
+Next: [CLI reference](/reference/cli) or [Agent tools](/reference/agent-tools).

@@ -12,11 +12,11 @@ npm install @opencoredev/sandbox-sdk
 
 That is the whole install for E2B, Daytona, Freestyle, Superserve, Instabox, Maritime, Styne, Buddy, Agent 37, Boat, and Sandboxer, which call the provider's HTTP API directly. Vercel, Modal, Baseten, Microsandbox, Upstash Box, Railway, Luxor, boxd, and agentOS also need the provider's package, for example `npm install @vercel/sandbox`. The [peer packages table](https://sandbox-sdk.app/docs/reference/capabilities#peer-packages) lists every one. Those packages are optional peers, so you only download the ones you need. The core has no runtime dependencies.
 
-Requires Node.js 22+ or Bun 1.3+, ESM only. The examples use `await using`, which runs natively on Node.js 24 and Bun. On Node.js 22, compile with TypeScript (target ES2022 or lower) or call `box.destroy()` yourself.
+Requires Node.js 22+ or Bun 1.3+, ESM only. In a Node.js project, set `"type": "module"` in `package.json` or use `.mts` / `.mjs` extensions; under CommonJS defaults, `npx tsx hello.ts` fails with `Top-level await is currently not supported with the "cjs" output format`. The examples use `await using`, which runs natively on Node.js 24 and Bun. On Node.js 22, compile with TypeScript (target ES2022 or lower) or call `box.destroy()` yourself.
 
 ## Quickstart
 
-This runs with no account and no Docker. The `memory` provider is an in-process fake with a small shell (`echo`, `cat`, `printf`, `sleep`, `ls`, `printenv`):
+This runs with no account and no Docker. The `memory` provider is an in-process fake with a small shell (`echo`, `printf`, `cat`, `ls`, `pwd`, `true`, `false`, `sleep`, `exit`, `printenv`):
 
 ```ts
 import { createSandbox } from "@opencoredev/sandbox-sdk";
@@ -101,6 +101,7 @@ Import each provider from its own subpath. The root entry never loads a provider
 | [Modal](https://sandbox-sdk.app/docs/providers/modal)               | `/modal`        | `modal()`               | `MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET` (optional `MODAL_SANDBOX_REGION`)        |
 | [Baseten](https://sandbox-sdk.app/docs/providers/baseten)           | `/baseten`      | `baseten()`             | `BASETEN_API_KEY`                                                               |
 | [Instabox](https://sandbox-sdk.app/docs/providers/instabox)         | `/instabox`     | `instabox()`            | `INSTABOX_API_KEY` (optional `INSTABOX_API_URL`)                                |
+| [Archil](https://sandbox-sdk.app/docs/providers/archil)             | `/archil`       | `archil()`              | `ARCHIL_API_KEY`                                                                |
 | [Maritime](https://sandbox-sdk.app/docs/providers/maritime)         | `/maritime`     | `maritime()`            | `MARITIME_API_KEY` (optional `MARITIME_API_URL`)                                |
 | [Buddy](https://sandbox-sdk.app/docs/providers/buddy)               | `/buddy`        | `buddy()`               | `BUDDY_TOKEN`, `BUDDY_WORKSPACE` (optional `BUDDY_PROJECT`, `BUDDY_REGION`)     |
 | [Agent 37](https://sandbox-sdk.app/docs/providers/agent37)          | `/agent37`      | `agent37()`             | `AGENT37_API_KEY` (optional `AGENT37_API_URL`, `AGENT37_EXEC_URL`)              |
@@ -114,6 +115,7 @@ Import each provider from its own subpath. The root entry never loads a provider
 | Superserve                                                          | `/superserve`   | `superserve()`          | `SUPERSERVE_API_KEY`                                                            |
 | Boat                                                                | `/boat`         | `boat()`                | `BOAT_API_KEY` (optional `BOAT_API_BASE`)                                       |
 | Sandboxer                                                           | `/sandboxer`    | `sandboxer({ region })` | `SANDBOXER_API_KEY` (optional `SANDBOXER_REGION`: `us-east`, `eu-central`)      |
+| Beam                                                                | `/beam`         | `beam()`                | `BEAM_TOKEN`, `BEAM_WORKSPACE_ID`                                               |
 | [Local (Docker)](https://sandbox-sdk.app/docs/providers/local)      | `/local`        | `local()`               | none; needs a running Docker Engine (`DOCKER_HOST` or `/var/run/docker.sock`)   |
 | [agentOS](https://sandbox-sdk.app/docs/providers/agentos)           | `/agentos`      | `agentos()`             | none                                                                            |
 | Memory                                                              | `/memory`       | `memory()`              | none                                                                            |
@@ -205,9 +207,13 @@ console.log((await pending).ok); // false; an aborted run also reports timedOut:
 
 ```ts
 await box.files.write({ "app/package.json": "{}", "app/index.js": "console.log(1)" });
+await box.files.append("app/run.log", "started\n", { mode: 0o600 });
 const text = await box.files.read("app/index.js");
 const bytes = await box.files.read("app/index.js", { as: "bytes" });
 await box.files.edit("app/index.js", { find: "console.log(1)", replace: "console.log(2)" });
+await box.files.copy("app", "app-copy", { recursive: true });
+await box.files.move("app-copy/index.js", "app-copy/main.js");
+await box.files.chmod("app-copy/main.js", 0o644);
 const matches = await box.files.search("console.log", { path: "app" });
 const entries = await box.files.list("app", { recursive: true });
 await box.files.upload("./local-project", "app", { ignore: ["node_modules"] });
@@ -353,9 +359,16 @@ const { text } = await generateText({
 | AI SDK 7            | `@opencoredev/sandbox-sdk/ai`     | tool map for `generateText` / `streamText` |
 | Mastra 1.78+        | `@opencoredev/sandbox-sdk/mastra` | tool map for `new Agent({ tools })`        |
 | OpenAI Agents 0.20+ | `@opencoredev/sandbox-sdk/openai` | tool array for `new Agent({ tools })`      |
+| MCP (zero peers)    | `@opencoredev/sandbox-sdk/mcp`    | `createSandboxMcpServer`, `serveMcpStdio`  |
 | Anything else       | `@opencoredev/sandbox-sdk/tools`  | `createSandboxTools` and Zod `toolSchemas` |
 
 The default tools are `run`, `read_file`, `write_file`, `edit_file`, `start_process`, `process_logs`, and `stop_process`. Opt into `search`, `list_files`, `changes`, or `preview` with `allow`. Results are compact and capped for model context, and registered secrets never reach the model. Use `beforeRun` to deny or rewrite commands. `root` limits file paths, but it is not a security boundary; the sandbox is.
+
+## CLI, retries, and observability
+
+- **CLI:** run `npx @opencoredev/sandbox-sdk doctor`, `providers`, `run`, `exec`, `list`, or `mcp` (pass secrets safely with `--secret-env NAME`).
+- **Retries:** wrap retryable operations in `withRetry(() => createSandbox(...))` to honor backoff and provider `Retry-After` headers without retrying `outcome_unknown`.
+- **Observability:** pass `onEvent` to `createSandbox` or `connectSandbox` to receive redacted `SandboxEvent` records for lifecycle, commands, and file calls.
 
 ## Performance
 

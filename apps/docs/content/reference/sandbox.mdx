@@ -34,7 +34,7 @@ bun add @opencoredev/sandbox-sdk
   </Tab>
 </Tabs>
 
-The root entry exports `createSandbox`, `connectSandbox`, `listSandboxes`, `reapSandboxes`, `deleteSnapshot`, `buildTemplate`, `hasCapability`, `SandboxError`, and the types on this page. Providers live on subpaths: `/local`, `/agentos`, `/e2b`, `/vercel`, `/daytona`, `/upstash`, `/railway`, `/boat`, `/sandboxer`, `/tenki`, `/superserve`, `/boxd`, `/freestyle`, and `/memory`. Agent tools live on `/ai`, `/mastra`, and `/openai`, and the framework-neutral tool schemas on `/tools`. The adapter contract is on `/provider` and the conformance suite on `/testing`.
+The root entry exports `createSandbox`, `connectSandbox`, `listSandboxes`, `reapSandboxes`, `deleteSnapshot`, `buildTemplate`, `hasCapability`, `withRetry`, `SandboxError`, and the types on this page (including `SandboxEvent`). Providers live on subpaths: `/local`, `/agentos`, `/e2b`, `/vercel`, `/modal`, `/baseten`, `/daytona`, `/upstash`, `/railway`, `/boat`, `/sandboxer`, `/tenki`, `/superserve`, `/boxd`, `/freestyle`, `/instabox`, `/archil`, `/maritime`, `/microsandbox`, `/styne`, `/buddy`, `/agent37`, `/beam`, and `/memory`. Agent tools live on `/ai`, `/mastra`, `/openai`, and zero-dependency MCP on `/mcp`; framework-neutral Zod schemas live on `/tools`. The adapter contract is on `/provider`, the conformance suite on `/testing`, and the CLI ships as `sandbox-sdk` ([CLI reference](/reference/cli)).
 
 ## `createSandbox(provider, options?)`
 
@@ -63,7 +63,8 @@ await using box = await createSandbox(e2b(), { key: "user:123", timeoutMs: 60 * 
 - `labels?: Record<string, string>`: your labels. The SDK adds `sandbox-sdk`.
 - `from?: string`: a snapshot ID to start from. Needs the `"snapshot"` capability.
 - `trackChanges?: boolean`: record a `"start"` checkpoint when the sandbox is created, so `files.changes()` works without `since`. Defaults to `false`. It costs one command in the sandbox, so creation is a little slower. Guide: [See what changed](/concepts/files-and-git#see-what-changed).
-- `signal?: AbortSignal`: abort creation. A sandbox that arrives after the abort is destroyed.
+- `signal?: AbortSignal`: abort creation. Forwarded to `provider.find` during keyed lookups as well as `provider.create`; a sandbox that arrives after the abort is destroyed.
+- `onEvent?: (event: SandboxEvent) => void`: client-level lifecycle observer receiving redacted [`SandboxEvent`](#observability-onevent) records. Exceptions or rejected promises from the callback are ignored.
 
 ### Returns
 
@@ -86,6 +87,7 @@ Options:
 
 - `secrets?: Record<string, string>`: more values to redact.
 - `recoverSecrets?: boolean`: default `true`. Secrets set at creation stay in the environment and redacted, because the SDK reads their names back from the sandbox. That costs one command, run before the first `run`, `start`, `process`, `files`, or `terminal` call. `destroy`, `close`, `pause`, `resume`, `snapshot`, and `usage` never need it. If the command fails, that first call throws `provider` and the next call tries again. With `false`, the SDK skips it and no longer redacts the secrets set at creation.
+- `onEvent?: (event: SandboxEvent) => void`: client-level lifecycle observer. While lazy secret recovery is pending, provider-supplied identifiers (`sandboxId`, `key`, `snapshotId`) are omitted from events so unrecovered secrets cannot leak.
 
 ## `listSandboxes(provider, options?)`
 
@@ -104,6 +106,29 @@ Deletes a snapshot by the ID `box.snapshot()` returned. Resolves `true` when it 
 Builds a reusable template and resolves `{ id, name, buildId? }` once it is ready. Start sandboxes from it with `createSandbox(provider, { from: template.id })`. Needs the `"templates"` capability, gated like `deleteSnapshot`.
 
 The portable `spec` is `{ name, image?, env?, workdir?, run?, size? }`: `run` is a list of shell commands, one build step each, `env` and `workdir` apply to those steps only, and `size` is `{ cpu, memoryMb }`. A provider may accept more fields, and the spec's type follows the provider you pass: [E2B](/providers/e2b#templates) adds `fromTemplate`, `startCommand`, `readyCommand`, `tags`, and `skipCache`. Options: `timeoutMs?` (one deadline for the whole build), `signal?`, and `onLog?(line)` for build log lines.
+
+## `withRetry(action, options?)`
+
+Retries `action` when it throws a retryable `SandboxError`. Each wait is the longer of jittered exponential backoff and the provider's `retryAfterMs`, capped at `maxDelayMs`. Non-`SandboxError` failures and non-retryable codes (including `outcome_unknown`) are rethrown immediately.
+
+```ts
+import { createSandbox, withRetry } from "@opencoredev/sandbox-sdk";
+import { e2b } from "@opencoredev/sandbox-sdk/e2b";
+
+await using box = await withRetry(() => createSandbox(e2b(), { key: "user:123" }), {
+  attempts: 4,
+  baseDelayMs: 500,
+  maxDelayMs: 10_000,
+});
+```
+
+Options: `attempts?` (default `3`), `baseDelayMs?` (default `500`), `maxDelayMs?` (default `30_000`), `signal?`, and `retryIf?(error, attempt)` (default `error.retryable`).
+
+## Observability (`onEvent`)
+
+Pass `onEvent` to `createSandbox` or `connectSandbox` to collect structured, redacted `SandboxEvent` records without wrapping providers. Every event carries `type`, `timestamp`, `provider`, `sandboxId?`, `durationMs`, `outcome` (`"ok" | "error"`), and `errorCode?` (on `"error"`).
+
+Event types: `"sandbox.create"`, `"sandbox.connect"`, `"sandbox.run"`, `"sandbox.start"`, `"sandbox.file"`, `"sandbox.preview"`, `"sandbox.pause"`, `"sandbox.resume"`, `"sandbox.snapshot"`, `"sandbox.close"`, and `"sandbox.destroy"`. `sandbox.run` emits once when the `RunHandle` actually settles (`outcome: "ok"` with `ok`, `exitCode`, `timedOut`, and `truncated`, or `"error"` when `SandboxError` is thrown).
 
 ## Sandbox handle
 
@@ -198,7 +223,11 @@ Relative paths resolve against `/workspace`. Guide: [Files and git](/concepts/fi
 | -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `read(path, { as? })`                                          | `string`, or `Uint8Array` with `as: "bytes"`                                                                                                                                                                                                                                         |
 | `write(path, data, { mode? })` or `write(record, { mode? })`   | `void`. Creates directories. `mode` sets the permission bits of every file written, such as `0o600`, and must be an integer from `0` to `0o7777`. A provider that can't set the mode natively gets one `chmod` after the write, so until it runs the files have default permissions. |
+| `append(path, data, { mode? })`                                | `void`. Appends text or bytes, creating the file and missing parent directories if needed. Uses atomic `O_APPEND` on POSIX guests; rejects directories and symlinks.                                                                                                                 |
 | `edit(path, { find, replace })`                                | `void`. Throws `edit_not_found` or `edit_not_unique`.                                                                                                                                                                                                                                |
+| `copy(source, target, { recursive?, overwrite? })`             | `void`. Copies a file, or a directory with `recursive: true`. `overwrite` defaults to `true`. Rejects symlinks, type mismatches, and copying a directory into itself.                                                                                                                |
+| `move(source, target, { overwrite? })`                         | `void`. Renames or moves a file or directory. Uses atomic `os.replace` on POSIX guests; rejects symlinks, overlapping trees, and type mismatches. Maps partial cross-device/RPC remove failures to `outcome_unknown`.                                                                |
+| `chmod(path, mode)`                                            | `void`. Sets POSIX permission bits (`0` to `0o7777`) on a file or directory. Rejects symlinks and missing paths (`file_not_found`).                                                                                                                                                  |
 | `list(path?, { recursive?, glob? })`                           | `{ path, type, size, modifiedAt }[]`                                                                                                                                                                                                                                                 |
 | `stat(path)`                                                   | `{ path, type, size, modifiedAt }`                                                                                                                                                                                                                                                   |
 | `exists(path)`                                                 | `boolean`                                                                                                                                                                                                                                                                            |

@@ -1,17 +1,18 @@
 ---
 title: Agent tools
-description: sandboxTools for the AI SDK, Mastra, and the OpenAI Agents SDK. Tool list, parameters, output format, and options.
+description: sandboxTools for the AI SDK, Mastra, and the OpenAI Agents SDK, plus zero-dependency MCP. Tool list, parameters, output format, and options.
 ---
 
 Guide: [Give your agent a sandbox](/guides/give-your-agent-a-sandbox).
 
 ## `sandboxTools(box, options?)`
 
-| Import                            | Returns                      |
-| --------------------------------- | ---------------------------- |
-| `@opencoredev/sandbox-sdk/ai`     | AI SDK tool set              |
-| `@opencoredev/sandbox-sdk/mastra` | Mastra tool map              |
-| `@opencoredev/sandbox-sdk/openai` | OpenAI Agents SDK tool array |
+| Import                            | Returns                                                                |
+| --------------------------------- | ---------------------------------------------------------------------- |
+| `@opencoredev/sandbox-sdk/ai`     | AI SDK tool set                                                        |
+| `@opencoredev/sandbox-sdk/mastra` | Mastra tool map                                                        |
+| `@opencoredev/sandbox-sdk/openai` | OpenAI Agents SDK tool array                                           |
+| `@opencoredev/sandbox-sdk/mcp`    | Zero-dependency MCP server (`createSandboxMcpServer`, `serveMcpStdio`) |
 
 ```ts
 import { createSandbox } from "@opencoredev/sandbox-sdk";
@@ -23,7 +24,7 @@ const tools = sandboxTools(box, { root: "/workspace/app", deny: ["stop_process"]
 console.log(Object.keys(tools));
 ```
 
-Each adapter needs its framework and `zod` installed: AI SDK 7, Mastra 1.78, or OpenAI Agents 0.20, with Zod 4.6. They are optional peers and never load from the SDK root.
+Each framework adapter needs its framework and `zod` installed: AI SDK 7, Mastra 1.78, or OpenAI Agents 0.20, with Zod 4.6. They are optional peers and never load from the SDK root. `@opencoredev/sandbox-sdk/mcp` has zero peers and needs neither `zod` nor `@modelcontextprotocol/sdk`; see [MCP](/integrations/mcp).
 
 ### Options
 

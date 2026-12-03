@@ -1,0 +1,87 @@
+---
+title: CLI
+description: Use the sandbox-sdk CLI to check provider setup with doctor, list providers and sandboxes, run commands, exec into existing sandboxes, and start an MCP server.
+---
+
+`@opencoredev/sandbox-sdk` ships a `sandbox-sdk` binary with zero extra dependencies. Use it to verify your local environment, run one-off sandbox commands, attach to running sandboxes, or start a stdio MCP server.
+
+## Run without installing
+
+```bash
+npx @opencoredev/sandbox-sdk doctor
+```
+
+Or install it in your project and run `npx sandbox-sdk` / `bunx sandbox-sdk`.
+
+## Commands
+
+| Command                                         | Purpose                                                                                      |
+| ----------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| `sandbox-sdk doctor`                            | Check Node/Bun version, host `tar`, Docker reachability, credentials, and optional peer SDKs |
+| `sandbox-sdk providers`                         | List all built-in providers, peer packages, credential env vars, and readiness               |
+| `sandbox-sdk run [options] [--] <cmd...>`       | Create a sandbox, run a command, stream output, and clean up                                 |
+| `sandbox-sdk exec [options] <id> [--] <cmd...>` | Connect to an existing sandbox by ID, run a command, and detach without destroying it        |
+| `sandbox-sdk list [options]`                    | List sandboxes created by Sandbox SDK on a provider                                          |
+| `sandbox-sdk mcp [options]`                     | Serve sandbox tools over MCP stdio (stdout stays protocol-only)                              |
+
+## Check your setup
+
+```bash
+sandbox-sdk doctor
+sandbox-sdk doctor --provider e2b --json
+sandbox-sdk providers --configured
+```
+
+`doctor` checks whether optional peer SDKs are resolvable without importing or executing them, and never prints environment variable values.
+
+## Run a command
+
+Pass `--provider <name>` or set `SANDBOX_PROVIDER`:
+
+```bash
+sandbox-sdk run --provider memory "echo hello from sandbox"
+sandbox-sdk run --provider e2b --network none -- node -e "console.log(1 + 1)"
+```
+
+### Command quoting
+
+- A **single** positional argument is passed to the sandbox shell verbatim (`"echo hi && pwd"`).
+- **Multiple** positional arguments are POSIX-quoted and joined (`-- node -e "console.log('a b')"`), so spaces and shell metacharacters are preserved safely.
+
+### Passing secrets safely
+
+The CLI refuses raw `--secret KEY=VALUE` flags because command-line arguments are exposed in process listings and shell history. Pass `--secret-env NAME` instead to read the secret from your host environment and redact it across stdout, stderr, JSON output, and errors:
+
+```bash
+GITHUB_TOKEN=ghp_example sandbox-sdk run \
+  --provider local \
+  --secret-env GITHUB_TOKEN \
+  "git ls-remote https://github.com/opencoredev/sandbox-sdk.git"
+```
+
+If `NAME` is unset or empty, the CLI exits immediately with code `2`.
+
+### Lifecycle flags
+
+- Without `--key` or `--keep`, `run` destroys the sandbox when the command finishes.
+- With `--key <name>` or `--keep`, `run` calls `close()` and leaves the sandbox running.
+- `exec <sandbox-id>` always calls `close()` and never destroys the target sandbox.
+- `memory` and `agentos` run in-process, so separate CLI invocations cannot reattach to their sandboxes.
+
+## List and exec
+
+```bash
+sandbox-sdk list --provider e2b --label app=builder
+sandbox-sdk exec --provider e2b sbx_12345 "ls -la"
+```
+
+## Exit codes
+
+| Exit code | Meaning                                                                                     |
+| --------- | ------------------------------------------------------------------------------------------- |
+| `0`       | Command succeeded                                                                           |
+| `1`–`255` | Sandbox command exited non-zero (for `run`/`exec`), or an SDK/provider error occurred (`1`) |
+| `124`     | Sandbox command timed out or was aborted                                                    |
+| `2`       | Invalid CLI usage, unknown flag/command, or missing required credentials / `--secret-env`   |
+
+Next: [MCP integration](/integrations/mcp) or [Sandbox API](/reference/sandbox).

@@ -44,6 +44,24 @@ await box.files.edit("app/index.ts", { find: "start()", replace: "start({ port: 
 
 `find` must match exactly once. If it matches nothing, `edit` throws `SandboxError` with code `edit_not_found`. If it matches more than once, the code is `edit_not_unique` and the message lists the line numbers of every match, so the caller can add context and retry.
 
+## Append, copy, move, and permissions
+
+```ts
+import { createSandbox } from "@opencoredev/sandbox-sdk";
+import { local } from "@opencoredev/sandbox-sdk/local";
+
+await using box = await createSandbox(local());
+
+await box.files.append("logs/run.log", "started\n", { mode: 0o600 });
+await box.files.append("logs/run.log", "finished\n");
+
+await box.files.copy("logs", "logs-backup", { recursive: true });
+await box.files.move("logs-backup/run.log", "logs-backup/archived.log", { overwrite: false });
+await box.files.chmod("logs-backup/archived.log", 0o640);
+```
+
+`append` creates missing parent directories and uses atomic `O_APPEND` on POSIX guests. `copy` requires `recursive: true` for directories, and both `copy` and `move` reject symlinks and overlapping directory trees. `chmod` validates modes in `0..0o7777` and rejects symlinks.
+
 ## List, inspect, remove
 
 ```ts

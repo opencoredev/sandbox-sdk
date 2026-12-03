@@ -1,6 +1,6 @@
 ---
 title: Integrations
-description: Use Sandbox SDK with agent frameworks (AI SDK, Mastra, OpenAI Agents SDK) and web frameworks (Next.js, Hono). Each page shows the wiring and where keys stay.
+description: Use Sandbox SDK with agent frameworks (AI SDK, Mastra, OpenAI Agents SDK, MCP) and web frameworks (Next.js, Hono). Each page shows the wiring and where keys stay.
 ---
 
 Sandbox SDK is a server-side TypeScript library with no framework dependency. These pages show how it fits into the tools you already use: which subpath to import, where the sandbox is created, and where keys stay.
@@ -11,7 +11,7 @@ Every integration follows the same rules. Provider keys stay on the server. A sa
 
 Each framework gets `sandboxTools(box)` from its own subpath. The tools, their output, and their options are identical across frameworks, so switching frameworks doesn't change what the model sees.
 
-<CardGroup cols={3}>
+<CardGroup cols={2}>
   <Card title="AI SDK" href="/integrations/ai-sdk" icon="/integrations/vercel.svg">
     A tool set for `generateText` and `streamText`, with live output in `useChat`.
   </Card>
@@ -20,6 +20,9 @@ Each framework gets `sandboxTools(box)` from its own subpath. The tools, their o
   </Card>
   <Card title="OpenAI Agents" href="/integrations/openai-agents" icon="/integrations/openai.svg">
     A tool array for the OpenAI Agents SDK.
+  </Card>
+  <Card title="MCP" href="/integrations/mcp" icon="plug">
+    Zero-dependency Model Context Protocol server and stdio CLI (`sandbox-sdk mcp`).
   </Card>
 </CardGroup>
 
