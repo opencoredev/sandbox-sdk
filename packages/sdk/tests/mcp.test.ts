@@ -715,5 +715,58 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     await dupPromise;
     expect((await box.processes()).find((p) => p.name === "keep-alive")?.status).toBe("running");
     await incumbent.stop();
+
+    // Abort AFTER stdin has already closed while draining a blocked writer must still exit promptly.
+    let releaseAfterEof!: () => void;
+
+    const blockedAfterEof = new Promise<void>((resolve) => {
+      releaseAfterEof = resolve;
+    });
+
+    const afterEofAbort = new AbortController();
+
+    async function* closingStream() {
+      yield `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" })}\n`;
+    }
+
+    const eofServe = serveMcpStdio(createSandboxMcpServer(box), {
+      input: closingStream(),
+      write: async () => {
+        await blockedAfterEof;
+      },
+      signal: afterEofAbort.signal,
+    });
+
+    // Wait until stdin has closed and drain is blocked on writeChain, then abort.
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    afterEofAbort.abort();
+    await eofServe;
+    releaseAfterEof();
+
+    // Concurrent start_process calls for the same name: cancelling the loser never stops the winner.
+    const loserAbort = new AbortController();
+
+    const winnerPromise = server.handle({
+      jsonrpc: "2.0",
+      id: 11,
+      method: "tools/call",
+      params: { name: "start_process", arguments: { name: "race-proc", command: "sleep 5" } },
+    });
+
+    const loserPromise = server.handle(
+      {
+        jsonrpc: "2.0",
+        id: 12,
+        method: "tools/call",
+        params: { name: "start_process", arguments: { name: "race-proc", command: "sleep 5" } },
+      },
+      { signal: loserAbort.signal },
+    );
+
+    loserAbort.abort();
+    const [winnerRes] = await Promise.all([winnerPromise, loserPromise]);
+    expect(expectObject(expectObject(winnerRes).result).isError).toBe(false);
+    expect((await box.processes()).find((p) => p.name === "race-proc")?.status).toBe("running");
+    await box.process("race-proc").stop();
   });
 });

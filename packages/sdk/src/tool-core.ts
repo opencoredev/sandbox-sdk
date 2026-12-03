@@ -937,51 +937,53 @@ export function createToolRuntime(
                   "Tool cancelled. The calling agent aborted execution. Retry only if still needed",
                 );
 
-              // Check whether an active process already owns this name so cancellation cannot stop an incumbent.
-              const incumbent = (await box.processes()).some(
-                (entry) =>
-                  entry.name === p.name &&
-                  (entry.status === "running" || entry.status === "starting"),
-              );
+              const startPromise = box.start(cmd, {
+                name: p.name,
+                cwd,
+                ready: p.port ? { port: p.port } : undefined,
+                readyTimeoutMs: timeoutMs,
+              });
 
-              if (signal?.aborted)
-                invalid(
-                  "Tool cancelled. The calling agent aborted execution. Retry only if still needed",
-                );
+              let onAbort: (() => void) | undefined;
 
-              let proc;
-
-              const onAbort = () => {
-                if (incumbent) return;
-                void box
-                  .process(p.name)
-                  .stop()
-                  .catch(() => {});
-              };
-
-              signal?.addEventListener("abort", onAbort, { once: true });
+              const abortedPromise = signal
+                ? new Promise<"aborted">((resolve) => {
+                    onAbort = () => resolve("aborted");
+                    signal.addEventListener("abort", onAbort, { once: true });
+                  })
+                : undefined;
 
               try {
-                proc = await box.start(cmd, {
-                  name: p.name,
-                  cwd,
-                  ready: p.port ? { port: p.port } : undefined,
-                  readyTimeoutMs: timeoutMs,
-                });
-              } catch (error) {
-                if (
-                  signal?.aborted &&
-                  !incumbent &&
-                  !(error instanceof SandboxError && error.code === "invalid_argument")
-                ) {
-                  await box
-                    .process(p.name)
-                    .stop()
-                    .catch(() => {});
+                const outcome = abortedPromise
+                  ? await Promise.race([startPromise, abortedPromise])
+                  : await startPromise;
+
+                if (outcome === "aborted" || signal?.aborted) {
+                  // Only stop the process if THIS call's box.start() actually created and returned it;
+                  // never stop by name when an incumbent or concurrent caller owns the name.
+                  void startPromise.then(
+                    (ownedProc) => ownedProc.stop().catch(() => {}),
+                    () => {},
+                  );
                   invalid(
                     "Tool cancelled. The calling agent aborted execution. Retry only if still needed",
                   );
                 }
+
+                const proc = outcome;
+
+                return result(
+                  proc.status !== "failed",
+                  `name=${p.name} ready=${proc.ready} status=${proc.status} url=${proc.url ?? "none"}\ncursor=0\nUse process_logs to inspect output.${!proc.ready ? "\nNot ready. The process may still be running. Use stop_process to stop it." : ""}`,
+                );
+              } catch (error) {
+                if (
+                  signal?.aborted &&
+                  !(error instanceof SandboxError && error.code === "invalid_argument")
+                )
+                  invalid(
+                    "Tool cancelled. The calling agent aborted execution. Retry only if still needed",
+                  );
 
                 if (!(error instanceof SandboxError && error.code === "timeout")) throw error;
 
@@ -990,20 +992,8 @@ export function createToolRuntime(
                   `name=${p.name} ready=false cursor=0\n${error.message}\nUse process_logs to inspect startup or stop_process to terminate it.`,
                 );
               } finally {
-                signal?.removeEventListener("abort", onAbort);
+                if (signal && onAbort) signal.removeEventListener("abort", onAbort);
               }
-
-              if (signal?.aborted && !incumbent) {
-                await proc.stop().catch(() => {});
-                invalid(
-                  "Tool cancelled. The calling agent aborted execution. Retry only if still needed",
-                );
-              }
-
-              return result(
-                proc.status !== "failed",
-                `name=${p.name} ready=${proc.ready} status=${proc.status} url=${proc.url ?? "none"}\ncursor=0\nUse process_logs to inspect output.${!proc.ready ? "\nNot ready. The process may still be running. Use stop_process to stop it." : ""}`,
-              );
             }
 
             case "process_logs": {

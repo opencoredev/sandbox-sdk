@@ -283,8 +283,8 @@ export class OutputBus {
   }
 }
 
-// Adapters may hand timeoutMs directly to Node timers / AbortSignal.timeout (32-bit signed max).
-const maxProviderTimeoutMs = 2_147_483_647;
+// Adapters may add grace overhead before handing timeoutMs to 32-bit Node timers / AbortSignal.timeout.
+const maxProviderTimeoutMs = 2_147_483_647 - 60_000;
 
 export interface RunObservation {
   readonly command: string;

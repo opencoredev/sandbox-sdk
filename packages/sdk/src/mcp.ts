@@ -828,35 +828,37 @@ export async function serveMcpStdio(
       feedText(text);
     }
   } finally {
-    if (signal && onSignalAbort) signal.removeEventListener("abort", onSignalAbort);
-
     if (!signal?.aborted) {
       const finalTail = decoder.decode();
 
       if (finalTail || pendingHighSurrogate) feedText(finalTail, true);
 
       if (!discarding && buffered) dispatchLine(buffered);
+    }
 
+    const drainAll = async () => {
       while (inFlight.size > 0 || queue.length > 0) {
         await Promise.all(inFlight);
       }
 
       await writeChain;
-    } else {
-      // On abort, give active cancellations a brief bounded grace window so a blocked writer
-      // or non-cancellable tool cannot prevent prompt shutdown and sandbox cleanup.
-      const drain = (async () => {
-        while (inFlight.size > 0) await Promise.all(inFlight);
-        await writeChain;
-      })();
+    };
 
-      await Promise.race([
-        drain,
-        new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, 150);
-          timer.unref?.();
-        }),
-      ]);
+    const waitGrace = () =>
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 150);
+        timer.unref?.();
+      });
+
+    // Race drain against abort whether abort occurred before, during, or after stdin EOF.
+    if (signal?.aborted) {
+      await Promise.race([drainAll(), waitGrace()]);
+    } else if (abortSignal) {
+      await Promise.race([drainAll(), abortSignal.then(waitGrace)]);
+    } else {
+      await drainAll();
     }
+
+    if (signal && onSignalAbort) signal.removeEventListener("abort", onSignalAbort);
   }
 }
