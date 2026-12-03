@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { describe, expect, test } from "vitest";
 import { z } from "zod";
 import { createSandbox } from "../src/index.js";
@@ -384,6 +385,30 @@ describe("sandbox-sdk CLI", () => {
     const vercelReport = JSON.parse(vercelConflict.getStdout());
     expect(vercelReport.providers[0].usable).toBe(false);
     expect(vercelReport.providers[0].configured).toBe(false);
+
+    // #14 (Round 4): Whitespace VERCEL_TOKEN matches vercel/provider.ts (explicit token mode requires IDs).
+    const vercelWhitespace = makeIo({
+      env: { VERCEL_OIDC_TOKEN: "oidc_tok", VERCEL_TOKEN: "   " },
+      resolvePeer: (pkg) => pkg === "@vercel/sandbox",
+    });
+
+    expect(await runCli(["doctor", "--provider", "vercel", "--json"], vercelWhitespace.io)).toBe(1);
+
+    // #13 (Round 4): Modal local ~/.modal.toml profile counts as configured in doctor without env tokens.
+    const fakeHome = mkdtempSync(join(tmpdir(), "sdk-modal-home-"));
+
+    try {
+      writeFileSync(join(fakeHome, ".modal.toml"), "[default]\ntoken_id = 'a'\n");
+
+      const modalProfile = makeIo({
+        env: { HOME: fakeHome },
+        resolvePeer: (pkg) => pkg === "modal",
+      });
+
+      expect(await runCli(["doctor", "--provider", "modal", "--json"], modalProfile.io)).toBe(0);
+    } finally {
+      rmSync(fakeHome, { recursive: true, force: true });
+    }
   });
 
   test("built dist/cli.js mcp exits promptly on SIGTERM even while stdin stays open", async () => {

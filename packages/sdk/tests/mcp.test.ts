@@ -769,4 +769,133 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     expect((await box.processes()).find((p) => p.name === "race-proc")?.status).toBe("running");
     await box.process("race-proc").stop();
   });
+
+  test("delivers all burst busy replies without drops, reads cancellations under held writer, validates cancel envelopes, preserves live controllers against March client responses, and rechecks write_file cancellation", async () => {
+    await using box = await createSandbox(memory());
+
+    // #6A: 3 pings in one chunk with maxInFlight=1, maxQueued=0 delivers all 3 IDs (zero dropped).
+    const burstOut: JsonObject[] = [];
+
+    async function* threePings() {
+      yield (
+        [
+          JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+          JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" }),
+          JSON.stringify({ jsonrpc: "2.0", id: 3, method: "ping" }),
+        ].join("\n") + "\n"
+      );
+    }
+
+    await serveMcpStdio(createSandboxMcpServer(box), {
+      input: threePings(),
+      write: (line) => {
+        burstOut.push(expectObject(JSON.parse(line)));
+      },
+      maxInFlight: 1,
+      maxQueued: 0,
+    });
+
+    expect(burstOut.map((entry) => entry.id).sort()).toEqual([1, 2, 3]);
+
+    // #6B: Cancellation in the next chunk is STILL read and executed while a busy reply holds the writer.
+    let releaseBusyWrite!: () => void;
+
+    const busyGate = new Promise<void>((resolve) => {
+      releaseBusyWrite = resolve;
+    });
+
+    const cancelGateOut: JsonObject[] = [];
+
+    async function* heldCancelStream() {
+      yield `${JSON.stringify({ jsonrpc: "2.0", id: "slow", method: "tools/call", params: { name: "run", arguments: { command: "sleep 5" } } })}\n`;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      // Busy reply holds the writer.
+      yield `${JSON.stringify({ jsonrpc: "2.0", id: "busy", method: "ping" })}\n`;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      // Cancellation in a subsequent chunk MUST still be read and abort "slow".
+      yield `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "slow" } })}\n`;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      releaseBusyWrite();
+    }
+
+    await serveMcpStdio(createSandboxMcpServer(box, { allow: ["run"] }), {
+      input: heldCancelStream(),
+      write: async (line) => {
+        await busyGate;
+        cancelGateOut.push(expectObject(JSON.parse(line)));
+      },
+      maxInFlight: 1,
+      maxQueued: 0,
+    });
+
+    expect(cancelGateOut.some((m) => m.id === "busy")).toBe(true);
+    expect(cancelGateOut.some((m) => m.id === "slow")).toBe(false);
+
+    // #8: ID-bearing notifications/cancelled is invalid and must receive a JSON-RPC error, not be swallowed.
+    const invalidCancelOut: JsonObject[] = [];
+
+    async function* badCancelStream() {
+      yield `${JSON.stringify({ jsonrpc: "2.0", id: "bad-c", method: "notifications/cancelled", params: { requestId: 1 } })}\n`;
+    }
+
+    await serveMcpStdio(createSandboxMcpServer(box), {
+      input: badCancelStream(),
+      write: (line) => {
+        invalidCancelOut.push(expectObject(JSON.parse(line)));
+      },
+    });
+
+    expect(invalidCancelOut).toHaveLength(1);
+    expect(invalidCancelOut[0]?.id).toBe("bad-c");
+    expect(expectObject(invalidCancelOut[0]?.error).code).toBe(jsonRpcErrorCodes.methodNotFound);
+
+    // #9: March batch client response with same ID as a live request must NOT erase the live request's controller.
+    const liveOut: JsonValue[] = [];
+
+    async function* collisionStream() {
+      yield `${JSON.stringify({ jsonrpc: "2.0", id: "init", method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t", version: "1" } } })}\n`;
+      yield `${JSON.stringify({ jsonrpc: "2.0", id: "live-1", method: "tools/call", params: { name: "run", arguments: { command: "sleep 5" } } })}\n`;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      // Batch containing a client response reusing id "live-1" followed by ping.
+      yield `${JSON.stringify([
+        { jsonrpc: "2.0", id: "live-1", result: {} },
+        { jsonrpc: "2.0", id: "p", method: "ping" },
+      ])}\n`;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      // Cancel "live-1": must STILL abort the live run!
+      yield `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "live-1" } })}\n`;
+    }
+
+    await serveMcpStdio(createSandboxMcpServer(box, { allow: ["run"] }), {
+      input: collisionStream(),
+      write: (line) => {
+        liveOut.push(JSON.parse(line));
+      },
+      maxInFlight: 2,
+      maxQueued: 4,
+    });
+
+    expect(liveOut.some((m) => isJsonObject(m) && m.id === "live-1")).toBe(false);
+
+    // #10: write_file cancelled before write starts must NOT create the file.
+    const abortedWrite = new AbortController();
+    abortedWrite.abort();
+
+    const writeServer = createSandboxMcpServer(box, { allow: ["write_file"] });
+
+    const writeRes = expectObject(
+      await writeServer.handle(
+        {
+          jsonrpc: "2.0",
+          id: 50,
+          method: "tools/call",
+          params: { name: "write_file", arguments: { path: "cancelled.txt", content: "nope" } },
+        },
+        { signal: abortedWrite.signal },
+      ),
+    );
+
+    expect(expectObject(writeRes.result).isError).toBe(true);
+    expect(await box.files.exists("cancelled.txt")).toBe(false);
+  });
 });

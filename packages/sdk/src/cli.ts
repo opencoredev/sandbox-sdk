@@ -37,3 +37,6 @@ process.exitCode = await runCli(process.argv.slice(2), {
 process.stdin.pause();
 
 process.stdin.unref?.();
+
+// On SIGINT/SIGTERM, sandbox cleanup has already finished; exit promptly even if stdout pipe is blocked.
+if (controller.signal.aborted) process.exit(process.exitCode ?? 0);

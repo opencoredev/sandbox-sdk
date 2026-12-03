@@ -432,6 +432,28 @@ function isHighSurrogate(code: number): boolean {
  * limits per individual request (including batch members), applies bounded output
  * backpressure across both normal and rejection replies, and stops promptly on abort.
  */
+async function raceAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+): Promise<T | "aborted"> {
+  if (!signal) return promise;
+
+  if (signal.aborted) return "aborted";
+
+  let onAbort: (() => void) | undefined;
+
+  const aborted = new Promise<"aborted">((resolve) => {
+    onAbort = () => resolve("aborted");
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+
+  try {
+    return await Promise.race([promise, aborted]);
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
 export async function serveMcpStdio(
   server: SandboxMcpServer,
   options: McpStdioOptions = {},
@@ -442,10 +464,12 @@ export async function serveMcpStdio(
   const maxInFlight = positiveIntOption(options.maxInFlight, 16, 1, "maxInFlight");
   const maxQueued = positiveIntOption(options.maxQueued, 256, 0, "maxQueued");
   const maxPendingWrites = maxInFlight + maxQueued;
+  const maxStalledWrites = maxPendingWrites + 64;
   const signal = options.signal;
 
   const decoder = new TextDecoder();
-  const controllers = new Map<string, AbortController>();
+  // Map each active request ID to a Set of controllers so ID collisions never erase a live request.
+  const controllers = new Map<string, Set<AbortController>>();
   const queue: QueuedWork[] = [];
   const inFlight = new Set<Promise<void>>();
   const checkBatchAllowed = serverBatchPolicy.get(server);
@@ -455,6 +479,7 @@ export async function serveMcpStdio(
   let bufferedBytes = 0;
   let pendingHighSurrogate = "";
   let discarding = false;
+  let stalledWriterAbort = false;
   let writeChain: Promise<void> = Promise.resolve();
   let pendingWrites = 0;
   const writeWaiters: (() => void)[] = [];
@@ -473,18 +498,15 @@ export async function serveMcpStdio(
     });
   };
 
-  const send = (message: JsonValue, rejection = false): Promise<void> => {
-    if (signal?.aborted) return Promise.resolve();
-
-    // Bound rejection frames under a stalled writer so error replies cannot grow without limit.
-    if (rejection && pendingWrites >= maxPendingWrites) return Promise.resolve();
+  const send = (message: JsonValue): Promise<void> => {
+    if (signal?.aborted || stalledWriterAbort) return Promise.resolve();
 
     const serialized = `${JSON.stringify(message)}\n`;
     pendingWrites++;
 
     const next = writeChain
       .then(async () => {
-        if (signal?.aborted) return;
+        if (signal?.aborted || stalledWriterAbort) return;
         await Promise.resolve(write(serialized));
       })
       .catch(() => {})
@@ -499,7 +521,12 @@ export async function serveMcpStdio(
   };
 
   function isCancellation(message: JsonValue): boolean {
-    return isJsonObject(message) && message.method === "notifications/cancelled";
+    return (
+      isJsonObject(message) &&
+      message.jsonrpc === "2.0" &&
+      message.method === "notifications/cancelled" &&
+      message.id === undefined
+    );
   }
 
   function applyCancellation(message: JsonValue): void {
@@ -508,7 +535,11 @@ export async function serveMcpStdio(
     if (!isJsonObject(params)) return;
     const requestId = params.requestId;
 
-    if (isRequestId(requestId)) controllers.get(JSON.stringify(requestId))?.abort();
+    if (isRequestId(requestId)) {
+      const set = controllers.get(JSON.stringify(requestId));
+
+      if (set) for (const controller of set) controller.abort();
+    }
   }
 
   function track(message: JsonValue, singleOnly = false): TrackedRequest {
@@ -516,14 +547,24 @@ export async function serveMcpStdio(
     const key = isRequestId(id) ? JSON.stringify(id) : undefined;
     const controller = new AbortController();
 
-    if (key !== undefined) controllers.set(key, controller);
+    if (key !== undefined) {
+      const existing = controllers.get(key);
+
+      if (existing) existing.add(controller);
+      else controllers.set(key, new Set([controller]));
+    }
 
     return { message, controller, key, singleOnly };
   }
 
   function untrack(item: TrackedRequest): void {
-    if (item.key !== undefined && controllers.get(item.key) === item.controller)
-      controllers.delete(item.key);
+    if (item.key === undefined) return;
+    const set = controllers.get(item.key);
+
+    if (!set) return;
+    set.delete(item.controller);
+
+    if (set.size === 0) controllers.delete(item.key);
   }
 
   async function execute(item: TrackedRequest): Promise<McpResponse | undefined> {
@@ -569,7 +610,7 @@ export async function serveMcpStdio(
 
     if (inFlight.size + queue.length >= maxInFlight + maxQueued) {
       const id = isJsonObject(message) && isRequestId(message.id) ? message.id : null;
-      void send(jsonRpcError(id, jsonRpcErrorCodes.serverBusy, "Server busy"), true);
+      void send(jsonRpcError(id, jsonRpcErrorCodes.serverBusy, "Server busy"));
 
       return;
     }
@@ -593,7 +634,7 @@ export async function serveMcpStdio(
     const parsed = parseJsonLine(trimmed);
 
     if (parsed === undefined) {
-      void send(jsonRpcError(null, jsonRpcErrorCodes.parseError, "Parse error"), true);
+      void send(jsonRpcError(null, jsonRpcErrorCodes.parseError, "Parse error"));
 
       return;
     }
@@ -613,22 +654,23 @@ export async function serveMcpStdio(
         return;
       }
 
-      // On 2025-03-26, register member controllers BEFORE applying cancellations in the same frame
-      // so a cancellation targeting an earlier member in the same batch cancels it cleanly.
+      // On 2025-03-26, filter out notifications/client-responses BEFORE tracking so a client
+      // response cannot collide with or remove a live request's controller, then register all
+      // request controllers before applying same-frame cancellations.
       const cancellations: JsonValue[] = [];
-      const rawMembers: JsonValue[] = [];
+      const replyMembers: JsonValue[] = [];
 
       for (const entry of parsed) {
         if (isCancellation(entry)) cancellations.push(entry);
-        else rawMembers.push(entry);
+        else if (expectsReply(entry)) replyMembers.push(entry);
       }
 
-      const trackedAll = rawMembers.map((entry) => track(entry, true));
+      const trackedAll = replyMembers.map((entry) => track(entry, true));
 
       for (const cancel of cancellations) applyCancellation(cancel);
 
       const activeMembers = trackedAll.filter((item) => {
-        if (item.controller.signal.aborted || !expectsReply(item.message)) {
+        if (item.controller.signal.aborted) {
           untrack(item);
 
           return false;
@@ -650,7 +692,7 @@ export async function serveMcpStdio(
           );
         });
 
-        if (busyErrors.length > 0) void send(busyErrors, true);
+        if (busyErrors.length > 0) void send(busyErrors);
 
         return;
       }
@@ -715,7 +757,6 @@ export async function serveMcpStdio(
               jsonRpcErrorCodes.invalidRequest,
               `Message exceeds maxMessageBytes (${maxBytes})`,
             ),
-            true,
           );
 
           return;
@@ -739,7 +780,6 @@ export async function serveMcpStdio(
             jsonRpcErrorCodes.invalidRequest,
             `Message exceeds maxMessageBytes (${maxBytes})`,
           ),
-          true,
         );
       } else {
         const line = buffered + part;
@@ -771,7 +811,10 @@ export async function serveMcpStdio(
   }
 
   const abortAll = () => {
-    for (const controller of controllers.values()) controller.abort();
+    for (const set of controllers.values()) {
+      for (const controller of set) controller.abort();
+    }
+
     queue.length = 0;
     releaseInputStream(input);
 
@@ -784,28 +827,25 @@ export async function serveMcpStdio(
     return;
   }
 
-  let onSignalAbort: (() => void) | undefined;
-
-  const abortSignal = signal
-    ? new Promise<"aborted">((resolve) => {
-        onSignalAbort = () => {
-          abortAll();
-          resolve("aborted");
-        };
-
-        signal.addEventListener("abort", onSignalAbort, { once: true });
-      })
-    : undefined;
+  const onSignalAbort = () => abortAll();
+  signal?.addEventListener("abort", onSignalAbort, { once: true });
 
   const iterator = input[Symbol.asyncIterator]();
 
   try {
     while (true) {
-      // Apply backpressure before pulling the next input chunk when output writes are backed up.
-      if (pendingWrites >= maxPendingWrites) {
-        const waited = abortSignal
-          ? await Promise.race([waitForWriteCapacity(), abortSignal])
-          : await waitForWriteCapacity();
+      // If a stalled writer builds up far past capacity, stop the session rather than growing memory.
+      if (pendingWrites >= maxStalledWrites) {
+        stalledWriterAbort = true;
+        abortAll();
+        void iterator.return?.().catch(() => {});
+        break;
+      }
+
+      // Pause input when writes are backed up and nothing is in flight to cancel.
+      // While requests are in flight, keep reading up to maxStalledWrites so cancellations arrive immediately.
+      if (inFlight.size === 0 && pendingWrites >= maxPendingWrites) {
+        const waited = await raceAbort(waitForWriteCapacity(), signal);
 
         if (waited === "aborted" || signal?.aborted) {
           void iterator.return?.().catch(() => {});
@@ -813,9 +853,7 @@ export async function serveMcpStdio(
         }
       }
 
-      const step = abortSignal
-        ? await Promise.race([iterator.next(), abortSignal])
-        : await iterator.next();
+      const step = await raceAbort(iterator.next(), signal);
 
       if (step === "aborted" || signal?.aborted) {
         void iterator.return?.().catch(() => {});
@@ -828,7 +866,7 @@ export async function serveMcpStdio(
       feedText(text);
     }
   } finally {
-    if (!signal?.aborted) {
+    if (!signal?.aborted && !stalledWriterAbort) {
       const finalTail = decoder.decode();
 
       if (finalTail || pendingHighSurrogate) feedText(finalTail, true);
@@ -851,14 +889,16 @@ export async function serveMcpStdio(
       });
 
     // Race drain against abort whether abort occurred before, during, or after stdin EOF.
-    if (signal?.aborted) {
+    if (signal?.aborted || stalledWriterAbort) {
       await Promise.race([drainAll(), waitGrace()]);
-    } else if (abortSignal) {
-      await Promise.race([drainAll(), abortSignal.then(waitGrace)]);
+    } else if (signal) {
+      const raced = await raceAbort(drainAll(), signal);
+
+      if (raced === "aborted") await Promise.race([drainAll(), waitGrace()]);
     } else {
       await drainAll();
     }
 
-    if (signal && onSignalAbort) signal.removeEventListener("abort", onSignalAbort);
+    signal?.removeEventListener("abort", onSignalAbort);
   }
 }

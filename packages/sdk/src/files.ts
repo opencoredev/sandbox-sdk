@@ -368,6 +368,9 @@ def rmtree_fd(pfd,name):
  if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
   sub=os.open(name,os.O_RDONLY|ODIR|NOFOLLOW,dir_fd=pfd)
   try:
+   # Ensure owner write/exec bits on directories being removed so read-only (e.g. 0555) trees delete cleanly.
+   try:os.fchmod(sub,stat.S_IMODE(st.st_mode)|0o700)
+   except OSError:pass
    for child in os.listdir(sub):rmtree_fd(sub,child)
   finally:os.close(sub)
   os.rmdir(name,dir_fd=pfd)
@@ -1147,13 +1150,12 @@ export function makeFiles(
     staged: readonly StagedTreeEntry[],
     destStat: FileInfo | undefined,
   ) {
-    // Back up existing destination tree in memory before removing it so a destination write
-    // failure can restore the original directory instead of losing data.
+    // Back up existing destination tree in memory before removing it so either a partial remove
+    // or a destination write failure can restore the original directory instead of losing data.
     const backup = destStat ? await stageTreeRpc(dest, dest) : undefined;
 
-    if (destStat) await fs.remove(id, dest, { recursive: true });
-
     try {
+      if (destStat) await fs.remove(id, dest, { recursive: true });
       await writeStagedTreeRpc(dest, srcMode, staged);
     } catch (error) {
       if (destStat && backup) {
@@ -1534,7 +1536,21 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
             const parent = posix.dirname(dest);
 
             if (!fs.writeCreatesParents) await fs.mkdir(id, parent);
-            await fs.write(id, dest, combined, options);
+
+            try {
+              await fs.write(id, dest, combined, options);
+            } catch (error) {
+              // Mode-aware or transport writes can commit bytes before failing; refuse retry replay.
+              if (neverRan(error)) throw error;
+              throw new SandboxError(
+                `File append outcome unknown at ${path}. The write may have committed before the provider failed. Read the file to check its state before retrying.`,
+                {
+                  code: "outcome_unknown",
+                  retryable: false,
+                  cause: redactor.error(error, provider.name, id),
+                },
+              );
+            }
 
             if (mode !== undefined && !fs.writeSupportsMode) {
               try {

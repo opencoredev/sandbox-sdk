@@ -224,6 +224,7 @@ describe("client-level onEvent lifecycle telemetry", () => {
       ...base,
       inlineActivity: false,
       procActivity: false,
+      exec: async () => ({ exitCode: null, timedOut: true }),
       files: {
         ...base.files,
         remove: async (id, path, opts) => {
@@ -237,21 +238,28 @@ describe("client-level onEvent lifecycle telemetry", () => {
     };
 
     let eventSawCleanupDone: boolean | undefined;
+    let runDurationMs: number | undefined;
 
     await using box = await createSandbox(gated, {
       onEvent: (event) => {
-        if (event.type === "sandbox.run") eventSawCleanupDone = cleanupFinished;
+        if (event.type === "sandbox.run") {
+          eventSawCleanupDone = cleanupFinished;
+          runDurationMs = event.durationMs;
+        }
       },
     });
 
     // Trigger non-completed exit (>=128 or timeout) so finally runs awaited marker cleanup.
-    const pendingRun = box.run("sleep 5", { timeoutMs: 20 });
+    // Start the lazy RunHandle explicitly before waiting on the cleanup gate.
+    const running = Promise.resolve(box.run("sleep 5", { timeoutMs: 20 }));
     await new Promise((resolve) => setTimeout(resolve, 60));
     // Cleanup is still gated; sandbox.run must NOT have fired yet (#13).
     expect(eventSawCleanupDone).toBeUndefined();
     releaseCleanup();
-    await pendingRun;
+    await running;
     expect(eventSawCleanupDone).toBe(true);
+    // Reported event duration includes awaited cleanup (#15).
+    expect(runDurationMs).toBeGreaterThanOrEqual(50);
 
     // timeoutMs > 2_147_483_647 (32-bit signed max) must not collapse to 1ms (#19).
     await using fastBox = await createSandbox(memory());

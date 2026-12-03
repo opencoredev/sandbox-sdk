@@ -915,14 +915,26 @@ export function createToolRuntime(
 
             case "write_file": {
               const p = parsed.input;
-              await box.files.write(await safePath(p.path), p.content);
+              const target = await safePath(p.path);
+
+              if (signal?.aborted)
+                invalid(
+                  "Tool cancelled. The calling agent aborted execution. Retry only if still needed",
+                );
+              await box.files.write(target, p.content);
 
               return result(true, "File written.");
             }
 
             case "edit_file": {
               const p = parsed.input;
-              await box.files.edit(await safePath(p.path), { find: p.find, replace: p.replace });
+              const target = await safePath(p.path);
+
+              if (signal?.aborted)
+                invalid(
+                  "Tool cancelled. The calling agent aborted execution. Retry only if still needed",
+                );
+              await box.files.edit(target, { find: p.find, replace: p.replace });
 
               return result(true, "One exact match replaced.");
             }
@@ -959,11 +971,18 @@ export function createToolRuntime(
                   : await startPromise;
 
                 if (outcome === "aborted" || signal?.aborted) {
-                  // Only stop the process if THIS call's box.start() actually created and returned it;
-                  // never stop by name when an incumbent or concurrent caller owns the name.
+                  // Stop the process if THIS call's box.start() either returned its handle OR timed out
+                  // waiting for readiness after launching it; never stop on invalid_argument (incumbent/loser).
                   void startPromise.then(
                     (ownedProc) => ownedProc.stop().catch(() => {}),
-                    () => {},
+                    (startErr) => {
+                      if (startErr instanceof SandboxError && startErr.code === "timeout") {
+                        void box
+                          .process(p.name)
+                          .stop()
+                          .catch(() => {});
+                      }
+                    },
                   );
                   invalid(
                     "Tool cancelled. The calling agent aborted execution. Retry only if still needed",

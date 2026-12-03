@@ -431,5 +431,71 @@ describe("files.append, files.copy, files.move, files.chmod", () => {
     await box3.files.copy("ro", "ro-copy", { recursive: true });
     expect(await box3.files.read("ro-copy/inner.txt")).toBe("hello");
     expect((await box3.files.stat("ro-copy")).mode).toBe(0o555);
+
+    // #1 (Round 4): Partial RPC remove failure restores original destination tree via rollback.
+    const base4 = memory();
+    let failRemoveOnce = true;
+
+    const partialRemove: Provider = {
+      ...base4,
+      files: {
+        ...base4.files,
+        remove: async (id, path, opts) => {
+          if (failRemoveOnce && path === "/workspace/dst") {
+            failRemoveOnce = false;
+            await base4.files.remove(id, "/workspace/dst/keep.txt", { recursive: false });
+            throw new SandboxError("partial remove failure", { code: "unavailable" });
+          }
+
+          return base4.files.remove(id, path, opts);
+        },
+      },
+    };
+
+    await using box4 = await createSandbox(partialRemove);
+    await box4.files.write({ "src/a.txt": "new", "dst/keep.txt": "precious" });
+    await expect(box4.files.copy("src", "dst", { recursive: true })).rejects.toMatchObject({
+      code: "unavailable",
+    });
+    expect(await box4.files.read("dst/keep.txt")).toBe("precious");
+
+    // #2 (Round 4): Mode-aware RPC write throwing retryable error after committing bytes becomes non-retryable outcome_unknown.
+    const base5 = memory();
+    let failWriteOnce = true;
+
+    const flakyModeWrite: Provider = {
+      ...base5,
+      files: {
+        ...base5.files,
+        writeSupportsMode: true,
+        write: async (id, path, data, opts) => {
+          await base5.files.write(id, path, data, opts);
+
+          if (failWriteOnce && path === "/workspace/once2.log") {
+            failWriteOnce = false;
+            throw new SandboxError("mode step failed transiently", { code: "unavailable" });
+          }
+        },
+      },
+    };
+
+    await using box5 = await createSandbox(flakyModeWrite);
+
+    await expect(
+      withRetry(() => box5.files.append("once2.log", "A", { mode: 0o600 }), { attempts: 3 }),
+    ).rejects.toMatchObject({ code: "outcome_unknown", retryable: false });
+    expect(await box5.files.read("once2.log")).toBe("A");
+
+    // #4 (Round 4): POSIX overwrite of a read-only 0555 target directory cleans up hidden backup cleanly.
+    const posix = await shellProvider();
+    await using box6 = await createSandbox(posix);
+    await box6.files.write({ "fresh/ok.txt": "new", "ro-dst/old.txt": "old" });
+    await box6.files.chmod("ro-dst", 0o555);
+    await box6.files.copy("fresh", "ro-dst", { recursive: true, overwrite: true });
+    expect(await box6.files.read("ro-dst/ok.txt")).toBe("new");
+
+    const hiddenLeftovers = (await box6.files.list(".")).filter((e) => e.path.includes(".sdk-bak"));
+
+    expect(hiddenLeftovers).toEqual([]);
   });
 });

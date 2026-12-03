@@ -436,11 +436,11 @@ export function makeRun(
           bus.end();
         }
 
-        // Emit completion only after cleanup and stream teardown have finished.
+        // Emit completion only after cleanup and stream teardown have finished, reporting full elapsed duration.
         onFinish?.({
           command: outcome.command,
           cwd: outcome.cwd,
-          durationMs: outcome.durationMs,
+          durationMs: Date.now() - started,
           result: outcome,
         });
 
