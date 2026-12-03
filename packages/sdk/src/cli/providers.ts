@@ -98,6 +98,8 @@ class TomlParseError extends Error {}
 class MinimalTomlParser {
   private pos = 0;
   private readonly sealedTables = new Set<TomlTable>();
+  private readonly dottedTables = new Set<TomlTable>();
+  private readonly staticArrays = new Set<TomlValue[]>();
 
   constructor(private readonly input: string) {
     if (this.input.charCodeAt(0) === 0xfeff) this.pos = 1;
@@ -378,6 +380,7 @@ class MinimalTomlParser {
   private parseArray(): TomlValue[] {
     this.pos++;
     const items: TomlValue[] = [];
+    this.staticArrays.add(items);
 
     while (true) {
       this.skipWsAndComments();
@@ -463,6 +466,7 @@ class MinimalTomlParser {
 
       if (existing === undefined) {
         const next: TomlTable = new Map();
+        this.dottedTables.add(next);
         node.set(segment, next);
         node = next;
       } else if (existing instanceof Map) {
@@ -541,7 +545,8 @@ class MinimalTomlParser {
             node.set(leaf, list);
           }
 
-          if (!Array.isArray(list)) throw new TomlParseError("Array table collides with non-array");
+          if (!Array.isArray(list) || this.staticArrays.has(list))
+            throw new TomlParseError("Array table collides with non-array");
           const next: TomlTable = new Map();
           list.push(next);
           current = next;
@@ -556,7 +561,8 @@ class MinimalTomlParser {
           } else if (
             existing instanceof Map &&
             !explicitTables.has(existing) &&
-            !this.sealedTables.has(existing)
+            !this.sealedTables.has(existing) &&
+            !this.dottedTables.has(existing)
           ) {
             explicitTables.add(existing);
             current = existing;
@@ -649,8 +655,12 @@ function isModalConfigured(env: CliEnv): boolean {
   let profileName = env.MODAL_PROFILE;
 
   if (!profileName) {
-    for (const [name, entry] of profiles) {
-      if (entry.active) {
+    // Match Object.entries(config) in the Modal peer: JS visits canonical array-index keys
+    // (0..2^32-2) in ascending numeric order before remaining string keys in insertion order.
+    const orderedKeys = Object.keys(Object.fromEntries(profiles));
+
+    for (const name of orderedKeys) {
+      if (profiles.get(name)?.active) {
         profileName = name;
         break;
       }

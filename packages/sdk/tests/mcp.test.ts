@@ -1332,4 +1332,193 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     const proc = (await box.processes()).find((entry) => entry.name === "stat-abort-svc");
     expect(proc?.status).not.toBe("running");
   });
+
+  test("never drops a chunk that resolves while a capacity race settles, reads cancellation past 21 pings at 128B limit, and bounds oversized backlog", async () => {
+    await using box = await createSandbox(memory());
+
+    // 1) Finding 1: chunk resolving right after writer unblocks during capacity race must not be dropped.
+    let releaseFirstWrite!: () => void;
+
+    const firstWriteGate = new Promise<void>((resolve) => {
+      releaseFirstWrite = resolve;
+    });
+
+    let pull20Started!: () => void;
+
+    const pull20Ready = new Promise<void>((resolve) => {
+      pull20Started = resolve;
+    });
+
+    let releasePull20!: () => void;
+
+    const pull20Gate = new Promise<void>((resolve) => {
+      releasePull20 = resolve;
+    });
+
+    const raceOut: JsonObject[] = [];
+
+    async function* raceInput() {
+      yield `${JSON.stringify({ jsonrpc: "2.0", id: "slow-r1", method: "tools/call", params: { name: "run", arguments: { command: "sleep 0.08" } } })}\n`;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+
+      const burst = Array.from({ length: 18 }, (_, idx) =>
+        JSON.stringify({ jsonrpc: "2.0", id: idx + 1, method: "ping" }),
+      );
+
+      yield `${burst.join("\n")}\n`;
+      pull20Started();
+      await pull20Gate;
+      yield `${JSON.stringify({ jsonrpc: "2.0", id: 20, method: "ping" })}\n`;
+    }
+
+    const runRace = serveMcpStdio(createSandboxMcpServer(box, { allow: ["run"] }), {
+      input: raceInput(),
+      write: async (line) => {
+        await firstWriteGate;
+        raceOut.push(expectObject(JSON.parse(line)));
+      },
+      maxInFlight: 1,
+      maxQueued: 0,
+    });
+
+    await pull20Ready;
+    releaseFirstWrite();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    releasePull20();
+    await runRace;
+
+    expect(raceOut.some((entry) => entry.id === 20)).toBe(true);
+
+    // 2) Finding 2: 21 pings in chunk 2 with maxMessageBytes=128 still reads chunk 3 cancellation while writer is held.
+    let releaseSmallCap!: () => void;
+
+    const smallCapGate = new Promise<void>((resolve) => {
+      releaseSmallCap = resolve;
+    });
+
+    const smallCapOut: JsonObject[] = [];
+
+    async function* smallCapStream() {
+      yield `${JSON.stringify({ jsonrpc: "2.0", id: "r1", method: "tools/call", params: { name: "run", arguments: { command: "sleep 5" } } })}\n`;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+
+      const pings = Array.from({ length: 21 }, (_, idx) =>
+        JSON.stringify({ jsonrpc: "2.0", id: `sp-${idx + 1}`, method: "ping" }),
+      );
+
+      yield `${pings.join("\n")}\n`;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      yield `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "r1" } })}\n`;
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      releaseSmallCap();
+    }
+
+    await serveMcpStdio(createSandboxMcpServer(box, { allow: ["run"] }), {
+      input: smallCapStream(),
+      write: async (line) => {
+        await smallCapGate;
+        smallCapOut.push(expectObject(JSON.parse(line)));
+      },
+      maxInFlight: 1,
+      maxQueued: 0,
+      maxMessageBytes: 128,
+    });
+
+    expect(smallCapOut.some((entry) => entry.id === "r1")).toBe(false);
+
+    // 3) Finding 3: 64 separate oversized lines pause pulling once backlog reaches cap while writer is held.
+    let releaseOversized!: () => void;
+
+    const oversizedGate = new Promise<void>((resolve) => {
+      releaseOversized = resolve;
+    });
+
+    let yieldedOversized = 0;
+
+    async function* sixtyFourOversized() {
+      yield `${JSON.stringify({ jsonrpc: "2.0", id: "r2", method: "tools/call", params: { name: "run", arguments: { command: "sleep 0.2" } } })}\n`;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+
+      for (let i = 0; i < 64; i++) {
+        yieldedOversized++;
+        yield `${"x".repeat(129)}\n`;
+      }
+    }
+
+    const oversizedRun = serveMcpStdio(createSandboxMcpServer(box, { allow: ["run"] }), {
+      input: sixtyFourOversized(),
+      write: async () => {
+        await oversizedGate;
+      },
+      maxInFlight: 1,
+      maxQueued: 0,
+      maxMessageBytes: 128,
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(yieldedOversized).toBeLessThan(64);
+    releaseOversized();
+    await oversizedRun;
+  });
+
+  test("abort during a failing native PID write stops the hook and rejects with aborted", async () => {
+    const base = memory();
+    let enteredPidWrite!: () => void;
+    let releasePidWrite!: () => void;
+    let stopCalls = 0;
+
+    const pidWriteEntered = new Promise<void>((resolve) => {
+      enteredPidWrite = resolve;
+    });
+
+    const pidWriteGate = new Promise<void>((resolve) => {
+      releasePidWrite = resolve;
+    });
+
+    const baseStartProcess = base.startProcess;
+
+    const flakyPidProvider: Provider = {
+      ...base,
+      startProcess: baseStartProcess
+        ? async (id, opts) => {
+            const hook = await baseStartProcess(id, opts);
+
+            return {
+              ...hook,
+              stop: async (stopOpts) => {
+                stopCalls++;
+
+                return hook.stop(stopOpts);
+              },
+            };
+          }
+        : undefined,
+      files: {
+        ...base.files,
+        write: async (id, path, data, opts) => {
+          if (path.endsWith("/pid-abort-svc/pid")) {
+            enteredPidWrite();
+            await pidWriteGate;
+            throw new SandboxError("pid write failed", { code: "unavailable" });
+          }
+
+          return base.files.write(id, path, data, opts);
+        },
+      },
+    };
+
+    await using box = await createSandbox(flakyPidProvider);
+    const ac = new AbortController();
+
+    const pending = box.start("sleep 30", { name: "pid-abort-svc", signal: ac.signal });
+
+    await pidWriteEntered;
+    ac.abort();
+    releasePidWrite();
+
+    await expect(pending).rejects.toMatchObject({ code: "aborted" });
+    expect(stopCalls).toBe(1);
+  });
 });

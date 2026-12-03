@@ -755,23 +755,38 @@ export async function serveMcpStdio(
 
   const iterator = input[Symbol.asyncIterator]();
   const pendingFrames: PendingFrame[] = [];
+  const maxPendingFrames = maxInFlightWrites;
+  const maxPendingBytes = Math.max(16 * 1024, maxBytes);
+  const oversizedFrameCharge = Math.max(128, Math.min(maxBytes, 1024));
   let nextChunkPromise: Promise<IteratorResult<Uint8Array | string>> | undefined;
+  let queuedStep: IteratorResult<Uint8Array | string> | undefined;
   let inputDone = false;
   let eofFlushed = false;
   let pendingFrameBytes = 0;
 
-  const pullNextChunk = (): Promise<IteratorResult<Uint8Array | string>> => {
+  const startPull = (): Promise<IteratorResult<Uint8Array | string>> => {
+    if (queuedStep !== undefined) return Promise.resolve(queuedStep);
+
     if (!nextChunkPromise) {
       nextChunkPromise = iterator.next().then((result) => {
-        nextChunkPromise = undefined;
-
-        if (result.done) inputDone = true;
+        queuedStep = result;
 
         return result;
       });
     }
 
     return nextChunkPromise;
+  };
+
+  const takePulledStep = (): IteratorResult<Uint8Array | string> | undefined => {
+    if (queuedStep === undefined) return undefined;
+    const step = queuedStep;
+    queuedStep = undefined;
+    nextChunkPromise = undefined;
+
+    if (step.done) inputDone = true;
+
+    return step;
   };
 
   function cancellationTargetKey(message: JsonValue): string | undefined {
@@ -924,6 +939,7 @@ export async function serveMcpStdio(
           buffered = "";
           bufferedBytes = 0;
           pendingFrames.push({ kind: "oversized" });
+          pendingFrameBytes += oversizedFrameCharge;
 
           return;
         }
@@ -941,6 +957,7 @@ export async function serveMcpStdio(
         buffered = "";
         bufferedBytes = 0;
         pendingFrames.push({ kind: "oversized" });
+        pendingFrameBytes += oversizedFrameCharge;
       } else {
         const line = buffered + part;
         buffered = "";
@@ -997,6 +1014,7 @@ export async function serveMcpStdio(
       if (!frame) return;
 
       if (frame.kind === "oversized") {
+        pendingFrameBytes = Math.max(0, pendingFrameBytes - oversizedFrameCharge);
         void send(
           jsonRpcError(
             null,
@@ -1035,6 +1053,19 @@ export async function serveMcpStdio(
 
   try {
     while (!signal?.aborted) {
+      // Never drop a chunk that resolved while a previous capacity race settled.
+      const readyStep = takePulledStep();
+
+      if (readyStep !== undefined) {
+        if (readyStep.done) {
+          flushInputEof();
+        } else {
+          const chunk = readyStep.value;
+          const text = isString(chunk) ? chunk : decoder.decode(chunk, { stream: true });
+          feedText(text);
+        }
+      }
+
       drainPendingFrames();
 
       if (signal?.aborted) break;
@@ -1048,8 +1079,11 @@ export async function serveMcpStdio(
 
         const cap = waitForWriteCapacity(limit);
 
+        const backlogFull =
+          pendingFrames.length >= maxPendingFrames || pendingFrameBytes >= maxPendingBytes;
+
         try {
-          if (inFlight.size === 0 || inputDone || pendingFrameBytes >= maxBytes) {
+          if (inFlight.size === 0 || inputDone || backlogFull) {
             const waited = await raceAbort(cap.promise, signal);
 
             if (waited === "aborted" || signal?.aborted) {
@@ -1062,7 +1096,7 @@ export async function serveMcpStdio(
             const raced = await raceAbort(
               Promise.race([
                 cap.promise.then(() => "capacity" as const),
-                pullNextChunk().then((step) => ({ kind: "chunk" as const, step })),
+                startPull().then(() => "chunk" as const),
               ]),
               signal,
             );
@@ -1072,13 +1106,17 @@ export async function serveMcpStdio(
               break;
             }
 
-            if (raced !== "capacity") {
-              if (raced.step.done) {
-                flushInputEof();
-              } else {
-                const chunk = raced.step.value;
-                const text = isString(chunk) ? chunk : decoder.decode(chunk, { stream: true });
-                feedText(text);
+            if (raced === "chunk") {
+              const step = takePulledStep();
+
+              if (step !== undefined) {
+                if (step.done) {
+                  flushInputEof();
+                } else {
+                  const chunk = step.value;
+                  const text = isString(chunk) ? chunk : decoder.decode(chunk, { stream: true });
+                  feedText(text);
+                }
               }
             }
           }
@@ -1105,12 +1143,14 @@ export async function serveMcpStdio(
         }
       }
 
-      const step = await raceAbort(pullNextChunk(), signal);
+      const pulled = await raceAbort(startPull(), signal);
 
-      if (step === "aborted" || signal?.aborted) {
+      if (pulled === "aborted" || signal?.aborted) {
         void iterator.return?.().catch(() => {});
         break;
       }
+
+      const step = takePulledStep() ?? pulled;
 
       if (step.done) {
         flushInputEof();

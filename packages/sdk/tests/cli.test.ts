@@ -515,6 +515,34 @@ describe("sandbox-sdk CLI", () => {
       });
 
       expect(await runCli(["doctor", "--provider", "modal", "--json"], validJwtModal.io)).toBe(0);
+
+      // Static array extended by [[array]] is invalid TOML and discards the file.
+      writeFileSync(
+        join(fakeHome, ".modal.toml"),
+        'other = []\n[[other]]\nx = 1\n[default]\nactive = true\ntoken_id = "ak-1"\ntoken_secret = "as-1"\n',
+      );
+
+      const staticArrModal = makeIo({
+        env: { HOME: fakeHome },
+        resolvePeer: (pkg) => pkg === "modal",
+      });
+
+      expect(await runCli(["doctor", "--provider", "modal", "--json"], staticArrModal.io)).toBe(1);
+
+      // Numeric profile keys follow JS Object.entries order ([1] selected before [2]).
+      writeFileSync(
+        join(fakeHome, ".modal.toml"),
+        '[2]\nactive = true\ntoken_id = "ak-2"\ntoken_secret = "as-2"\n[1]\nactive = true\ntoken_id = "only-1"\n',
+      );
+
+      const numericOrderModal = makeIo({
+        env: { HOME: fakeHome },
+        resolvePeer: (pkg) => pkg === "modal",
+      });
+
+      expect(await runCli(["doctor", "--provider", "modal", "--json"], numericOrderModal.io)).toBe(
+        1,
+      );
     } finally {
       rmSync(fakeHome, { recursive: true, force: true });
     }

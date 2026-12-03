@@ -161,6 +161,8 @@ export function makeProcesses(
   const root = provider.processRecordRoot ?? "/tmp/.sandbox-sdk/procs";
   const native = new Map<string, NativeProcess>();
   const handles = new Map<string, ProcessHandle>();
+  const activeGeneration = new Map<string, number>();
+  let nextGeneration = 0;
   // Stream providers run commands without a guest shell, so the core keeps their records with file calls.
   const streams = provider.processMode === "stream";
 
@@ -838,7 +840,9 @@ export function makeProcesses(
             : undefined;
 
       const launch = async (startSignal?: AbortSignal) => {
+        const gen = ++nextGeneration;
         const launchId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+        const ownsController = () => activeGeneration.get(options.name) === gen;
 
         const spec = JSON.stringify({
           launchId,
@@ -890,6 +894,7 @@ export function makeProcesses(
         };
 
         if (streams && provider.startProcess) {
+          activeGeneration.set(options.name, gen);
           controller?.state("starting");
           controller?.ready(false);
 
@@ -943,16 +948,21 @@ export function makeProcesses(
           // The working directory is missing. Its cd error is already the process log.
           if (result.exitCode === recordExit.badCwd) {
             launched = false;
+            activeGeneration.set(options.name, gen);
             controller?.state("failed");
             controller?.ready(false);
           } else if (result.timedOut || result.exitCode !== 0) {
-            controller?.state("failed");
-            controller?.ready(false);
+            if (ownsController()) {
+              controller?.state("failed");
+              controller?.ready(false);
+            }
+
             throw new SandboxError(
               "Process setup failed. Could not prepare durable records. Check that /tmp is writable and retry.",
               { code: "provider" },
             );
           } else {
+            activeGeneration.set(options.name, gen);
             controller?.state("starting");
             controller?.ready(false);
           }
@@ -1050,12 +1060,16 @@ export function makeProcesses(
           try {
             await files.write(`${dir}/pid`, String(hook.pid));
           } catch (error) {
-            native.delete(options.name);
-            controller?.state("failed");
+            if (native.get(options.name) === hook) native.delete(options.name);
+
+            if (ownsController()) controller?.state("failed");
             await hook.stop({ graceMs: 0 }).catch(() => {});
             await provider.files
               .remove(id, `${dir}/spec.json`, { recursive: false })
               .catch(() => {});
+
+            if (startSignal?.aborted)
+              throw new SandboxError("Process start aborted.", { code: "aborted" });
             throw error;
           }
 
@@ -1144,9 +1158,13 @@ export function makeProcesses(
                 await files.write(`${dir}/pid`, String(hook.pid));
               } catch (error) {
                 // The supervisor runs; stop it so a retry cannot start a second copy.
-                native.delete(options.name);
-                controller?.state("failed");
+                if (native.get(options.name) === hook) native.delete(options.name);
+
+                if (ownsController()) controller?.state("failed");
                 await hook.stop({ graceMs: 0 }).catch(() => {});
+
+                if (startSignal?.aborted)
+                  throw new SandboxError("Process start aborted.", { code: "aborted" });
                 throw error;
               }
 
@@ -1234,6 +1252,10 @@ export function makeProcesses(
                 await provider.files
                   .remove(id, `${dir}/redact.txt`, { recursive: false })
                   .catch(() => {});
+              }
+
+              // Check in-memory generation synchronously with no await before mutating the handle.
+              if (ownsController()) {
                 controller?.state("exited");
                 controller?.ready(false);
               }
@@ -1242,7 +1264,8 @@ export function makeProcesses(
               // replacement started after this launch exited can never be signalled.
               await exec(stopOwnedScript({ dir, launchId, graceMs: 1000 })).catch(() => {});
 
-              if (await isStillOwned()) {
+              // Update the shared handle ONLY if no newer launch has taken ownership in memory.
+              if (ownsController()) {
                 controller?.state("exited");
                 controller?.ready(false);
               }
