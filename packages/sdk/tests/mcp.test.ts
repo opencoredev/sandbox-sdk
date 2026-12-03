@@ -896,7 +896,7 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     });
 
     const kept = badReasonOut.find((entry) => entry.id === "keep-me");
-    expect(kept).toBeDefined();
+    expect(kept).toMatchObject({ jsonrpc: "2.0", id: "keep-me" });
     expect(expectObject(kept?.result).isError).toBe(false);
   });
 
@@ -2253,5 +2253,110 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     } finally {
       process.removeListener("unhandledRejection", onUnhandled);
     }
+  });
+
+  test("native stop() retains hook on transient failure, non-stream PID-write outcome_unknown retains stop handle, and process_logs bounds empty truncated pages", async () => {
+    // 1. Transient native stop() failure must retain the hook so retry invokes hook.stop() again.
+    const base = memory();
+    let streamStopCalls = 0;
+
+    const retryStopProvider: Provider = {
+      ...base,
+      processMode: "stream",
+      startProcess: async () => ({
+        pid: 7777,
+        wait: () => new Promise(() => {}),
+        stop: async () => {
+          streamStopCalls++;
+
+          if (streamStopCalls === 1)
+            throw new SandboxError("transient stop error", { code: "unavailable" });
+        },
+      }),
+    };
+
+    await using box1 = await createSandbox(retryStopProvider);
+    const proc1 = await box1.start("sleep 60", { name: "retry-stop" });
+
+    await expect(proc1.stop()).rejects.toMatchObject({ code: "unavailable" });
+    expect(streamStopCalls).toBe(1);
+    await proc1.stop();
+    expect(streamStopCalls).toBe(2);
+
+    // 2. Non-stream provider.startProcess PID-write failure + failed stop retains native handle for box.process(name).stop().
+    const sh = await shellProvider();
+    let nonStreamStopCalls = 0;
+
+    const nonStreamPidFail: Provider = {
+      ...sh,
+      files: {
+        ...sh.files,
+        write: async (id, path, data, opts) => {
+          if (path.endsWith("/pid"))
+            throw new SandboxError("pid write failed", { code: "unavailable" });
+
+          return sh.files.write(id, path, data, opts);
+        },
+      },
+      startProcess: async () => ({
+        pid: 8888,
+        wait: () => new Promise(() => {}),
+        stop: async () => {
+          nonStreamStopCalls++;
+
+          if (nonStreamStopCalls === 1)
+            throw new SandboxError("first stop failed", { code: "unavailable" });
+        },
+      }),
+    };
+
+    await using box2 = await createSandbox(nonStreamPidFail);
+    await expect(box2.start("sleep 60", { name: "ns-pid-fail" })).rejects.toMatchObject({
+      code: "outcome_unknown",
+    });
+    expect(nonStreamStopCalls).toBe(1);
+
+    await box2.process("ns-pid-fail").stop();
+    expect(nonStreamStopCalls).toBe(2);
+
+    // 3. process_logs terminates promptly even if proc.logs() loops empty truncated pages.
+    await using memBox = await createSandbox(memory());
+    let logCalls = 0;
+    const origProcess = memBox.process.bind(memBox);
+
+    const wrappedBox: Sandbox = Object.assign(Object.create(memBox), {
+      process: (name: string) => {
+        const real = origProcess(name);
+
+        return {
+          ...real,
+          logs: async () => {
+            logCalls++;
+
+            return { text: "", nextCursor: `c-${logCalls}`, truncated: true };
+          },
+        };
+      },
+    });
+
+    // Ensure the fail-closed WeakMap recognizes memBox: instead stub via server on memBox's own process method.
+    Object.defineProperty(memBox, "process", {
+      value: wrappedBox.process,
+      configurable: true,
+    });
+
+    const server = createSandboxMcpServer(memBox, { allow: ["process_logs"] });
+    await initServer(server);
+
+    const resp = await server.handle({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "process_logs", arguments: { name: "stuck-logs" } },
+    });
+
+    expect(expectObject(expectObject(resp).result).isError).toBe(false);
+    expect(logCalls).toBeGreaterThan(0);
+    expect(logCalls).toBeLessThanOrEqual(16);
   });
 });

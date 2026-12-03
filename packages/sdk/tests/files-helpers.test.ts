@@ -239,6 +239,15 @@ describe("files.append, files.copy, files.move, files.chmod", () => {
 
           return base.files.read(id, path);
         },
+        readRange: async (id, path, range) => {
+          if (path === "/workspace/src/bad.txt")
+            throw new SandboxError("read failed", { code: "unavailable" });
+
+          return (await base.files.read(id, path)).subarray(
+            range.offset,
+            range.offset + range.length,
+          );
+        },
       },
     };
 
@@ -697,5 +706,96 @@ describe("files.append, files.copy, files.move, files.chmod", () => {
       box.files.append("too-big.bin", new Uint8Array(maxBytes + 1)),
     ).rejects.toMatchObject({ code: "unsupported" });
     expect(await box.files.exists("too-big.bin")).toBe(false);
+
+    // RPC append on an existing file without readRange refuses an unbounded read.
+    const noRangeProvider: Provider = {
+      ...base,
+      files: {
+        ...base.files,
+        readRange: undefined,
+      },
+    };
+
+    await using boxNoRange = await createSandbox(noRangeProvider);
+    await boxNoRange.files.write("exists.txt", "abc");
+    await expect(boxNoRange.files.append("exists.txt", "d")).rejects.toMatchObject({
+      code: "unsupported",
+    });
+
+    // If the file grows past 64 MiB between stat() and readRange(), reject before allocating combined.
+    const staleStatProvider: Provider = {
+      ...base,
+      files: {
+        ...base.files,
+        stat: async (id, path) => {
+          const st = await base.files.stat(id, path);
+
+          return path === "/workspace/grew.bin" ? { ...st, size: 0 } : st;
+        },
+      },
+    };
+
+    await using boxGrew = await createSandbox(staleStatProvider);
+    await boxGrew.files.write("grew.bin", new Uint8Array(maxBytes));
+    await expect(boxGrew.files.append("grew.bin", "x")).rejects.toMatchObject({
+      code: "unsupported",
+    });
+  });
+
+  test("RPC single-file copy/move protects private permissions on chmod/write failure and restores overwritten targets", async () => {
+    const base = memory();
+    const writtenBodies: Uint8Array[] = [];
+
+    const failChmodProvider: Provider = {
+      ...base,
+      files: {
+        ...base.files,
+        writeSupportsMode: false,
+        write: async (id, path, data, opts) => {
+          if (path === "/workspace/secret-copy.txt") writtenBodies.push(data.slice());
+
+          return base.files.write(id, path, data, opts);
+        },
+        chmod: async (id, path, mode) => {
+          if (path === "/workspace/secret-copy.txt")
+            throw new SandboxError("chmod failed", { code: "unavailable", retryable: true });
+
+          await base.files.chmod?.(id, path, mode);
+        },
+      },
+    };
+
+    await using box = await createSandbox(failChmodProvider);
+    await box.files.write("secret-src.txt", "top-secret-bytes", { mode: 0o600 });
+
+    await expect(box.files.copy("secret-src.txt", "secret-copy.txt")).rejects.toMatchObject({
+      code: "unavailable",
+    });
+
+    // Zero private bytes were ever written before chmod succeeded, and the placeholder was removed.
+    expect(writtenBodies.every((buf) => buf.length === 0)).toBe(true);
+    expect(await box.files.exists("secret-copy.txt")).toBe(false);
+
+    // Write-then-error on an existing destination must restore the original contents.
+    const writeThenFailProvider: Provider = {
+      ...base,
+      files: {
+        ...base.files,
+        write: async (id, path, data, opts) => {
+          await base.files.write(id, path, data, opts);
+
+          if (path === "/workspace/existing-dst.txt" && new TextDecoder().decode(data) === "new")
+            throw new SandboxError("write failed after commit", { code: "unavailable" });
+        },
+      },
+    };
+
+    await using box2 = await createSandbox(writeThenFailProvider);
+    await box2.files.write({ "src.txt": "new", "existing-dst.txt": "original" });
+
+    await expect(box2.files.copy("src.txt", "existing-dst.txt")).rejects.toMatchObject({
+      code: "unavailable",
+    });
+    expect(await box2.files.read("existing-dst.txt")).toBe("original");
   });
 });

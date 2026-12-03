@@ -1062,8 +1062,89 @@ describe("sandbox-sdk CLI", () => {
           '[p]\ntoken_id = "ak-1"\ntoken_secret = "as-1"\nactive = true\n# bad\u001fus\n',
         ),
       ).toBe(false);
+      // Bare CR inside multiline basic/literal strings and backslash trims must be rejected.
+      expect(
+        await checkModalToml(
+          '[p]\ntoken_id = """ak-1\rbad"""\ntoken_secret = "as-1"\nactive = true\n',
+        ),
+      ).toBe(false);
+      expect(
+        await checkModalToml(
+          "[p]\ntoken_id = '''ak-1\rbad'''\ntoken_secret = 'as-1'\nactive = true\n",
+        ),
+      ).toBe(false);
+      expect(
+        await checkModalToml(
+          '[p]\ntoken_id = """ak-\\\r1"""\ntoken_secret = "as-1"\nactive = true\n',
+        ),
+      ).toBe(false);
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
+
+    // --json=true / --keep=true explain that boolean flags do not accept values.
+    const badBoolIo = makeIo();
+    expect(await runCli(["providers", "--json=true"], badBoolIo.io)).toBe(2);
+    expect(badBoolIo.getStderr()).toContain("does not accept a value");
+
+    // mcp --key prints Kept sandbox <id> to stderr while keeping stdout protocol-only.
+    const mcpKeyIo = makeIo({
+      providers: { memory: () => base },
+      stdin: (async function* () {})(),
+    });
+
+    expect(await runCli(["mcp", "--provider", "memory", "--key", "stay-alive"], mcpKeyIo.io)).toBe(
+      0,
+    );
+    expect(mcpKeyIo.getStdout()).toBe("");
+    expect(mcpKeyIo.getStderr()).toMatch(/^Kept sandbox \S+\n$/);
+
+    // exec honors io.signal abort during provider.connect() and exits 130 promptly.
+    const stallingConnect = {
+      ...base,
+      connect: () => new Promise<never>(() => {}),
+    };
+
+    const connectAbort = new AbortController();
+
+    const stallExecIo = makeIo({
+      providers: { memory: () => stallingConnect },
+      signal: connectAbort.signal,
+    });
+
+    const pendingExec = runCli(
+      ["exec", "--provider", "memory", "sbx_1", "echo hi"],
+      stallExecIo.io,
+    );
+
+    setTimeout(() => connectAbort.abort(), 25);
+    expect(await pendingExec).toBe(130);
+
+    // A writer that synchronously fires signal.abort() while returning a pending Promise must still unblock and destroy.
+    let syncAbortDestroys = 0;
+
+    const trackedSync = {
+      ...base,
+      destroy: async (id: string) => {
+        syncAbortDestroys++;
+
+        return base.destroy(id);
+      },
+    };
+
+    const syncAc = new AbortController();
+
+    const syncAbortIo = makeIo({
+      providers: { memory: () => trackedSync },
+      signal: syncAc.signal,
+      stdout: () => {
+        syncAc.abort();
+
+        return new Promise<void>(() => {});
+      },
+    });
+
+    expect(await runCli(["run", "--provider", "memory", "echo boom"], syncAbortIo.io)).toBe(130);
+    expect(syncAbortDestroys).toBe(1);
   });
 });

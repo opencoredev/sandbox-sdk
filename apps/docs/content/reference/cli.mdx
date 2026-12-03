@@ -64,7 +64,7 @@ If `NAME` is unset or empty, the CLI exits immediately with code `2`.
 ### Lifecycle flags
 
 - Without `--key` or `--keep`, `run` destroys the sandbox when the command finishes.
-- With `--key <name>` or `--keep`, `run` calls `close()`, leaves the sandbox running, and prints `Kept sandbox <id>` to stderr in plain-text mode (or includes `sandboxId` in `--json`).
+- With `--key <name>` or `--keep`, `run` calls `close()`, leaves the sandbox running, and prints `Kept sandbox <id>` to stderr in plain-text mode (or includes `sandboxId` in `--json`). `mcp --key` and `mcp --id` also print `Kept sandbox <id>` to stderr while keeping stdout strictly JSON-RPC.
 - `exec <sandbox-id>` always calls `close()` and never destroys the target sandbox.
 - `memory` and `agentos` run in-process, so separate CLI invocations cannot reattach to their sandboxes.
 

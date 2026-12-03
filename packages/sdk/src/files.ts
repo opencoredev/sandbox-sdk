@@ -1088,9 +1088,12 @@ export function makeFiles(
     mode?: number;
   }
 
-  /** Read and validate an entire source directory tree into memory before mutating any destination. */
+  const maxRpcBufferBytes = 64 * 1024 * 1024;
+
+  /** Read and validate an entire source directory tree into memory (bounded to 64 MiB) before mutating any destination. */
   async function stageTreeRpc(src: string, dest: string): Promise<StagedTreeEntry[]> {
     const staged: StagedTreeEntry[] = [];
+    let totalBytes = 0;
 
     async function collect(s: string, d: string) {
       for (const entry of await fs.list(id, s)) {
@@ -1103,7 +1106,27 @@ export function makeFiles(
           staged.push({ kind: "dir", dest: nextDest, mode: entry.mode });
           await collect(entry.path, nextDest);
         } else {
-          const bytes = await fs.read(id, entry.path);
+          if (entry.size > maxRpcBufferBytes || totalBytes + entry.size > maxRpcBufferBytes) {
+            throw new SandboxError(
+              `Directory operation exceeds the 64 MiB RPC fallback limit at ${entry.path}. Use a provider with shell file operations or split the directory.`,
+              { code: "unsupported" },
+            );
+          }
+
+          const remaining = maxRpcBufferBytes - totalBytes;
+
+          const bytes = fs.readRange
+            ? await fs.readRange(id, entry.path, { offset: 0, length: remaining + 1 })
+            : await fs.read(id, entry.path);
+
+          if (bytes.length > remaining) {
+            throw new SandboxError(
+              `Directory operation exceeds the 64 MiB RPC fallback limit at ${entry.path}. Use a provider with shell file operations or split the directory.`,
+              { code: "unsupported" },
+            );
+          }
+
+          totalBytes += bytes.length;
           staged.push({ kind: "file", dest: nextDest, bytes, mode: entry.mode });
         }
       }
@@ -1112,6 +1135,73 @@ export function makeFiles(
     await collect(src, dest);
 
     return staged;
+  }
+
+  /**
+   * Write a single file on the RPC fallback without exposing private source bytes at default permissions
+   * or leaving overwritten destination bytes corrupted on error.
+   */
+  async function writeFileRpc(
+    dest: string,
+    targetLabel: string,
+    opLabel: string,
+    bytes: Uint8Array,
+    srcMode: number | undefined,
+    destStat: FileInfo | undefined,
+  ) {
+    const backup = destStat ? await fs.read(id, dest) : undefined;
+    const writeOptions = srcMode !== undefined ? { mode: srcMode } : undefined;
+    let mutated = false;
+
+    const rollback = async () => {
+      if (destStat && backup !== undefined) {
+        const restoreOpts = destStat.mode !== undefined ? { mode: destStat.mode } : undefined;
+        await fs.write(id, dest, backup, restoreOpts);
+
+        if (destStat.mode !== undefined && !fs.writeSupportsMode)
+          await applyMode([dest], destStat.mode);
+      } else if (await statOptional(dest)) {
+        await fs.remove(id, dest, { recursive: false });
+      }
+    };
+
+    try {
+      if (!fs.writeCreatesParents) await fs.mkdir(id, posix.dirname(dest));
+
+      if (srcMode !== undefined && !fs.writeSupportsMode) {
+        // Lock permissions on an empty placeholder (or existing target) BEFORE writing private bytes
+        // so a failed chmod never leaves private source contents readable under broader permissions.
+        if (!destStat) {
+          mutated = true;
+          await fs.write(id, dest, new Uint8Array(0));
+        }
+
+        mutated = true;
+        await applyMode([dest], srcMode);
+        await fs.write(id, dest, bytes, writeOptions);
+        await applyMode([dest], srcMode);
+      } else {
+        mutated = true;
+        await fs.write(id, dest, bytes, writeOptions);
+      }
+    } catch (error) {
+      if (mutated) {
+        try {
+          await rollback();
+        } catch (rollbackError) {
+          throw new SandboxError(
+            `${opLabel} outcome unknown at ${targetLabel}. Writing the target failed and rolling back to the prior state also failed. Inspect ${targetLabel} before retrying.`,
+            {
+              code: "outcome_unknown",
+              retryable: false,
+              cause: redactor.error(rollbackError, provider.name, id),
+            },
+          );
+        }
+      }
+
+      throw error;
+    }
   }
 
   async function writeStagedTreeRpc(
@@ -1535,8 +1625,6 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
               );
           }
 
-          const maxRpcAppendBytes = 64 * 1024 * 1024;
-
           await withAppendLock(dest, async () => {
             await rejectSymlinkAncestors(dest);
             const existing = await statOptional(dest);
@@ -1546,8 +1634,8 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
             if (existing?.type === "directory") invalid(`Cannot append to directory ${path}`);
 
             if (
-              bytes.length > maxRpcAppendBytes ||
-              (existing?.size ?? 0) + bytes.length > maxRpcAppendBytes
+              bytes.length > maxRpcBufferBytes ||
+              (existing?.size ?? 0) + bytes.length > maxRpcBufferBytes
             ) {
               throw new SandboxError(
                 `File append exceeds the 64 MiB RPC fallback limit at ${path}. Use a provider with shell append or rotate the file.`,
@@ -1555,15 +1643,23 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
               );
             }
 
-            const maxExisting = maxRpcAppendBytes - bytes.length;
+            const readRange = fs.readRange;
 
-            const before = existing
-              ? fs.readRange
-                ? await fs.readRange(id, dest, { offset: 0, length: maxExisting + 1 })
-                : await fs.read(id, dest)
-              : new Uint8Array(0);
+            if (existing && !readRange) {
+              throw new SandboxError(
+                `Appending to an existing file on an RPC-only provider requires bounded range reads (files.readRange) to enforce the 64 MiB limit at ${path}.`,
+                { code: "unsupported" },
+              );
+            }
 
-            if (before.length + bytes.length > maxRpcAppendBytes) {
+            const maxExisting = maxRpcBufferBytes - bytes.length;
+
+            const before =
+              existing && readRange
+                ? await readRange(id, dest, { offset: 0, length: maxExisting + 1 })
+                : new Uint8Array(0);
+
+            if (before.length + bytes.length > maxRpcBufferBytes) {
               throw new SandboxError(
                 `File append exceeds the 64 MiB RPC fallback limit at ${path}. Use a provider with shell append or rotate the file.`,
                 { code: "unsupported" },
@@ -1708,13 +1804,7 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
           }
 
           const bytes = await fs.read(id, src);
-
-          if (!fs.writeCreatesParents) await fs.mkdir(id, posix.dirname(dest));
-          const writeOptions = srcStat.mode !== undefined ? { mode: srcStat.mode } : undefined;
-          await fs.write(id, dest, bytes, writeOptions);
-
-          if (srcStat.mode !== undefined && !fs.writeSupportsMode)
-            await applyMode([dest], srcStat.mode);
+          await writeFileRpc(dest, target, "File copy", bytes, srcStat.mode, destStat);
         }),
       ),
     move: (source, target, options = {}) =>
@@ -1814,13 +1904,7 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
             await replaceDirTreeRpc(dest, target, "File move", srcStat.mode, staged, destStat);
           } else {
             const bytes = await fs.read(id, src);
-
-            if (!fs.writeCreatesParents) await fs.mkdir(id, posix.dirname(dest));
-            const writeOptions = srcStat.mode !== undefined ? { mode: srcStat.mode } : undefined;
-            await fs.write(id, dest, bytes, writeOptions);
-
-            if (srcStat.mode !== undefined && !fs.writeSupportsMode)
-              await applyMode([dest], srcStat.mode);
+            await writeFileRpc(dest, target, "File move", bytes, srcStat.mode, destStat);
           }
 
           try {

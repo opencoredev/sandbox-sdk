@@ -644,9 +644,10 @@ export function makeProcesses(
           const hook = native.get(name);
 
           if (hook) {
+            await hook.stop({ graceMs: options.graceMs ?? 1000 });
+
             if (native.get(name) === hook) native.delete(name);
             activeGeneration.set(name, ++nextGeneration);
-            await hook.stop({ graceMs: options.graceMs ?? 1000 });
           }
           // pid 0: no launcher recorded a process, so there is no group to signal.
           else if (current.pid > 0) {
@@ -1361,14 +1362,16 @@ export function makeProcesses(
               if (/^\d+$/.test(wire.trim())) early = Number(wire.trim());
             }
           } catch (error) {
-            if (ownedHook && native.get(options.name) === ownedHook) native.delete(options.name);
-
-            // The supervisor may be running, so its records stay: a retry under this name then
-            // reports it as running instead of starting a second copy, and stop() clears them.
-            if (launching && error instanceof SandboxError && error.code === "outcome_unknown")
+            // The supervisor or native hook may still be running, so keep its records and stop
+            // handle intact: a retry reports it as running and box.process(name).stop() still works.
+            if (
+              (launching || ownedHook) &&
+              error instanceof SandboxError &&
+              error.code === "outcome_unknown"
+            )
               throw error;
 
-            if (error instanceof SandboxError && error.code === "outcome_unknown") throw error;
+            if (ownedHook && native.get(options.name) === ownedHook) native.delete(options.name);
 
             if (ownsController()) controller?.state("failed");
             await provider.files.remove(id, sedPath, { recursive: false }).catch(() => {});

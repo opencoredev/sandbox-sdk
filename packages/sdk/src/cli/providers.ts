@@ -243,13 +243,18 @@ class MinimalTomlParser {
           while (this.peek() === " " || this.peek() === "\t") this.pos++;
 
           if (this.peek() === "\r" || this.peek() === "\n") {
-            while (
-              this.peek() === " " ||
-              this.peek() === "\t" ||
-              this.peek() === "\r" ||
-              this.peek() === "\n"
-            ) {
-              this.pos++;
+            while (!this.eof()) {
+              const ws = this.peek();
+
+              if (ws === " " || ws === "\t" || ws === "\n") {
+                this.pos++;
+              } else if (ws === "\r") {
+                if (this.input[this.pos + 1] !== "\n")
+                  throw new TomlParseError("Bare carriage return in multiline basic string");
+                this.pos += 2;
+              } else {
+                break;
+              }
             }
 
             continue;
@@ -257,8 +262,13 @@ class MinimalTomlParser {
 
           this.pos = saved;
           out += this.parseEscape();
+        } else if (ch === "\r") {
+          if (this.peek() !== "\n")
+            throw new TomlParseError("Bare carriage return in multiline basic string");
+          this.pos++;
+          out += "\r\n";
         } else {
-          if (ch !== "\n" && ch !== "\r" && isForbiddenControlChar(ch))
+          if (ch !== "\n" && isForbiddenControlChar(ch))
             throw new TomlParseError("Control char in string");
           out += ch;
         }
@@ -309,7 +319,15 @@ class MinimalTomlParser {
 
         const ch = this.input[this.pos++] ?? "";
 
-        if (ch !== "\n" && ch !== "\r" && isForbiddenControlChar(ch))
+        if (ch === "\r") {
+          if (this.peek() !== "\n")
+            throw new TomlParseError("Bare carriage return in multiline literal string");
+          this.pos++;
+          out += "\r\n";
+          continue;
+        }
+
+        if (ch !== "\n" && isForbiddenControlChar(ch))
           throw new TomlParseError("Control char in literal string");
         out += ch;
       }

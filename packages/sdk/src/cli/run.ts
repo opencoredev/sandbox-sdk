@@ -268,6 +268,16 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
         continue;
       }
 
+      if (
+        eq >= 0 &&
+        (name === "json" ||
+          name === "configured" ||
+          name === "keep" ||
+          name === "help" ||
+          name === "version")
+      )
+        throw new UsageError(`Option --${name} does not accept a value.`);
+
       if (name === "secret")
         throw new UsageError(
           "Raw --secret is not supported because CLI arguments are visible to process lists and shell history. Pass --secret-env NAME instead.",
@@ -550,34 +560,39 @@ async function writeChunkWithBackpressure(
 ): Promise<boolean> {
   if (signal?.aborted) return false;
 
-  let outcome: boolean | void | Promise<boolean | void>;
+  let onAbort: (() => void) | undefined;
+  let aborted: Promise<"aborted"> | undefined;
 
-  try {
-    outcome = write(text);
-  } catch {
-    return false;
+  // Register the abort listener BEFORE invoking write() so a writer that triggers signal.abort()
+  // synchronously while returning a pending Promise still unblocks immediately.
+  if (signal) {
+    aborted = new Promise<"aborted">((resolve) => {
+      onAbort = () => resolve("aborted");
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
   }
 
-  if (!(outcome instanceof Promise)) return outcome !== false && !signal?.aborted;
+  try {
+    let outcome: boolean | void | Promise<boolean | void>;
 
-  if (!signal) {
     try {
-      const result = await outcome;
-
-      return result !== false;
+      outcome = write(text);
     } catch {
       return false;
     }
-  }
 
-  let onAbort: (() => void) | undefined;
+    if (!(outcome instanceof Promise)) return outcome !== false && !signal?.aborted;
 
-  const aborted = new Promise<"aborted">((resolve) => {
-    onAbort = () => resolve("aborted");
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
+    if (!signal || !aborted) {
+      try {
+        const result = await outcome;
 
-  try {
+        return result !== false;
+      } catch {
+        return false;
+      }
+    }
+
     const settled = await Promise.race([
       outcome.then(
         (result) => (result === false ? ("closed" as const) : ("ok" as const)),
@@ -588,7 +603,7 @@ async function writeChunkWithBackpressure(
 
     return settled === "ok" && !signal.aborted;
   } finally {
-    if (onAbort) signal.removeEventListener("abort", onAbort);
+    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
   }
 }
 
@@ -657,7 +672,9 @@ async function writeFinalJsonOutput(
 export async function runCli(argv: readonly string[], io: CliIo): Promise<number> {
   const redactor = new Redactor();
   const writeOut = (text: string) => writeChunkWithBackpressure(io.stdout, text, io.signal);
-  const writeErr = (text: string) => writeChunkWithBackpressure(io.stderr, text, undefined);
+
+  const writeErr = (text: string) =>
+    writeFinalJsonOutput(io.stderr, text, io.signal, Boolean(io.signal?.aborted));
 
   try {
     const args = parseArgs(argv);
@@ -1006,6 +1023,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
 
         const box = await connectSandbox(provider, sandboxId, {
           secrets: Object.keys(secrets).length ? secrets : undefined,
+          signal: io.signal,
         });
 
         let brokenPipe = false;
@@ -1119,6 +1137,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
         const box = existingId
           ? await connectSandbox(provider, existingId, {
               secrets: Object.keys(secrets).length ? secrets : undefined,
+              signal: io.signal,
             })
           : await createSandbox(provider, {
               key,
@@ -1129,6 +1148,11 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
         const linked = linkSignals(io.signal, io.outputClosed);
 
         try {
+          if (existingId || key) {
+            const safeId = scrubCredentials(redactor.text(redactHandleText(box, box.id)));
+            await writeErr(`Kept sandbox ${safeId}\n`);
+          }
+
           const server = createSandboxMcpServer(box, {
             root: args.values.root,
             allow,

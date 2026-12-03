@@ -50,7 +50,7 @@ export interface CreateOptions extends Omit<CreateInput, "labels"> {
 }
 
 /** Options for `connectSandbox`. */
-export interface ConnectOptions extends Pick<CreateOptions, "secrets" | "onEvent"> {
+export interface ConnectOptions extends Pick<CreateOptions, "secrets" | "onEvent" | "signal"> {
   /**
    * Read back the secrets recorded at creation so they stay in the environment and redacted. It costs one
    * command, run before the first `run`, `start`, `process`, `files`, or `terminal` call, never on connect.

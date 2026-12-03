@@ -50,12 +50,16 @@ describe("client-level onEvent lifecycle telemetry", () => {
     expect(fileOps).toEqual(["write", "append", "copy", "move", "chmod", "edit", "read"]);
 
     const runEvent = events.find((event) => event.type === "sandbox.run");
-    expect(runEvent).toBeDefined();
+
+    expect(runEvent).toMatchObject({
+      type: "sandbox.run",
+      outcome: "ok",
+      ok: true,
+      exitCode: 0,
+      sandboxId: box.id,
+    });
 
     if (runEvent?.type === "sandbox.run") {
-      expect(runEvent.outcome).toBe("ok");
-      expect(runEvent.ok).toBe(true);
-      expect(runEvent.exitCode).toBe(0);
       expect(runEvent.command).not.toContain(secret);
       expect(runEvent.command).toContain("[REDACTED]");
     }

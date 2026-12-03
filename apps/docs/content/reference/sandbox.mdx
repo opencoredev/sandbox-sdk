@@ -86,6 +86,7 @@ await box.destroy();
 Options:
 
 - `secrets?: Record<string, string>`: more values to redact.
+- `signal?: AbortSignal`: aborts `connectSandbox` before the provider connect call completes, throwing `aborted`.
 - `recoverSecrets?: boolean`: default `true`. Secrets set at creation stay in the environment and redacted, because the SDK reads their names back from the sandbox. That costs one command, run before the first `run`, `start`, `process`, `files`, or `terminal` call. `destroy`, `close`, `pause`, `resume`, `snapshot`, and `usage` never need it. If the command fails, that first call throws `provider` and the next call tries again. With `false`, the SDK skips it and no longer redacts the secrets set at creation.
 - `onEvent?: (event: SandboxEvent) => void`: client-level lifecycle observer. Whenever lazy secret recovery has not yet run (including `sandbox.connect` unless `recoverSecrets: false`, and `sandbox.create` when reattaching an existing keyed sandbox), provider-supplied identifiers (`sandboxId`, `key`, `snapshotId`, and file `path`) are omitted from that event so unrecovered secrets cannot leak; subsequent events include them after recovery finishes.
 

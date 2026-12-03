@@ -622,13 +622,23 @@ export function createToolRuntime(
     const view = logView(name, cursor);
     const proc = box.process(name);
 
-    while (view.end < cursor + pageBytes) {
+    let emptyPages = 0;
+
+    for (let pages = 0; pages < 16 && view.end < cursor + pageBytes; pages++) {
       const raw = await proc.logs({ after: view.after, maxBytes: 1_048_576 });
       view.filter.push({ stream: "stdout", text: raw.text });
       view.more = raw.truncated && raw.nextCursor !== view.after;
       view.after = raw.nextCursor;
 
       if (!view.more) break;
+
+      if (!raw.text) {
+        emptyPages++;
+
+        if (emptyPages >= 4) break;
+      } else {
+        emptyPages = 0;
+      }
     }
 
     if (!view.more && (proc.status === "exited" || proc.status === "failed")) view.filter.flush();

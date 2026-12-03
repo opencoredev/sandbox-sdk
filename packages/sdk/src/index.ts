@@ -167,18 +167,20 @@ function validate(provider: Provider, options: CreateOptions) {
 }
 
 /** Waits for a lookup, or rejects `aborted` as soon as `signal` fires. Only for calls that change nothing. */
-async function untilAborted<T>(work: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+async function untilAborted<T>(
+  work: Promise<T>,
+  signal: AbortSignal | undefined,
+  message = "Creation aborted. The signal was cancelled during the key lookup. Retry with a fresh signal.",
+): Promise<T> {
   if (!signal) return work;
   let abort = () => {};
 
   const cancellation = new Promise<never>((_, reject) => {
-    abort = () =>
-      reject(
-        new SandboxError(
-          "Creation aborted. The signal was cancelled during the key lookup. Retry with a fresh signal.",
-          { code: "aborted" },
-        ),
-      );
+    abort = () => {
+      void work.catch(() => {});
+      reject(new SandboxError(message, { code: "aborted" }));
+    };
+
     signal.addEventListener("abort", abort, { once: true });
 
     if (signal.aborted) abort();
@@ -388,7 +390,19 @@ export async function connectSandbox(
     async () => {
       try {
         validate(provider, options);
-        const info = await provider.connect(id);
+
+        if (options.signal?.aborted)
+          throw new SandboxError(
+            "Connect aborted. Signal was already aborted. Retry with a fresh signal.",
+            { code: "aborted" },
+          );
+
+        const info = await untilAborted(
+          provider.connect(id),
+          options.signal,
+          "Connect aborted. The signal was cancelled while connecting. Retry with a fresh signal.",
+        );
+
         const { makeHandle } = await import("./handle.js");
 
         // A sleeping sandbox's key can't be read on such a provider, so it may be keyed: disposal closes
