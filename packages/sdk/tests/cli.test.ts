@@ -249,15 +249,25 @@ describe("sandbox-sdk CLI", () => {
     expect(await provider.list({})).toHaveLength(0);
   });
 
-  test("built dist/cli.js executes end-to-end as a Node subprocess when built", () => {
-    const cliPath = resolve(import.meta.dirname, "../dist/cli.js");
+  function cliSubprocessSpec() {
+    const distPath = resolve(import.meta.dirname, "../dist/cli.js");
 
-    if (!existsSync(cliPath)) return;
+    if (existsSync(distPath)) return { command: "node", prefix: [distPath] };
 
-    const run = spawnSync("node", [cliPath, "run", "--provider", "memory", "echo cli-subprocess"], {
-      encoding: "utf8",
-      timeout: 30_000,
-    });
+    return { command: "bun", prefix: [resolve(import.meta.dirname, "../src/cli.ts")] };
+  }
+
+  test("CLI executes end-to-end as a subprocess (dist/cli.js via node or src/cli.ts via bun)", () => {
+    const cli = cliSubprocessSpec();
+
+    const run = spawnSync(
+      cli.command,
+      [...cli.prefix, "run", "--provider", "memory", "echo cli-subprocess"],
+      {
+        encoding: "utf8",
+        timeout: 30_000,
+      },
+    );
 
     expect(run.status).toBe(0);
     expect(run.stdout).toBe("cli-subprocess\n");
@@ -616,12 +626,10 @@ describe("sandbox-sdk CLI", () => {
     expect(rootHelp.getStdout()).toContain("Run / exec options:");
   });
 
-  test("built dist/cli.js mcp exits promptly on SIGTERM even while stdin stays open", async () => {
-    const cliPath = resolve(import.meta.dirname, "../dist/cli.js");
+  test("CLI mcp exits 130 on SIGTERM and exits cleanly when stdout closes while stdin stays open", async () => {
+    const cli = cliSubprocessSpec();
 
-    if (!existsSync(cliPath)) return;
-
-    const child = spawn("node", [cliPath, "mcp", "--provider", "memory"], {
+    const child = spawn(cli.command, [...cli.prefix, "mcp", "--provider", "memory"], {
       stdio: ["pipe", "pipe", "pipe"],
     });
 
@@ -665,10 +673,58 @@ describe("sandbox-sdk CLI", () => {
       });
     });
 
-    expect(exitCode).toBe(0);
+    expect(exitCode).toBe(130);
+
+    // Closing stdout while stdin stays open must also terminate the MCP server cleanly.
+    const stdoutCloseChild = spawn(cli.command, [...cli.prefix, "mcp", "--provider", "memory"], {
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    let readyOut = "";
+    stdoutCloseChild.stdout.setEncoding("utf8");
+    stdoutCloseChild.stdout.on("data", (chunk: string) => {
+      readyOut += chunk;
+    });
+
+    stdoutCloseChild.stdin.write(
+      `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "cli-test", version: "1.0.0" } } })}\n`,
+    );
+
+    await new Promise<void>((resolveReady, rejectReady) => {
+      const timer = setTimeout(() => rejectReady(new Error("MCP init timed out")), 5000);
+
+      const check = () => {
+        if (readyOut.includes("\n")) {
+          clearTimeout(timer);
+          resolveReady();
+        } else {
+          setTimeout(check, 20);
+        }
+      };
+
+      check();
+    });
+
+    // Close the reading end of stdout while keeping stdin open, then send a request so a write hits closed stdout.
+    stdoutCloseChild.stdout.destroy();
+    stdoutCloseChild.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" })}\n`);
+
+    const closedExitCode = await new Promise<number | null>((resolveExit, rejectExit) => {
+      const timer = setTimeout(() => {
+        stdoutCloseChild.kill("SIGKILL");
+        rejectExit(new Error("CLI MCP did not exit after stdout closed"));
+      }, 5000);
+
+      stdoutCloseChild.once("exit", (code) => {
+        clearTimeout(timer);
+        resolveExit(code);
+      });
+    });
+
+    expect(closedExitCode).toBe(0);
   });
 
-  test("scrubs plain-text list output, awaits run streaming backpressure with abort cleanup, and destroys sandbox when mcp server setup throws", async () => {
+  test("scrubs plain-text list output and list --json label keys", async () => {
     const base = memory();
     const secret = "cli_list_secret_9988";
 
@@ -680,7 +736,7 @@ describe("sandbox-sdk CLI", () => {
           provider: base.name,
           state: "running" as const,
           key: `Bearer ${secret}`,
-          labels: { ...filter },
+          labels: { ...filter, [`token=${secret}`]: `Bearer ${secret}` },
           createdAt: Date.now(),
         },
       ],
@@ -695,7 +751,33 @@ describe("sandbox-sdk CLI", () => {
     expect(listIo.getStdout()).not.toContain(secret);
     expect(listIo.getStdout()).toContain("[REDACTED]");
 
-    // Streaming run awaits async stdout backpressure and cleans up promptly on abort while blocked.
+    const listJsonIo = makeIo({
+      env: { E2B_API_KEY: secret },
+      providers: { memory: () => leakingListProvider },
+    });
+
+    expect(await runCli(["list", "--provider", "memory", "--json"], listJsonIo.io)).toBe(0);
+    expect(listJsonIo.getStdout()).not.toContain(secret);
+
+    const parsedList = z
+      .object({
+        provider: z.string(),
+        sandboxes: z.array(
+          z.object({
+            id: z.string(),
+            labels: z.record(z.string(), z.string()),
+          }),
+        ),
+      })
+      .parse(JSON.parse(listJsonIo.getStdout()));
+
+    expect(parsedList.sandboxes[0]?.labels["token=[REDACTED]"]).toBe("Bearer [REDACTED]");
+  });
+
+  test("run/exec interrupt exit 130, broken pipe exit 141, backpressure truncation exit 1, async non-streaming flush, and mcp cleanup", async () => {
+    const base = memory();
+
+    // Streaming run awaits async stdout backpressure and exits 130 with cleanup on abort while blocked.
     let writeStarted!: () => void;
 
     const writeHit = new Promise<void>((resolve) => {
@@ -739,10 +821,33 @@ describe("sandbox-sdk CLI", () => {
     ac.abort();
     const code = await pendingRun;
     releasePipe();
-    expect(code).toBe(124);
+    expect(code).toBe(130);
     expect(destroyCalls).toBe(1);
 
-    // Broken stdout pipe (writer returns false) aborts the running command and still destroys the sandbox.
+    // --json mode distinguishes aborted (130, aborted:true, timedOut:false) from timed out (124, timedOut:true, aborted:false).
+    const jsonAbort = new AbortController();
+
+    const jsonAbortIo = makeIo({
+      providers: { memory: () => trackedProvider },
+      signal: jsonAbort.signal,
+    });
+
+    const pendingJsonAbort = runCli(
+      ["run", "--provider", "memory", "--json", "sleep 5"],
+      jsonAbortIo.io,
+    );
+
+    setTimeout(() => jsonAbort.abort(), 30);
+    expect(await pendingJsonAbort).toBe(130);
+
+    const parsedAborted = z
+      .object({ result: z.object({ aborted: z.boolean(), timedOut: z.boolean() }) })
+      .parse(JSON.parse(jsonAbortIo.getStdout()));
+
+    expect(parsedAborted.result.aborted).toBe(true);
+    expect(parsedAborted.result.timedOut).toBe(false);
+
+    // Broken stdout pipe (writer returns false) aborts the running command, exits 141, and destroys the sandbox.
     const brokenPipeIo = makeIo({
       providers: { memory: () => trackedProvider },
       stdout: () => false,
@@ -750,8 +855,72 @@ describe("sandbox-sdk CLI", () => {
 
     expect(
       await runCli(["run", "--provider", "memory", "echo first && sleep 5"], brokenPipeIo.io),
-    ).toBe(124);
-    expect(destroyCalls).toBe(2);
+    ).toBe(141);
+    expect(destroyCalls).toBe(3);
+
+    // Slow stdout causing OutputBus queue eviction (>1 MiB) reports truncation on stderr and exits 1 (not silent 0).
+    const burstProvider = {
+      ...base,
+      exec: async (_id: string, opts: Parameters<typeof base.exec>[1]) => {
+        const line = `${"x".repeat(8192)}\n`;
+
+        for (let i = 0; i < 160; i++) {
+          opts.onChunk({ stream: "stdout", text: line });
+
+          if (i % 8 === 7) await new Promise((resolve) => setTimeout(resolve, 1));
+        }
+
+        return { exitCode: 0, timedOut: false };
+      },
+    };
+
+    let releaseBurst!: () => void;
+
+    const burstGate = new Promise<void>((resolve) => {
+      releaseBurst = resolve;
+    });
+
+    let firstChunkSeen = false;
+
+    const slowBurstIo = makeIo({
+      providers: { memory: () => burstProvider },
+      stdout: async () => {
+        if (!firstChunkSeen) {
+          firstChunkSeen = true;
+          setTimeout(() => releaseBurst(), 120);
+          await burstGate;
+        }
+      },
+    });
+
+    expect(await runCli(["run", "--provider", "memory", "burst"], slowBurstIo.io)).toBe(1);
+    expect(slowBurstIo.getStderr()).toContain("output stream truncated");
+
+    // Fast writer on the exact same >1 MiB burst receives all chunks and exits 0.
+    let fastChunks = 0;
+
+    const fastBurstIo = makeIo({
+      providers: { memory: () => burstProvider },
+      stdout: () => {
+        fastChunks++;
+      },
+    });
+
+    expect(await runCli(["run", "--provider", "memory", "burst"], fastBurstIo.io)).toBe(0);
+    expect(fastChunks).toBe(160);
+
+    // Non-streaming writes await async stdout promises before runCli resolves.
+    let versionFlushed = false;
+
+    const asyncVersionIo = makeIo({
+      stdout: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        versionFlushed = true;
+      },
+    });
+
+    expect(await runCli(["--version"], asyncVersionIo.io)).toBe(0);
+    expect(versionFlushed).toBe(true);
 
     // mcp destroys an ephemeral sandbox even when stdio setup throws synchronously.
     let mcpDestroyed = 0;

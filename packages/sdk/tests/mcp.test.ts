@@ -1820,19 +1820,44 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
 
     await using connected = await connectSandbox(stalledRecoveryProvider, created.id);
 
-    // Pre-aborted start() rejects immediately without awaiting stalled recovery or launching a process.
+    // Pre-aborted start() rejects immediately with code "aborted" AND withholds sandboxId while recovery is pending.
     const preAborted = new AbortController();
     preAborted.abort();
-    await expect(
-      connected.start("sleep 5", { name: "never-launched", signal: preAborted.signal }),
-    ).rejects.toMatchObject({ code: "aborted" });
+    let preAbortErr: unknown;
 
-    // Mid-recovery abort interrupts stalled recovery without launching a process.
+    try {
+      await connected.start("sleep 5", { name: "never-launched", signal: preAborted.signal });
+    } catch (error) {
+      preAbortErr = error;
+    }
+
+    expect(preAbortErr).toBeInstanceOf(SandboxError);
+
+    if (preAbortErr instanceof SandboxError) {
+      expect(preAbortErr.code).toBe("aborted");
+      expect(preAbortErr.sandboxId).toBeUndefined();
+    }
+
+    // Mid-recovery abort interrupts stalled recovery without launching a process or leaking sandboxId.
     const midAbort = new AbortController();
     const pending = connected.start("sleep 5", { name: "mid-abort", signal: midAbort.signal });
     await recoveryHit;
     midAbort.abort();
-    await expect(pending).rejects.toMatchObject({ code: "aborted" });
+    let midAbortErr: unknown;
+
+    try {
+      await pending;
+    } catch (error) {
+      midAbortErr = error;
+    }
+
+    expect(midAbortErr).toBeInstanceOf(SandboxError);
+
+    if (midAbortErr instanceof SandboxError) {
+      expect(midAbortErr.code).toBe("aborted");
+      expect(midAbortErr.sandboxId).toBeUndefined();
+    }
+
     releaseRecovery();
     expect(startCalls).toBe(0);
 
@@ -1863,5 +1888,132 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     expect(runningIncumbent.status).toBe("running");
     expect(runningIncumbent.ready).toBe(true);
     await runningIncumbent.stop();
+  });
+
+  test("late exit from a stopped native stream process does not clobber its running replacement", async () => {
+    const base = memory();
+
+    const hooks: {
+      resolveWait: (res: { exitCode: number | null; signal: string | null }) => void;
+    }[] = [];
+
+    const streamProvider: Provider = {
+      ...base,
+      processMode: "stream",
+      startProcess: async (_id, _opts) => {
+        let resolveWait!: (res: { exitCode: number | null; signal: string | null }) => void;
+
+        const waitPromise = new Promise<{ exitCode: number | null; signal: string | null }>(
+          (resolve) => {
+            resolveWait = resolve;
+          },
+        );
+
+        hooks.push({ resolveWait });
+
+        return {
+          pid: 100 + hooks.length,
+          wait: () => waitPromise,
+          stop: async () => {
+            // Simulate a slow stop whose wait() resolves AFTER a replacement launch has already started.
+          },
+        };
+      },
+    };
+
+    await using box = await createSandbox(streamProvider);
+    const first = await box.start("echo first", { name: "worker" });
+    expect(first.status).toBe("running");
+
+    await first.stop();
+    const replacement = await box.start("echo second", { name: "worker" });
+    expect(replacement.status).toBe("running");
+
+    // Now the first stopped hook finally delivers its late non-zero exit.
+    hooks[0]?.resolveWait({ exitCode: 137, signal: "SIGKILL" });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    expect(replacement.status).toBe("running");
+    const list = await box.processes();
+    expect(list.find((p) => p.name === "worker")?.status).toBe("running");
+
+    hooks[1]?.resolveWait({ exitCode: 0, signal: null });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(replacement.status).toBe("exited");
+  });
+
+  test("serveMcpStdio treats write() returning false as output closure and aborts active requests while stdin stays open", async () => {
+    await using box = await createSandbox(memory());
+    const server = createSandboxMcpServer(box);
+
+    let activeAborted = false;
+    const rawHandle = server.handle.bind(server);
+
+    const wrappedServer: typeof server = {
+      handle: async (msg, ctx) => {
+        if (
+          !Array.isArray(msg) &&
+          msg !== null &&
+          isJsonObject(msg) &&
+          msg.method === "tools/call"
+        ) {
+          return new Promise((resolve) => {
+            ctx?.signal?.addEventListener(
+              "abort",
+              () => {
+                activeAborted = true;
+                resolve(undefined);
+              },
+              { once: true },
+            );
+          });
+        }
+
+        return rawHandle(msg, ctx);
+      },
+    };
+
+    const chunks = [
+      `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "1" } } })}\n`,
+      `${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "run", arguments: { command: "sleep 10" } } })}\n`,
+      `${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "ping" })}\n`,
+    ];
+
+    let idx = 0;
+
+    const openStdin: AsyncIterable<string> = {
+      [Symbol.asyncIterator]() {
+        return {
+          next() {
+            if (idx < chunks.length) {
+              const value = chunks[idx++] ?? "";
+
+              return Promise.resolve({ done: false, value });
+            }
+
+            // Keep stdin open indefinitely.
+            return new Promise(() => {});
+          },
+          return() {
+            return Promise.resolve({ done: true, value: undefined });
+          },
+        };
+      },
+    };
+
+    let writes = 0;
+
+    await serveMcpStdio(wrappedServer, {
+      input: openStdin,
+      write: () => {
+        writes++;
+
+        // First write (initialize) succeeds; second write (ping) reports closed output.
+        return writes < 2;
+      },
+    });
+
+    expect(writes).toBe(2);
+    expect(activeAborted).toBe(true);
   });
 });

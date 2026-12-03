@@ -58,6 +58,8 @@ function sh(command: string, args: string[], options: { cwd: string; timeoutMs: 
 
   return {
     ok: result.status === 0,
+    stdout: result.stdout ?? "",
+    stderr: result.stderr ?? "",
     output: `${result.stdout ?? ""}${result.stderr ?? ""}`,
     timedOut: result.error !== undefined,
   };
@@ -74,6 +76,17 @@ function must(command: string, args: string[], options: { cwd: string; timeoutMs
   return result.output;
 }
 
+function mustStdout(command: string, args: string[], options: { cwd: string; timeoutMs: number }) {
+  const result = sh(command, args, options);
+
+  if (!result.ok) {
+    console.error(result.output);
+    throw new Error(`${command} ${args.join(" ")} failed${result.timedOut ? " (timed out)" : ""}`);
+  }
+
+  return result.stdout;
+}
+
 function check(label: string, ok: boolean, detail = "") {
   console.log(`${ok ? "PASS" : "FAIL"} ${label}${detail ? `: ${detail}` : ""}`);
 
@@ -86,7 +99,7 @@ if (process.env.SKIP_BUILD !== "1")
 
 // Step 1 already built, and the prepack build would print into the JSON output.
 const packed: unknown = JSON.parse(
-  must("npm", ["pack", "--json", "--ignore-scripts", "--pack-destination", workDir], {
+  mustStdout("npm", ["pack", "--json", "--ignore-scripts", "--pack-destination", workDir], {
     cwd: sdkDir,
     timeoutMs: 120_000,
   }),

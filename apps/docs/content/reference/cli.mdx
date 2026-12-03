@@ -77,34 +77,42 @@ sandbox-sdk exec --provider e2b sbx_12345 "ls -la"
 
 ## Options by command
 
-| Option                        | Commands                                     | Default / behavior                                                                                                                                   |
-| ----------------------------- | -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--provider <name>`           | `doctor`, `run`, `exec`, `list`, `mcp`       | Provider name; falls back to `SANDBOX_PROVIDER` for `run`, `exec`, `list`, and `mcp` (`doctor` inspects all providers unless `--provider` is passed) |
-| `--json`                      | `doctor`, `providers`, `run`, `exec`, `list` | Print redacted machine-readable JSON                                                                                                                 |
-| `--configured`                | `providers`                                  | Show only providers whose credentials are configured                                                                                                 |
-| `--label KEY=VALUE`           | `list`                                       | Filter sandboxes by label (repeatable)                                                                                                               |
-| `--key <key>`                 | `run`, `mcp`                                 | Get-or-create keyed sandbox (leaves sandbox running on exit)                                                                                         |
-| `--keep`                      | `run`                                        | Call `close()` instead of `destroy()` on exit                                                                                                        |
-| `--network all\|none`         | `run`                                        | Sandbox network policy (`all` by default)                                                                                                            |
-| `--size small\|medium\|large` | `run`                                        | Machine size preset                                                                                                                                  |
-| `--cwd <dir>`                 | `run`, `exec`                                | Working directory inside the sandbox (`/workspace` by default)                                                                                       |
-| `--env KEY=VALUE`             | `run`, `exec`                                | Environment variable passed to the sandbox or command (repeatable)                                                                                   |
-| `--timeout-ms <ms>`           | `run`, `exec`, `mcp`                         | Positive integer command timeout in milliseconds                                                                                                     |
-| `--secret-env NAME`           | `run`, `exec`, `mcp`                         | Read secret from host env `NAME` and redact everywhere (repeatable; raw `--secret` is rejected)                                                      |
-| `--id <sandbox-id>`           | `mcp`                                        | Attach to an existing sandbox instead of creating one (mutually exclusive with `--key`)                                                              |
-| `--root <dir>`                | `mcp`                                        | Root directory for file tools (`/workspace` by default)                                                                                              |
-| `--allow <t1,t2>`             | `mcp`                                        | Comma-separated allowlist of MCP tool names                                                                                                          |
-| `--deny <t1,t2>`              | `mcp`                                        | Comma-separated denylist of MCP tool names                                                                                                           |
-| `-v, --version`               | global                                       | Print the package version                                                                                                                            |
-| `-h, --help`                  | global or per command                        | Print top-level or command-specific help                                                                                                             |
+### Global and discovery
+
+- `--provider <name>` (`doctor`, `run`, `exec`, `list`, `mcp`): provider name; falls back to `SANDBOX_PROVIDER` for `run`, `exec`, `list`, and `mcp` (`doctor` checks all providers when omitted).
+- `--json` (`doctor`, `providers`, `run`, `exec`, `list`): print redacted machine-readable JSON (`run` and `exec` include `timedOut` and `aborted` booleans).
+- `--configured` (`providers`): show only providers whose credentials are configured.
+- `--label KEY=VALUE` (`list`): filter sandboxes by label (repeatable).
+- `-v`, `--version` (global): print the package version.
+- `-h`, `--help` (global or per command): print top-level or command-specific help.
+
+### Execution (`run` and `exec`)
+
+- `--key <key>` (`run`, `mcp`): get-or-create a keyed sandbox and leave it running on exit.
+- `--keep` (`run`): call `close()` instead of `destroy()` on exit.
+- `--network all|none` (`run`): sandbox network policy (`all` by default).
+- `--size small|medium|large` (`run`): machine size preset.
+- `--cwd <dir>` (`run`, `exec`): working directory inside the sandbox (`/workspace` by default).
+- `--env KEY=VALUE` (`run`, `exec`): environment variable passed to the sandbox or command (repeatable).
+- `--timeout-ms <ms>` (`run`, `exec`, `mcp`): positive integer timeout in milliseconds (`mcp`: default timeout for the `run` tool).
+- `--secret-env NAME` (`run`, `exec`, `mcp`): read a secret from host env `NAME` and redact it across stdout, stderr, JSON, and errors (repeatable; raw `--secret` is rejected).
+
+### MCP server (`mcp`)
+
+- `--id <sandbox-id>` (`mcp`): attach to an existing sandbox instead of creating one (mutually exclusive with `--key`).
+- `--root <dir>` (`mcp`): root directory for file tools (`/workspace` by default).
+- `--allow <t1,t2>` (`mcp`): comma-separated allowlist of MCP tool names.
+- `--deny <t1,t2>` (`mcp`): comma-separated denylist of MCP tool names.
 
 ## Exit codes
 
-| Exit code | Meaning                                                                                     |
-| --------- | ------------------------------------------------------------------------------------------- |
-| `0`       | Command succeeded                                                                           |
-| `1`–`255` | Sandbox command exited non-zero (for `run`/`exec`), or an SDK/provider error occurred (`1`) |
-| `124`     | Sandbox command timed out or was aborted                                                    |
-| `2`       | Invalid CLI usage, unknown flag/command, or missing required credentials / `--secret-env`   |
+| Exit code | Meaning                                                                                                                                                                                  |
+| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `0`       | Command succeeded                                                                                                                                                                        |
+| `1`–`255` | Non-zero sandbox command exit (`run`/`exec`), SDK/provider error (`1`), output backpressure truncation (`1`), or failed `doctor` check (`1`, e.g. old runtime or `--provider` not ready) |
+| `124`     | Sandbox command timed out                                                                                                                                                                |
+| `130`     | Interrupted (`SIGINT` / `SIGTERM`) after sandbox cleanup                                                                                                                                 |
+| `141`     | Output pipe closed while streaming (`run`/`exec`)                                                                                                                                        |
+| `2`       | Invalid CLI usage, unknown flag/command, or missing required credentials / `--secret-env` for `run`, `exec`, `list`, or `mcp`                                                            |
 
 Next: [MCP integration](/integrations/mcp) or [Sandbox API](/reference/sandbox).

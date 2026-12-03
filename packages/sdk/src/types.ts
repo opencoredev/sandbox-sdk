@@ -43,7 +43,7 @@ export interface CreateOptions extends Omit<CreateInput, "labels"> {
   trackChanges?: boolean;
   /**
    * Optional lifecycle observer. Receives redacted {@link SandboxEvent} records for create,
-   * commands, files, background processes, previews, pause/resume, snapshots, close, and destroy.
+   * commands, files, process starts, previews, pause/resume, snapshots, close, and destroy.
    * Exceptions or rejected promises from the callback are ignored.
    */
   onEvent?: SandboxEventListener;

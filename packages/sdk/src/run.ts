@@ -202,6 +202,7 @@ export class OutputBus {
   private listeners = new Set<(chunk?: OutputChunk) => void>();
   private ended = false;
   private failure: SandboxError | undefined;
+  droppedBytes = 0;
   emit(chunk: OutputChunk) {
     for (const listener of this.listeners) listener(chunk);
   }
@@ -241,18 +242,23 @@ export class OutputBus {
         let text = chunk.text;
 
         if (Buffer.byteLength(text) > 1_048_576) {
+          const rawBytes = Buffer.byteLength(text);
           const tail = Buffer.from(text).subarray(-1_048_576);
           let start = 0;
 
           while (start < tail.length && ((tail[start] ?? 0) & 0xc0) === 0x80) start++;
           text = tail.subarray(start).toString();
+          this.droppedBytes += Math.max(0, rawBytes - Buffer.byteLength(text));
         }
 
         queue.push({ ...chunk, text });
         bytes += Buffer.byteLength(text);
 
-        while (bytes > 1_048_576 && queue.length - head > 1)
-          bytes -= Buffer.byteLength(dequeue()?.text ?? "");
+        while (bytes > 1_048_576 && queue.length - head > 1) {
+          const evicted = Buffer.byteLength(dequeue()?.text ?? "");
+          bytes -= evicted;
+          this.droppedBytes += evicted;
+        }
       }
 
       wake();
@@ -292,6 +298,13 @@ export interface RunObservation {
   readonly durationMs: number;
   readonly result?: RunResult;
   readonly error?: SandboxError;
+}
+
+const runBuses = new WeakMap<RunHandle, OutputBus>();
+
+/** @internal Bytes evicted from a slow live-stream subscriber queue on this run handle. */
+export function streamDroppedBytes(handle: RunHandle): number {
+  return runBuses.get(handle)?.droppedBytes ?? 0;
 }
 
 /** `guard` runs before each command: it throws when the handle is closed and waits for secret recovery. baseEnv is read per command. */
@@ -412,7 +425,8 @@ export function makeRun(
               stderr.truncated ||
               output.truncated ||
               filter.truncated ||
-              interleaved.truncated,
+              interleaved.truncated ||
+              bus.droppedBytes > 0,
             timedOut,
             cwd: redactor.text(cwd),
             command: redactor.text(command),
@@ -509,6 +523,8 @@ export function makeRun(
         return handle;
       },
     };
+
+    runBuses.set(handle, bus);
 
     return handle;
   };

@@ -5,6 +5,7 @@ import { connectSandbox, createSandbox, listSandboxes, SandboxError } from "../i
 import { Redactor, scrubCredentials } from "../errors.js";
 import { createSandboxMcpServer, serveMcpStdio } from "../mcp.js";
 import type { Provider } from "../provider.js";
+import { streamDroppedBytes } from "../run.js";
 import { isJsonObject, type JsonObject, type JsonValue } from "../shared/json.js";
 import { isString } from "../shared/narrow.js";
 import { quote } from "../shared/shell.js";
@@ -29,6 +30,8 @@ export interface CliIo {
   stdout(text: string): boolean | void | Promise<boolean | void>;
   stderr(text: string): boolean | void | Promise<boolean | void>;
   readonly signal?: AbortSignal;
+  /** Optional signal fired when the host stdout stream closes or errors (e.g. broken pipe). */
+  readonly outputClosed?: AbortSignal;
   /** Test hook: override provider resolution by name. */
   readonly providers?: Readonly<Record<string, () => Promise<Provider> | Provider>>;
   /** Test hook: override optional peer resolution check. */
@@ -514,6 +517,32 @@ function formatRedactedJson(payload: JsonValue, scrub: (text: string) => string)
   return `${JSON.stringify(scrubJsonValue(payload, scrub), null, 2)}\n`;
 }
 
+/** Scrub both keys and values of a provider-supplied string record (such as sandbox labels). */
+function scrubStringRecord(
+  record: Readonly<Record<string, string>>,
+  scrub: (text: string) => string,
+): JsonObject {
+  const out: JsonObject = {};
+
+  for (const [rawKey, rawValue] of Object.entries(record)) {
+    const safeKey = scrub(rawKey);
+    const safeValue = scrub(rawValue);
+    let key = safeKey;
+    let suffix = 2;
+
+    while (Object.hasOwn(out, key)) key = `${safeKey}#${suffix++}`;
+
+    Object.defineProperty(out, key, {
+      value: safeValue,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+  }
+
+  return out;
+}
+
 /** Run the `sandbox-sdk` CLI with injected I/O. Returns exit code (0 ok, 1/exitCode failure, 2 usage). */
 async function writeChunkWithBackpressure(
   write: (text: string) => boolean | void | Promise<boolean | void>,
@@ -564,34 +593,54 @@ async function writeChunkWithBackpressure(
   }
 }
 
-function linkRunSignal(signal: AbortSignal | undefined) {
+function linkSignals(
+  signal: AbortSignal | undefined,
+  secondary?: AbortSignal,
+  onSecondary?: () => void,
+) {
   const controller = new AbortController();
+  const cleanups: (() => void)[] = [];
 
-  if (!signal) return { controller, dispose: () => {} };
+  const attach = (source: AbortSignal | undefined, hook?: () => void) => {
+    if (!source) return;
 
-  if (signal.aborted) {
-    controller.abort();
+    if (source.aborted) {
+      hook?.();
+      controller.abort();
 
-    return { controller, dispose: () => {} };
-  }
+      return;
+    }
 
-  const onAbort = () => controller.abort();
-  signal.addEventListener("abort", onAbort, { once: true });
+    const onAbort = () => {
+      hook?.();
+      controller.abort();
+    };
+
+    source.addEventListener("abort", onAbort, { once: true });
+    cleanups.push(() => source.removeEventListener("abort", onAbort));
+  };
+
+  attach(signal);
+  attach(secondary, onSecondary);
 
   return {
     controller,
-    dispose: () => signal.removeEventListener("abort", onAbort),
+    dispose: () => {
+      for (const cleanup of cleanups) cleanup();
+    },
   };
 }
 
 export async function runCli(argv: readonly string[], io: CliIo): Promise<number> {
   const redactor = new Redactor();
+  const writeOut = (text: string) => writeChunkWithBackpressure(io.stdout, text, io.signal);
+  const writeErr = (text: string) => writeChunkWithBackpressure(io.stderr, text, undefined);
 
   try {
     const args = parseArgs(argv);
 
     if (args.flags.version) {
-      io.stdout(
+      await writeOut(
         args.flags.json ? `${JSON.stringify({ version: sdkVersion })}\n` : `${sdkVersion}\n`,
       );
 
@@ -599,7 +648,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
     }
 
     if (args.flags.help || args.command === undefined) {
-      io.stdout(args.command ? COMMAND_HELP[args.command] : HELP);
+      await writeOut(args.command ? COMMAND_HELP[args.command] : HELP);
 
       return 0;
     }
@@ -615,7 +664,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
         const filtered = args.flags.configured ? rows.filter((row) => row.configured) : rows;
 
         if (args.flags.json) {
-          io.stdout(`${JSON.stringify({ providers: filtered }, null, 2)}\n`);
+          await writeOut(`${JSON.stringify({ providers: filtered }, null, 2)}\n`);
 
           return 0;
         }
@@ -632,7 +681,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
           ),
         ];
 
-        io.stdout(`${lines.join("\n")}\n`);
+        await writeOut(`${lines.join("\n")}\n`);
 
         return 0;
       }
@@ -678,7 +727,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
         };
 
         if (args.flags.json) {
-          io.stdout(`${JSON.stringify(report, null, 2)}\n`);
+          await writeOut(`${JSON.stringify(report, null, 2)}\n`);
 
           return runtime.ok && (targetName ? readyCount > 0 : true) ? 0 : 1;
         }
@@ -718,7 +767,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
           "Note: memory and agentos run in-process, so separate CLI invocations cannot reattach to their sandboxes.",
         );
 
-        io.stdout(`${lines.join("\n")}\n`);
+        await writeOut(`${lines.join("\n")}\n`);
 
         return runtime.ok && (targetName ? readyCount > 0 : true) ? 0 : 1;
       }
@@ -744,19 +793,19 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
 
               if (box.key !== undefined) entry.key = box.key;
 
-              if (box.labels !== undefined) entry.labels = box.labels;
+              if (box.labels !== undefined) entry.labels = scrubStringRecord(box.labels, scrubHost);
 
               return entry;
             }),
           };
 
-          io.stdout(formatRedactedJson(payload, scrubHost));
+          await writeOut(formatRedactedJson(payload, scrubHost));
 
           return 0;
         }
 
         if (boxes.length === 0) {
-          io.stdout(`No sandboxes on ${scrubHost(provider.name)}.\n`);
+          await writeOut(`No sandboxes on ${scrubHost(provider.name)}.\n`);
 
           return 0;
         }
@@ -777,7 +826,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
           ),
         ];
 
-        io.stdout(`${lines.join("\n")}\n`);
+        await writeOut(`${lines.join("\n")}\n`);
 
         return 0;
       }
@@ -812,7 +861,11 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
           signal: io.signal,
         });
 
-        const linked = linkRunSignal(io.signal);
+        let brokenPipe = false;
+
+        const linked = linkSignals(io.signal, io.outputClosed, () => {
+          brokenPipe = true;
+        });
 
         try {
           const handle = box.run(command, {
@@ -832,6 +885,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
               );
 
               if (!keptGoing) {
+                if (!io.signal?.aborted) brokenPipe = true;
                 linked.controller.abort();
                 break;
               }
@@ -839,6 +893,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
           }
 
           const result = await handle;
+          const abortedBySignal = Boolean(io.signal?.aborted);
 
           if (args.flags.json) {
             const scrubWithHandle = (text: string) =>
@@ -857,7 +912,8 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
                 output: result.output,
                 durationMs: result.durationMs,
                 truncated: result.truncated,
-                timedOut: result.timedOut,
+                timedOut: result.timedOut && !abortedBySignal,
+                aborted: abortedBySignal,
                 cwd: result.cwd,
                 command: result.command,
               },
@@ -865,7 +921,27 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
 
             if (box.key !== undefined) payload.key = box.key;
 
-            io.stdout(formatRedactedJson(payload, scrubWithHandle));
+            await writeChunkWithBackpressure(
+              io.stdout,
+              formatRedactedJson(payload, scrubWithHandle),
+              undefined,
+            );
+          }
+
+          if (abortedBySignal) return 130;
+
+          if (brokenPipe) return 141;
+
+          if (!args.flags.json) {
+            const dropped = streamDroppedBytes(handle);
+
+            if (dropped > 0) {
+              await writeErr(
+                `Error: output stream truncated (${dropped} bytes dropped under output backpressure).\n`,
+              );
+
+              return 1;
+            }
           }
 
           if (result.ok) return 0;
@@ -897,7 +973,11 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
           secrets: Object.keys(secrets).length ? secrets : undefined,
         });
 
-        const linked = linkRunSignal(io.signal);
+        let brokenPipe = false;
+
+        const linked = linkSignals(io.signal, io.outputClosed, () => {
+          brokenPipe = true;
+        });
 
         try {
           const handle = box.run(command, {
@@ -918,6 +998,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
               );
 
               if (!keptGoing) {
+                if (!io.signal?.aborted) brokenPipe = true;
                 linked.controller.abort();
                 break;
               }
@@ -925,6 +1006,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
           }
 
           const result = await handle;
+          const abortedBySignal = Boolean(io.signal?.aborted);
 
           if (args.flags.json) {
             const scrubWithHandle = (text: string) =>
@@ -941,13 +1023,34 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
                 output: result.output,
                 durationMs: result.durationMs,
                 truncated: result.truncated,
-                timedOut: result.timedOut,
+                timedOut: result.timedOut && !abortedBySignal,
+                aborted: abortedBySignal,
                 cwd: result.cwd,
                 command: result.command,
               },
             };
 
-            io.stdout(formatRedactedJson(payload, scrubWithHandle));
+            await writeChunkWithBackpressure(
+              io.stdout,
+              formatRedactedJson(payload, scrubWithHandle),
+              undefined,
+            );
+          }
+
+          if (abortedBySignal) return 130;
+
+          if (brokenPipe) return 141;
+
+          if (!args.flags.json) {
+            const dropped = streamDroppedBytes(handle);
+
+            if (dropped > 0) {
+              await writeErr(
+                `Error: output stream truncated (${dropped} bytes dropped under output backpressure).\n`,
+              );
+
+              return 1;
+            }
           }
 
           if (result.ok) return 0;
@@ -984,6 +1087,8 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
               signal: io.signal,
             });
 
+        const linked = linkSignals(io.signal, io.outputClosed);
+
         try {
           const server = createSandboxMcpServer(box, {
             root: args.values.root,
@@ -995,11 +1100,13 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
           await serveMcpStdio(server, {
             input: io.stdin ?? process.stdin,
             write: (line) => io.stdout(line),
-            signal: io.signal,
+            signal: linked.controller.signal,
           });
 
-          return 0;
+          return io.signal?.aborted ? 130 : 0;
         } finally {
+          linked.dispose();
+
           if (existingId || key) await box.close();
           else await box.destroy();
         }
@@ -1013,7 +1120,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
     }
   } catch (error) {
     if (error instanceof UsageError) {
-      io.stderr(`${scrubCredentials(redactor.text(error.message))}\n`);
+      await writeErr(`${scrubCredentials(redactor.text(error.message))}\n`);
 
       return 2;
     }
@@ -1021,13 +1128,13 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
     if (error instanceof SandboxError) {
       const safeMsg = scrubCredentials(redactor.text(error.message));
       const safeHint = scrubCredentials(redactor.text(error.hint));
-      io.stderr(`Error [${error.code}]: ${safeMsg}\nHint: ${safeHint}\n`);
+      await writeErr(`Error [${error.code}]: ${safeMsg}\nHint: ${safeHint}\n`);
 
-      return 1;
+      return error.code === "aborted" && io.signal?.aborted ? 130 : 1;
     }
 
     const message = error instanceof Error ? error.message : String(error);
-    io.stderr(`Error: ${scrubCredentials(redactor.text(message))}\n`);
+    await writeErr(`Error: ${scrubCredentials(redactor.text(message))}\n`);
 
     return 1;
   }

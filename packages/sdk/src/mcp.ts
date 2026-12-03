@@ -414,23 +414,34 @@ interface QueuedWork {
   readonly settle: (response: McpResponse | undefined) => Promise<void> | void;
 }
 
-async function writeStdoutWithBackpressure(line: string): Promise<void> {
-  if (process.stdout.destroyed || process.stdout.writableEnded) return;
+async function writeStdoutWithBackpressure(line: string): Promise<boolean> {
+  if (process.stdout.destroyed || process.stdout.writableEnded) return false;
 
   if (!process.stdout.write(line)) {
-    await new Promise<void>((resolve) => {
-      const done = () => {
-        process.stdout.removeListener("drain", done);
-        process.stdout.removeListener("error", done);
-        process.stdout.removeListener("close", done);
-        resolve();
+    return new Promise<boolean>((resolve) => {
+      const cleanup = () => {
+        process.stdout.removeListener("drain", onDrain);
+        process.stdout.removeListener("error", onClosed);
+        process.stdout.removeListener("close", onClosed);
       };
 
-      process.stdout.once("drain", done);
-      process.stdout.once("error", done);
-      process.stdout.once("close", done);
+      const onDrain = () => {
+        cleanup();
+        resolve(true);
+      };
+
+      const onClosed = () => {
+        cleanup();
+        resolve(false);
+      };
+
+      process.stdout.once("drain", onDrain);
+      process.stdout.once("error", onClosed);
+      process.stdout.once("close", onClosed);
     });
   }
+
+  return true;
 }
 
 function releaseInputStream(value: AsyncIterable<Uint8Array | string>): void {
@@ -486,7 +497,24 @@ export async function serveMcpStdio(
   const maxQueued = positiveIntOption(options.maxQueued, 256, 0, "maxQueued");
   const maxPendingWrites = maxInFlight + maxQueued;
   const maxInFlightWrites = maxPendingWrites + 16;
-  const signal = options.signal;
+  const externalSignal = options.signal;
+  const stopController = new AbortController();
+  const signal = stopController.signal;
+
+  const onExternalAbort = () => stopController.abort();
+
+  if (externalSignal?.aborted) stopController.abort();
+  else externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
+
+  const onStdoutClosed = () => stopController.abort();
+
+  if (!options.write) {
+    if (process.stdout.destroyed || process.stdout.writableEnded) stopController.abort();
+    else {
+      process.stdout.once("close", onStdoutClosed);
+      process.stdout.once("error", onStdoutClosed);
+    }
+  }
 
   const decoder = new TextDecoder();
   // Map each active request ID to a Set of controllers so ID collisions never erase a live request.
@@ -539,17 +567,22 @@ export async function serveMcpStdio(
   };
 
   const send = (message: JsonValue): Promise<void> => {
-    if (signal?.aborted) return Promise.resolve();
+    if (signal.aborted) return Promise.resolve();
 
     const serialized = `${JSON.stringify(message)}\n`;
     pendingWrites++;
 
     const next = writeChain
       .then(async () => {
-        if (signal?.aborted) return;
-        await Promise.resolve(write(serialized));
+        if (signal.aborted) return;
+
+        const outcome = await Promise.resolve(write(serialized));
+
+        if (outcome === false) stopController.abort();
       })
-      .catch(() => {})
+      .catch(() => {
+        stopController.abort();
+      })
       .finally(() => {
         pendingWrites = Math.max(0, pendingWrites - 1);
         notifyWriteWaiters();
@@ -1148,14 +1181,20 @@ export async function serveMcpStdio(
     while (writeWaiters.length > 0) writeWaiters.shift()?.resolve();
   };
 
-  if (signal?.aborted) {
+  if (signal.aborted) {
     abortAll();
+    externalSignal?.removeEventListener("abort", onExternalAbort);
+
+    if (!options.write) {
+      process.stdout.removeListener("close", onStdoutClosed);
+      process.stdout.removeListener("error", onStdoutClosed);
+    }
 
     return;
   }
 
   const onSignalAbort = () => abortAll();
-  signal?.addEventListener("abort", onSignalAbort, { once: true });
+  signal.addEventListener("abort", onSignalAbort, { once: true });
 
   try {
     while (!signal?.aborted) {
@@ -1285,6 +1324,13 @@ export async function serveMcpStdio(
 
     const drainAll = async () => {
       while (inFlight.size > 0 || queue.length > 0) {
+        if (inFlight.size === 0) {
+          if (signal.aborted) break;
+          pump();
+
+          if (inFlight.size === 0) break;
+        }
+
         await Promise.all(inFlight);
       }
 
@@ -1298,16 +1344,20 @@ export async function serveMcpStdio(
       });
 
     // Race drain against abort whether abort occurred before, during, or after stdin EOF.
-    if (signal?.aborted) {
+    if (signal.aborted) {
       await Promise.race([drainAll(), waitGrace()]);
-    } else if (signal) {
+    } else {
       const raced = await raceAbort(drainAll(), signal);
 
       if (raced === "aborted") await Promise.race([drainAll(), waitGrace()]);
-    } else {
-      await drainAll();
     }
 
-    signal?.removeEventListener("abort", onSignalAbort);
+    signal.removeEventListener("abort", onSignalAbort);
+    externalSignal?.removeEventListener("abort", onExternalAbort);
+
+    if (!options.write) {
+      process.stdout.removeListener("close", onStdoutClosed);
+      process.stdout.removeListener("error", onStdoutClosed);
+    }
   }
 }

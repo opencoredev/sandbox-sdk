@@ -163,6 +163,26 @@ export function makeProcesses(
   const handles = new Map<string, ProcessHandle>();
   const activeGeneration = new Map<string, number>();
   let nextGeneration = 0;
+  const streamOpQueues = new Map<string, Promise<void>>();
+
+  const withStreamLock = <T>(name: string, fn: () => Promise<T>): Promise<T> => {
+    const prev = streamOpQueues.get(name) ?? Promise.resolve();
+    const next = prev.then(fn, fn);
+
+    const tail = next.then(
+      () => {},
+      () => {},
+    );
+
+    streamOpQueues.set(name, tail);
+
+    void tail.finally(() => {
+      if (streamOpQueues.get(name) === tail) streamOpQueues.delete(name);
+    });
+
+    return next;
+  };
+
   // Stream providers run commands without a guest shell, so the core keeps their records with file calls.
   const streams = provider.processMode === "stream";
 
@@ -609,7 +629,11 @@ export function makeProcesses(
 
           const hook = native.get(name);
 
-          if (hook) await hook.stop({ graceMs: options.graceMs ?? 1000 });
+          if (hook) {
+            if (native.get(name) === hook) native.delete(name);
+            activeGeneration.set(name, ++nextGeneration);
+            await hook.stop({ graceMs: options.graceMs ?? 1000 });
+          }
           // pid 0: no launcher recorded a process, so there is no group to signal.
           else if (current.pid > 0) {
             await exec(`kill -TERM -${current.pid} 2>/dev/null || true`);
@@ -617,7 +641,9 @@ export function makeProcesses(
             await exec(`kill -KILL -${current.pid} 2>/dev/null || true`);
           }
 
-          if (!(await files.exists(`${dir}/exit`))) await files.write(`${dir}/exit`, "143");
+          await withStreamLock(name, async () => {
+            if (!(await files.exists(`${dir}/exit`))) await files.write(`${dir}/exit`, "143");
+          });
           await provider.files
             .remove(id, `${dir}/redact.sed`, { recursive: false })
             .catch(() => {});
@@ -906,23 +932,31 @@ export function makeProcesses(
           controller?.ready(false);
 
           try {
-            await files.write(`${dir}/spec.json`, spec);
-            await files.write(`${dir}/restart.json`, restart, { mode: 0o600 });
+            await withStreamLock(options.name, async () => {
+              await files.write(`${dir}/spec.json`, spec);
+              await files.write(`${dir}/restart.json`, restart, { mode: 0o600 });
 
-            const priorBase = (await files.exists(`${dir}/base`))
-              ? Number(await files.read(`${dir}/base`)) + (await files.stat(`${dir}/out.log`)).size
-              : 0;
+              const priorBase = (await files.exists(`${dir}/base`))
+                ? Number(await files.read(`${dir}/base`)) +
+                  (await files.stat(`${dir}/out.log`)).size
+                : 0;
 
-            await files.write(`${dir}/out.log`, "");
-            await files.write(`${dir}/base`, String(priorBase));
+              await files.write(`${dir}/out.log`, "");
+              await files.write(`${dir}/base`, String(priorBase));
 
-            if (await files.exists(`${dir}/exit`)) await files.remove(`${dir}/exit`);
+              if (await files.exists(`${dir}/exit`)) await files.remove(`${dir}/exit`);
+            });
           } catch (error) {
-            controller?.state("failed");
-            controller?.ready(false);
-            await provider.files
-              .remove(id, `${dir}/spec.json`, { recursive: false })
-              .catch(() => {});
+            if (ownsController()) {
+              controller?.state("failed");
+              controller?.ready(false);
+            }
+
+            if (await isStillOwned()) {
+              await provider.files
+                .remove(id, `${dir}/spec.json`, { recursive: false })
+                .catch(() => {});
+            }
 
             if (startSignal?.aborted)
               throw new SandboxError("Process start aborted.", { code: "aborted" });
@@ -999,35 +1033,60 @@ export function makeProcesses(
           const drain = () =>
             (writing ??= (async () => {
               while (queued.length || discarded) {
+                if (!ownsController()) {
+                  queued = [];
+                  queuedBytes = 0;
+                  discarded = 0;
+
+                  return;
+                }
+
                 const records = queued;
                 queued = [];
                 queuedBytes = 0;
                 const lost = discarded;
                 discarded = 0;
-                let before = await files.read(`${dir}/out.log`, { as: "bytes" });
-                let base = Number(await files.read(`${dir}/base`));
 
-                if (lost) {
-                  base += before.length + lost;
-                  before = new Uint8Array();
+                const stillOwned = await withStreamLock(options.name, async () => {
+                  if (!ownsController() || !(await isStillOwned())) return false;
+
+                  let before = await files.read(`${dir}/out.log`, { as: "bytes" });
+                  let base = Number(await files.read(`${dir}/base`));
+
+                  if (lost) {
+                    base += before.length + lost;
+                    before = new Uint8Array();
+                  }
+
+                  let combined = Buffer.concat([before, Buffer.from(records.join(""))]);
+
+                  if (combined.length > 10_485_760) {
+                    const cut = combined.indexOf(10, combined.length - 5_242_880) + 1;
+                    base += cut;
+                    combined = combined.subarray(cut);
+                  }
+
+                  await files.write(`${dir}/base`, String(base));
+                  await files.write(`${dir}/out.log`, combined);
+
+                  return true;
+                });
+
+                if (!stillOwned) {
+                  queued = [];
+                  queuedBytes = 0;
+                  discarded = 0;
+
+                  return;
                 }
-
-                let combined = Buffer.concat([before, Buffer.from(records.join(""))]);
-
-                if (combined.length > 10_485_760) {
-                  const cut = combined.indexOf(10, combined.length - 5_242_880) + 1;
-                  base += cut;
-                  combined = combined.subarray(cut);
-                }
-
-                await files.write(`${dir}/base`, String(base));
-                await files.write(`${dir}/out.log`, combined);
               }
             })().finally(() => {
               writing = undefined;
             }));
 
           const filter = chunkRedactor(redactor, (chunk) => {
+            if (!ownsController()) return;
+
             for (const record of encodeChunk(chunk)) {
               queued.push(record);
               queuedBytes += Buffer.byteLength(record);
@@ -1040,7 +1099,9 @@ export function makeProcesses(
             }
 
             // A log write failure has no caller to reach; the process reports it as failed.
-            void drain().catch(() => controller?.state("failed"));
+            void drain().catch(() => {
+              if (ownsController()) controller?.state("failed");
+            });
           });
 
           let hook: Awaited<ReturnType<NonNullable<Provider["startProcess"]>>>;
@@ -1050,13 +1111,18 @@ export function makeProcesses(
               command,
               cwd: pathOf(options.cwd),
               env: { ...env, ...options.env, ...defaults },
-              onChunk: (chunk) => filter.push(chunk),
+              onChunk: (chunk) => {
+                if (ownsController()) filter.push(chunk);
+              },
             });
           } catch (error) {
-            controller?.state("failed");
-            await provider.files
-              .remove(id, `${dir}/spec.json`, { recursive: false })
-              .catch(() => {});
+            if (ownsController()) controller?.state("failed");
+
+            if (await isStillOwned()) {
+              await provider.files
+                .remove(id, `${dir}/spec.json`, { recursive: false })
+                .catch(() => {});
+            }
 
             if (startSignal?.aborted)
               throw new SandboxError("Process start aborted.", { code: "aborted" });
@@ -1073,9 +1139,12 @@ export function makeProcesses(
 
             if (ownsController()) controller?.state("failed");
             await hook.stop({ graceMs: 0 }).catch(() => {});
-            await provider.files
-              .remove(id, `${dir}/spec.json`, { recursive: false })
-              .catch(() => {});
+
+            if (await isStillOwned()) {
+              await provider.files
+                .remove(id, `${dir}/spec.json`, { recursive: false })
+                .catch(() => {});
+            }
 
             if (startSignal?.aborted)
               throw new SandboxError("Process start aborted.", { code: "aborted" });
@@ -1093,15 +1162,32 @@ export function makeProcesses(
           void exited
             .then(async (result) => {
               early = result.exitCode ?? 137;
+
+              if (!ownsController()) return;
+
               filter.flush();
               await drain();
-              await files.write(`${dir}/exit`, String(result.exitCode ?? 137));
-              controller?.state(result.exitCode === 0 ? "exited" : "failed");
+
+              await withStreamLock(options.name, async () => {
+                if (!ownsController() || !(await isStillOwned())) return;
+
+                await files.write(`${dir}/exit`, String(result.exitCode ?? 137));
+
+                if (ownsController())
+                  controller?.state(result.exitCode === 0 ? "exited" : "failed");
+              });
             })
             .catch(async () => {
-              // Nothing awaits this chain. Record exit 1 if the sandbox still takes writes.
-              await files.write(`${dir}/exit`, "1").catch(() => {});
-              controller?.state("failed");
+              if (!ownsController()) return;
+
+              // Nothing awaits this chain. Record exit 1 if this launch still owns the process name.
+              await withStreamLock(options.name, async () => {
+                if (!ownsController() || !(await isStillOwned())) return;
+
+                await files.write(`${dir}/exit`, "1").catch(() => {});
+
+                if (ownsController()) controller?.state("failed");
+              });
             });
         } else if (launched) {
           // No resident daemon: a detached process group writes durable records itself.
@@ -1187,12 +1273,24 @@ export function makeProcesses(
               hookExit = exited.catch(() => {});
               void exited
                 .then(async (result) => {
-                  if (!(await files.exists(`${dir}/exit`)))
-                    await files.write(`${dir}/exit`, String(result.exitCode ?? 137));
+                  if (!ownsController()) return;
+
+                  await withStreamLock(options.name, async () => {
+                    if (!ownsController() || !(await isStillOwned())) return;
+
+                    if (!(await files.exists(`${dir}/exit`)))
+                      await files.write(`${dir}/exit`, String(result.exitCode ?? 137));
+                  });
                 })
                 .catch(async () => {
-                  // Nothing awaits this chain. Record exit 1 if the sandbox still takes writes.
-                  await files.write(`${dir}/exit`, "1").catch(() => {});
+                  if (!ownsController()) return;
+
+                  // Nothing awaits this chain. Record exit 1 if this launch still owns the process name.
+                  await withStreamLock(options.name, async () => {
+                    if (!ownsController() || !(await isStillOwned())) return;
+
+                    await files.write(`${dir}/exit`, "1").catch(() => {});
+                  });
                 });
             } else {
               // Without readiness, wait up to ~100 ms in the guest for a command that exits at once.

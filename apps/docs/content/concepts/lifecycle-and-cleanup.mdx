@@ -132,7 +132,7 @@ The call throws `SandboxError` with code `aborted` when the signal fires first.
 
 ## Retries and observability
 
-Wrap retryable operations with `withRetry` to honor exponential backoff and provider `Retry-After` headers without retrying `outcome_unknown` writes. Pass `onEvent` to observe create, commands, files, processes, previews, pause/resume, snapshots, close, and destroy with redacted payloads:
+Wrap retryable operations with `withRetry` to honor exponential backoff and provider `Retry-After` headers without retrying `outcome_unknown` writes. Pass `onEvent` to observe create, commands, files, process starts, previews, pause/resume, snapshots, close, and destroy with redacted payloads:
 
 ```ts
 import { createSandbox, withRetry, type SandboxEvent } from "@opencoredev/sandbox-sdk";

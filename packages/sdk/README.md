@@ -329,7 +329,7 @@ The SDK only throws `SandboxError`. A non-zero exit, a command timeout, or an ab
 | `unavailable`                       | The provider is down or unreachable. Usually retryable.                                                  |
 | `unsupported`                       | The provider cannot do what was asked: `size`, `network`, a lifetime option, an undeclared preview port. |
 | `timeout`                           | A provider operation or a readiness check took too long.                                                 |
-| `aborted`                           | Your `AbortSignal` fired during `createSandbox`.                                                         |
+| `aborted`                           | Your `AbortSignal` fired during `createSandbox`, `start`, or process `wait`.                             |
 | `outcome_unknown`                   | The request may or may not have happened. Check state before retrying.                                   |
 | `process_exited`                    | A background process exited before it was ready.                                                         |
 | `port_not_ready`                    | A preview did not answer with a 2xx before `waitMs` ran out.                                             |

@@ -727,10 +727,18 @@ export async function makeHandle<N>(
       const started = Date.now();
       const signal = startOptions?.signal;
 
+      const makeStartAborted = () => {
+        const error = new SandboxError("Process start aborted.", { code: "aborted" });
+
+        return recovered
+          ? error
+          : makeWithheld("Process start aborted while recovering sandbox secrets.", error, true);
+      };
+
       const awaitRecovery = async (): Promise<void> => {
         check();
 
-        if (signal?.aborted) throw new SandboxError("Process start aborted.", { code: "aborted" });
+        if (signal?.aborted) throw makeStartAborted();
 
         if (!signal) {
           await guard();
@@ -758,8 +766,7 @@ export async function makeHandle<N>(
         try {
           const outcome = await Promise.race([guardOutcome, aborted]);
 
-          if (outcome === "aborted" || signal.aborted)
-            throw new SandboxError("Process start aborted.", { code: "aborted" });
+          if (outcome === "aborted" || signal.aborted) throw makeStartAborted();
 
           if (!outcome.ok) throw outcome.error;
         } finally {
