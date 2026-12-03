@@ -3,7 +3,7 @@ import { createConnection } from "node:net";
 import { promisify } from "node:util";
 import { connectSandbox, createSandbox, listSandboxes, SandboxError } from "../index.js";
 import { Redactor, scrubCredentials } from "../errors.js";
-import { waitPendingCleanups } from "../keys.js";
+import { unconfirmedCleanupCount, waitPendingCleanups } from "../keys.js";
 import { createSandboxMcpServer, serveMcpStdio } from "../mcp.js";
 import type { Provider } from "../provider.js";
 import { streamDroppedBytes } from "../run.js";
@@ -177,6 +177,7 @@ MCP options:
   --deny <t1,t2>                Denied MCP tool names (comma-separated)
 
 Command quoting:
+  Options must come before the command; everything after the first command word is passed to it verbatim.
   A single positional argument is passed to the sandbox shell as written ("echo hi && pwd").
   Multiple arguments are POSIX-quoted and joined (-- node -e "console.log('a b')").
   Secrets are never accepted as raw CLI values; pass --secret-env NAME instead.
@@ -186,8 +187,8 @@ const COMMAND_HELP: Record<Command, string> = {
   doctor: `Usage: sandbox-sdk doctor [--provider <name>] [--json]\n\nCheck Node/Bun version, host tar, Docker reachability, credentials, and optional peer SDKs.\n`,
   providers: `Usage: sandbox-sdk providers [--configured] [--json]\n\nList built-in providers, optional peer packages, credential env vars, and readiness.\n`,
   list: `Usage: sandbox-sdk list --provider <name> [--label KEY=VALUE]... [--json]\n\nList sandboxes created by Sandbox SDK on the selected provider.\n`,
-  run: `Usage: sandbox-sdk run --provider <name> [options] [--] <command...>\n\nOptions:\n  --key <key>            Reuse or create a keyed sandbox (leaves it running)\n  --keep                 Close instead of destroying the sandbox on exit\n  --cwd <dir>            Working directory inside the sandbox\n  --timeout-ms <ms>      Command timeout in milliseconds\n  --env KEY=VALUE        Environment variable (repeatable)\n  --secret-env NAME      Inject host env NAME as a redacted secret (repeatable)\n  --network all|none     Network policy\n  --size small|medium|large  Machine size preset\n  --json                 Print machine-readable JSON\n`,
-  exec: `Usage: sandbox-sdk exec --provider <name> [options] <sandbox-id> [--] <command...>\n\nOptions:\n  --cwd <dir>            Working directory inside the sandbox\n  --timeout-ms <ms>      Command timeout in milliseconds\n  --env KEY=VALUE        Command environment variable (repeatable)\n  --secret-env NAME      Inject host env NAME into command and redact it (repeatable)\n  --json                 Print machine-readable JSON\n`,
+  run: `Usage: sandbox-sdk run --provider <name> [options] [--] <command...>\n\nOptions must appear before the command; everything after the first command word is passed verbatim.\n\nOptions:\n  --key <key>            Reuse or create a keyed sandbox (leaves it running)\n  --keep                 Close instead of destroying the sandbox on exit\n  --cwd <dir>            Working directory inside the sandbox\n  --timeout-ms <ms>      Command timeout in milliseconds\n  --env KEY=VALUE        Environment variable (repeatable)\n  --secret-env NAME      Inject host env NAME as a redacted secret (repeatable)\n  --network all|none     Network policy\n  --size small|medium|large  Machine size preset\n  --json                 Print machine-readable JSON\n`,
+  exec: `Usage: sandbox-sdk exec --provider <name> [options] <sandbox-id> [--] <command...>\n\nOptions must appear before the command; everything after the first command word is passed verbatim.\n\nOptions:\n  --cwd <dir>            Working directory inside the sandbox\n  --timeout-ms <ms>      Command timeout in milliseconds\n  --env KEY=VALUE        Command environment variable (repeatable)\n  --secret-env NAME      Inject host env NAME into command and redact it (repeatable)\n  --json                 Print machine-readable JSON\n`,
   mcp: `Usage: sandbox-sdk mcp --provider <name> [options]\n\nServe Sandbox SDK tools over MCP stdio (stdout carries JSON-RPC frames only).\n\nOptions:\n  --key <key>            Reuse or create a keyed sandbox\n  --id <sandbox-id>      Connect to an existing sandbox\n  --secret-env NAME      Inject host env NAME as a redacted secret (repeatable)\n  --root <dir>           File tool root directory (default: /workspace)\n  --allow <t1,t2>        Allowed tool names (comma-separated)\n  --deny <t1,t2>         Denied tool names (comma-separated)\n  --timeout-ms <ms>      Default tool run timeout in milliseconds\n`,
 };
 
@@ -480,13 +481,24 @@ function providerStatus(spec: CliProviderSpec, env: CliEnv, resolvePeer: (pkg: s
   };
 }
 
-async function resolveProvider(nameRaw: string | undefined, io: CliIo): Promise<Provider> {
+async function resolveProvider(
+  nameRaw: string | undefined,
+  io: CliIo,
+  positionals: readonly string[] = [],
+): Promise<Provider> {
   const name = (nameRaw ?? io.env.SANDBOX_PROVIDER)?.trim();
 
-  if (!name)
+  if (!name) {
+    const movedHint = positionals.some(
+      (arg) => arg === "--provider" || arg.startsWith("--provider="),
+    )
+      ? " Options after the command are passed to it verbatim; move --provider before the command."
+      : "";
+
     throw new UsageError(
-      "Pass --provider <name> or set SANDBOX_PROVIDER (for example --provider memory or --provider local).",
+      `Pass --provider <name> or set SANDBOX_PROVIDER (for example --provider memory or --provider local).${movedHint}`,
     );
+  }
 
   const custom = io.providers && Object.hasOwn(io.providers, name) ? io.providers[name] : undefined;
 
@@ -680,6 +692,8 @@ async function writeFinalJsonOutput(
 /** Run the `sandbox-sdk` CLI with injected I/O. Returns exit code (0 ok, 1/exitCode failure, 2 usage). */
 export async function runCli(argv: readonly string[], io: CliIo): Promise<number> {
   const redactor = new Redactor();
+  const cleanupBaseline = unconfirmedCleanupCount();
+
   const writeOut = (text: string) => writeChunkWithBackpressure(io.stdout, text, io.signal);
 
   const writeErr = (text: string, signal: AbortSignal | undefined = io.signal) =>
@@ -826,7 +840,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
       }
 
       case "list": {
-        const provider = await resolveProvider(args.values.provider, io);
+        const provider = await resolveProvider(args.values.provider, io, args.positionals);
         const labels = parseKeyValuePairs(args.repeated.label, "label");
 
         const boxes = await listSandboxes(
@@ -903,7 +917,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
         )
           throw new UsageError(`--size must be "small", "medium", or "large", got "${sizeRaw}".`);
 
-        const provider = await resolveProvider(args.values.provider, io);
+        const provider = await resolveProvider(args.values.provider, io, args.positionals);
 
         const box = await createSandbox(provider, {
           key: args.values.key,
@@ -1028,7 +1042,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
 
         if (!sandboxId) throw new UsageError("exec requires a <sandbox-id> and <command>.");
         const command = buildShellCommand(cmdTokens);
-        const provider = await resolveProvider(args.values.provider, io);
+        const provider = await resolveProvider(args.values.provider, io, args.positionals);
 
         const box = await connectSandbox(provider, sandboxId, {
           secrets: Object.keys(secrets).length ? secrets : undefined,
@@ -1141,7 +1155,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
         const allow = parseToolList(args.values.allow, "allow");
         const deny = parseToolList(args.values.deny, "deny");
         const timeoutMs = parsePositiveInt(args.values["timeout-ms"], "timeout-ms");
-        const provider = await resolveProvider(args.values.provider, io);
+        const provider = await resolveProvider(args.values.provider, io, args.positionals);
 
         const box = existingId
           ? await connectSandbox(provider, existingId, {
@@ -1210,7 +1224,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
 
     return 1;
   } finally {
-    const cleanup = await waitPendingCleanups(30_000);
+    const cleanup = await waitPendingCleanups(30_000, cleanupBaseline);
 
     if (!cleanup.ok) {
       const reason = cleanup.timedOut

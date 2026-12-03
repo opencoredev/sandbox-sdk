@@ -1233,6 +1233,11 @@ describe("sandbox-sdk CLI", () => {
     const pendingMcp = runCli(["mcp", "--provider", "memory", "--key", "k-err"], blockedErrIo.io);
     setTimeout(() => outClosed.abort(), 30);
     expect(await pendingMcp).toBe(0);
+
+    // Moving --provider after the command gives a targeted hint.
+    const movedProviderIo = makeIo();
+    expect(await runCli(["run", "echo", "hi", "--provider", "memory"], movedProviderIo.io)).toBe(2);
+    expect(movedProviderIo.getStderr()).toContain("move --provider before the command");
   });
 
   test("CLI SIGTERM during pending cloud create awaits late sandbox destroy before exiting 130", async () => {

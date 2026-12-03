@@ -45,6 +45,7 @@ sandbox-sdk run --provider e2b --network none -- node -e "console.log(1 + 1)"
 
 ### Command quoting
 
+- CLI options must appear **before** the command; everything after the first command word is passed to the command verbatim (so `sandbox-sdk run --provider memory node -v` runs `node -v` without needing `--`).
 - A **single** positional argument is passed to the sandbox shell verbatim (`"echo hi && pwd"`).
 - **Multiple** positional arguments are POSIX-quoted and joined (`-- node -e "console.log('a b')"`), so spaces and shell metacharacters are preserved safely.
 

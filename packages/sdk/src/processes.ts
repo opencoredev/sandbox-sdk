@@ -6,7 +6,7 @@ import { parseLineCursor, parseProcessRecord, parseRestartRecord } from "./core/
 import { SandboxError, invalid, isNotFound, waitDeadlineErrors, type Redactor } from "./errors.js";
 import { setLongTimeout } from "./retry.js";
 import { defaults, pathOf, chunkRedactor } from "./run.js";
-import { isObject } from "./shared/narrow.js";
+import { isObject, isString } from "./shared/narrow.js";
 import {
   detachedLaunchScript,
   logPageScript,
@@ -151,6 +151,28 @@ function reserveStreamName(
   };
 }
 
+// Share native process stop hooks across handles for the same (provider, sandboxId) so a
+// reconnected handle can stop a stream-backed process directly instead of falling back to shell kill.
+const sharedNativeHooks = new WeakMap<Provider, Map<string, Map<string, NativeProcess>>>();
+
+function nativeHooksFor(provider: Provider, sandboxId: string): Map<string, NativeProcess> {
+  let bySandbox = sharedNativeHooks.get(provider);
+
+  if (!bySandbox) {
+    bySandbox = new Map();
+    sharedNativeHooks.set(provider, bySandbox);
+  }
+
+  let hooks = bySandbox.get(sandboxId);
+
+  if (!hooks) {
+    hooks = new Map();
+    bySandbox.set(sandboxId, hooks);
+  }
+
+  return hooks;
+}
+
 export function makeProcesses(
   provider: Provider,
   id: string,
@@ -159,7 +181,7 @@ export function makeProcesses(
   env: Record<string, string>,
 ) {
   const root = provider.processRecordRoot ?? "/tmp/.sandbox-sdk/procs";
-  const native = new Map<string, NativeProcess>();
+  const native = nativeHooksFor(provider, id);
   const handles = new Map<string, ProcessHandle>();
   const activeGeneration = new Map<string, number>();
   let nextGeneration = 0;
@@ -669,7 +691,21 @@ export function makeProcesses(
       },
       stop: (options = {}) =>
         safe(async () => {
+          const readRecordLaunchId = async (): Promise<string | undefined> => {
+            try {
+              const parsed = JSON.parse(await files.read(`${dir}/spec.json`));
+
+              return isObject(parsed) && "launchId" in parsed && isString(parsed.launchId)
+                ? parsed.launchId
+                : undefined;
+            } catch {
+              return undefined;
+            }
+          };
+
           let current = await info(name);
+          const targetLaunchId = await readRecordLaunchId();
+          const targetGen = activeGeneration.get(name);
 
           // Always consult an active in-flight native launch first (before trusting any recorded pid
           // or stale exit file from a prior run on same-name restarts).
@@ -760,19 +796,52 @@ export function makeProcesses(
               await hook.stop({ graceMs: options.graceMs ?? 1000 });
 
               if (native.get(name) === hook) native.delete(name);
-              activeGeneration.set(name, ++nextGeneration);
+
+              if (activeGeneration.get(name) === targetGen)
+                activeGeneration.set(name, ++nextGeneration);
             }
             // pid 0: no launcher recorded a process, so there is no group to signal.
             else if (current.pid > 0) {
-              await exec(`kill -TERM -${current.pid} 2>/dev/null || true`);
+              const termRes = await exec(
+                `command -v kill >/dev/null 2>&1 || exit 127; kill -TERM -${current.pid} 2>/dev/null || kill -TERM ${current.pid} 2>/dev/null || true`,
+              );
+
+              if (termRes.timedOut || termRes.exitCode === 127)
+                throw new SandboxError(
+                  `Process stop outcome unknown for ${name}. Could not signal PID ${current.pid}.`,
+                  { code: "outcome_unknown" },
+                );
+
               await delay(options.graceMs ?? 1000);
-              await exec(`kill -KILL -${current.pid} 2>/dev/null || true`);
+
+              const killRes = await exec(
+                `command -v kill >/dev/null 2>&1 || exit 127; kill -KILL -${current.pid} 2>/dev/null || kill -KILL ${current.pid} 2>/dev/null || true; (kill -0 -${current.pid} 2>/dev/null || kill -0 ${current.pid} 2>/dev/null) && exit 1 || exit 0`,
+              );
+
+              if (killRes.timedOut || killRes.exitCode !== 0)
+                throw new SandboxError(
+                  `Process stop outcome unknown for ${name}. Termination of PID ${current.pid} could not be confirmed.`,
+                  { code: "outcome_unknown" },
+                );
             }
           }
 
+          let stillSameLaunch = true;
+
           await withStreamLock(name, async () => {
+            const liveLaunchId = await readRecordLaunchId();
+
+            if (targetLaunchId !== undefined && liveLaunchId !== targetLaunchId) {
+              stillSameLaunch = false;
+
+              return;
+            }
+
             if (!(await files.exists(`${dir}/exit`))) await files.write(`${dir}/exit`, "143");
           });
+
+          if (!stillSameLaunch) return;
+
           await provider.files
             .remove(id, `${dir}/redact.sed`, { recursive: false })
             .catch(() => {});
@@ -1832,7 +1901,14 @@ export function makeProcesses(
                 if (lateExitOutcome === "aborted" || startSignal?.aborted)
                   return await abortOwned();
 
-                if (early !== undefined || hookFailed || lateExitOutcome) {
+                if (hookFailed && early === undefined && !lateExitOutcome) {
+                  throw new SandboxError(
+                    `Process readiness outcome unknown for ${options.name}. The provider monitor failed before readiness was confirmed. Check process status or call stop().`,
+                    { code: "outcome_unknown" },
+                  );
+                }
+
+                if (early !== undefined || lateExitOutcome) {
                   exited = true;
                   continue;
                 }

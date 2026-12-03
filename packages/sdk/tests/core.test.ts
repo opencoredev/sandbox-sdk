@@ -1711,4 +1711,113 @@ test("createSandbox handles microtask abort races, destroy failure on abort, key
   await pause(350);
   expect(destroyAttempts).toBe(2);
   expect(await baseRetry.list({})).toEqual([]);
+
+  // 9. Aborting while waiting on a hung locator.withLock releases the local queue for later callers,
+  // and aborting during post-callback commit reconciles locator + destroys the sandbox.
+  let hungCalls = 0;
+
+  const recoverLocator = {
+    get: async () => undefined,
+    set: async () => {},
+    delete: async () => {},
+    withLock: <T>(_k: string, fn: () => Promise<T>): Promise<T> => {
+      hungCalls++;
+
+      if (hungCalls === 1) return new Promise<T>(() => {});
+
+      return fn();
+    },
+  };
+
+  const acHung = new AbortController();
+
+  const hungCall = createSandbox(txProvider, {
+    key: "recover-key",
+    keyMode: "exact",
+    locator: recoverLocator,
+    signal: acHung.signal,
+  });
+
+  setTimeout(() => acHung.abort(), 15);
+  await expect(hungCall).rejects.toMatchObject({ code: "aborted" });
+
+  const recovered = await createSandbox(txProvider, {
+    key: "recover-key",
+    keyMode: "exact",
+    locator: recoverLocator,
+  });
+
+  await recovered.destroy();
+
+  // Post-callback abort before withLock resolves cleans up both locator and sandbox.
+  const basePostCommit = memory();
+  const pcProvider: Provider = { ...basePostCommit, keyMode: "best-effort" };
+  const pcMap = new Map<string, string>();
+  let releasePostCommit!: () => void;
+
+  const pcGate = new Promise<void>((resolveGate) => {
+    releasePostCommit = resolveGate;
+  });
+
+  let pcEntered!: () => void;
+
+  const pcStarted = new Promise<void>((resolveStarted) => {
+    pcEntered = resolveStarted;
+  });
+
+  const acPc = new AbortController();
+
+  const pcCall = createSandbox(pcProvider, {
+    key: "pc-key",
+    keyMode: "exact",
+    signal: acPc.signal,
+    locator: {
+      get: async (k) => pcMap.get(k),
+      set: async (k, id) => {
+        pcMap.set(k, id);
+      },
+      delete: async (k) => {
+        pcMap.delete(k);
+      },
+      withLock: async (_k, fn) => {
+        const res = await fn();
+        pcEntered();
+        await pcGate;
+
+        return res;
+      },
+    },
+  });
+
+  await pcStarted;
+  acPc.abort();
+  releasePostCommit();
+  await expect(pcCall).rejects.toMatchObject({ code: "aborted" });
+  expect(pcMap.has("pc-key")).toBe(false);
+  expect(await basePostCommit.list({})).toEqual([]);
+
+  // Non-retryable destroy failure on inline abort reports unconfirmed cleanup rather than "destroyed".
+  const baseUnconfirmed = memory();
+
+  const failDestroyInline: Provider = {
+    ...baseUnconfirmed,
+    destroy: async () => {
+      throw new SandboxError("cannot destroy", { code: "provider", retryable: false });
+    },
+  };
+
+  const acUnconf = new AbortController();
+
+  await expect(
+    createSandbox(failDestroyInline, {
+      key: "unconf-key",
+      signal: acUnconf.signal,
+      locator: {
+        get: async () => undefined,
+        set: async () => {
+          acUnconf.abort();
+        },
+      },
+    }),
+  ).rejects.toThrow(/Cleanup unconfirmed/);
 });

@@ -400,7 +400,7 @@ def copy_file_fd(spfd,sname,dpfd,dname,ow,mark_mutated):
     try:
      dst=os.lstat(dname,dir_fd=dpfd)
      if stat.S_ISLNK(dst.st_mode):sys.exit(4)
-     if stat.S_ISDIR(dst.st_mode):sys.exit(7)
+     if not stat.S_ISREG(dst.st_mode):sys.exit(7)
     except FileNotFoundError:pass
     mark_mutated()
     os.replace(tmp,dname,src_dir_fd=dpfd,dst_dir_fd=dpfd)
@@ -520,7 +520,7 @@ try:
    if dst is not None:
     if stat.S_ISLNK(dst.st_mode):sys.exit(4)
     if not ow:sys.exit(6)
-    if stat.S_ISDIR(sst.st_mode)!=stat.S_ISDIR(dst.st_mode):sys.exit(7)
+    if stat.S_IFMT(sst.st_mode)!=stat.S_IFMT(dst.st_mode):sys.exit(7)
    if stat.S_ISREG(sst.st_mode):
     copy_file_fd(spfd,sname,dpfd,dname,ow,mark)
     sys.exit(0)
@@ -628,7 +628,7 @@ try:
    if dst is not None:
     if stat.S_ISLNK(dst.st_mode):sys.exit(4)
     if not ow:sys.exit(6)
-    if stat.S_ISDIR(sst.st_mode)!=stat.S_ISDIR(dst.st_mode):sys.exit(7)
+    if stat.S_IFMT(sst.st_mode)!=stat.S_IFMT(dst.st_mode):sys.exit(7)
     if stat.S_ISDIR(dst.st_mode):
      dfd_chk=os.open(dname,os.O_RDONLY|ODIR|NOFOLLOW,dir_fd=dpfd)
      try:validate_tree_fd(dfd_chk)

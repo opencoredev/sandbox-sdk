@@ -2628,6 +2628,94 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     await new Promise((r) => setTimeout(r, 30));
     await monProc.stop({ graceMs: 0 });
     expect(monStopCalls).toBe(1);
+
+    // 7. Rejected native monitor during port readiness throws outcome_unknown instead of looping past readyTimeoutMs.
+    const basePortMon = memory();
+
+    const portMonProvider: Provider = {
+      ...basePortMon,
+      processMode: "stream",
+      previewUrl: async () => ({ url: "http://127.0.0.1:3000" }),
+      startProcess: async () => ({
+        pid: 8888,
+        wait: () => Promise.reject(new Error("monitor dropped")),
+        stop: async () => {},
+      }),
+    };
+
+    await using portMonBox = await createSandbox(portMonProvider);
+
+    await expect(
+      portMonBox.start("sleep 60", {
+        name: "mon-port-svc",
+        ready: { port: 3000 },
+        readyTimeoutMs: 120,
+      }),
+    ).rejects.toMatchObject({ code: "outcome_unknown" });
+
+    // 8. Delayed stop() on a previous process does NOT mark a same-name replacement as exited 143.
+    const baseDelayStop = memory();
+    let runNumber = 0;
+    let releaseFirstWait!: () => void;
+
+    const firstWaitGate = new Promise<{ exitCode: number | null; signal: string | null }>(
+      (resolveWait) => {
+        releaseFirstWait = () => resolveWait({ exitCode: 0, signal: null });
+      },
+    );
+
+    let releaseFirstStop!: () => void;
+
+    const firstStopGate = new Promise<void>((resolveStop) => {
+      releaseFirstStop = resolveStop;
+    });
+
+    let firstStopEntered!: () => void;
+
+    const firstStopStarted = new Promise<void>((resolveEntered) => {
+      firstStopEntered = resolveEntered;
+    });
+
+    const delayStopProvider: Provider = {
+      ...baseDelayStop,
+      processMode: "stream",
+      startProcess: async () => {
+        runNumber++;
+
+        if (runNumber === 1) {
+          return {
+            pid: 9001,
+            wait: () => firstWaitGate,
+            stop: async () => {
+              firstStopEntered();
+              await firstStopGate;
+            },
+          };
+        }
+
+        return {
+          pid: 9002,
+          wait: () => new Promise(() => {}),
+          stop: async () => {},
+        };
+      },
+    };
+
+    await using dsBox = await createSandbox(delayStopProvider);
+    const p1 = await dsBox.start("sleep 60", { name: "ds-svc" });
+    const pendingStop1 = p1.stop({ graceMs: 0 });
+    await firstStopStarted;
+    releaseFirstWait();
+    await new Promise((r) => setTimeout(r, 30));
+
+    const p2 = await dsBox.start("sleep 60", { name: "ds-svc" });
+    releaseFirstStop();
+    await pendingStop1;
+
+    const dsInfo = (await dsBox.processes()).find((entry) => entry.name === "ds-svc");
+    expect(dsInfo?.status).toBe("running");
+    expect(dsInfo?.exitCode).toBeNull();
+    await p2.stop({ graceMs: 0 });
     void qBox;
   });
 });

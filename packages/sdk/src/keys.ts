@@ -91,24 +91,64 @@ export function noteUnconfirmedCleanup() {
     (globalThis.__sandboxSdkUnconfirmedCleanups ?? 0) + 1;
 }
 
-export async function destroyWithRetry(provider: Provider, id: string) {
+export function unconfirmedCleanupCount(): number {
+  return globalThis.__sandboxSdkUnconfirmedCleanups ?? 0;
+}
+
+export async function deleteOwnedLocator(
+  key: string,
+  locator: CreateOptions["locator"],
+  id: string,
+) {
+  if (!locator?.delete) return;
+
+  const del = async () => {
+    if ((await locator.get(key)) === id) await locator.delete?.(key);
+  };
+
+  await (locator.withLock ? locator.withLock(key, del) : del()).catch(() => {});
+}
+
+export async function rollbackOwnedSandbox(
+  provider: Provider,
+  id: string,
+  options: Pick<CreateOptions, "key" | "locator">,
+  reconcileLocator: boolean,
+  closeHandle?: () => Promise<void>,
+): Promise<boolean> {
+  if (closeHandle) await closeHandle().catch(() => {});
+
+  if (options.key) {
+    if (reconcileLocator) await deleteOwnedLocator(options.key, options.locator, id);
+    else await options.locator?.delete?.(options.key).catch(() => {});
+    forgetKey(provider, options.key);
+  }
+
+  forgetSandbox(provider, id);
+
+  return destroyWithRetry(provider, id);
+}
+
+export async function destroyWithRetry(provider: Provider, id: string): Promise<boolean> {
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       await provider.destroy(id);
 
-      return;
+      return true;
     } catch (error) {
-      if (error instanceof SandboxError && isNotFound(error)) return;
+      if (error instanceof SandboxError && isNotFound(error)) return true;
 
       if (!(error instanceof SandboxError) || !error.retryable || attempt === 2) {
         noteUnconfirmedCleanup();
 
-        return;
+        return false;
       }
 
       await new Promise((resolve) => setTimeout(resolve, 150 * (attempt + 1)));
     }
   }
+
+  return false;
 }
 
 export function trackCleanup(work: Promise<unknown>) {
@@ -119,9 +159,9 @@ export function trackCleanup(work: Promise<unknown>) {
 
 export async function waitPendingCleanups(
   timeoutMs = 30_000,
+  baseline = unconfirmedCleanupCount(),
 ): Promise<{ ok: boolean; timedOut: boolean; failed: number }> {
   const set = pendingCleanups();
-  const beforeFailed = globalThis.__sandboxSdkUnconfirmedCleanups ?? 0;
   let timedOut = false;
 
   if (set.size > 0) {
@@ -149,7 +189,7 @@ export async function waitPendingCleanups(
     }
   }
 
-  const failed = Math.max(0, (globalThis.__sandboxSdkUnconfirmedCleanups ?? 0) - beforeFailed);
+  const failed = Math.max(0, unconfirmedCleanupCount() - baseline);
 
   return { ok: !timedOut && failed === 0, timedOut, failed };
 }
@@ -163,7 +203,8 @@ export async function withKeyLock<T>(
   provider: Provider,
   key: string,
   options: Pick<CreateOptions, "keyMode" | "locator" | "signal"> & {
-    onLockFailure?: () => Promise<void>;
+    onLockFailure?: () => Promise<boolean>;
+    onPostCommitAbort?: () => Promise<boolean>;
   },
   action: (holdLock: (work: Promise<unknown>) => void) => Promise<T>,
 ): Promise<T> {
@@ -209,6 +250,11 @@ export async function withKeyLock<T>(
     throw error;
   }
 
+  if (options.signal?.aborted) {
+    releaseSlot();
+    throw abortErr("Signal was already aborted.");
+  }
+
   const withLock = options.locator?.withLock?.bind(options.locator);
 
   if (options.keyMode === "exact" && provider.keyMode === "best-effort" && withLock) {
@@ -230,6 +276,7 @@ export async function withKeyLock<T>(
       const onAbort = () => {
         if (!entered) {
           abortedBeforeEntry = true;
+          releaseSlot();
           once(reject, abortErr("Waiting for locator lock."));
         }
       };
@@ -255,11 +302,24 @@ export async function withKeyLock<T>(
           }),
         )
         .then(
-          () => {
+          async () => {
             signal?.removeEventListener("abort", onAbort);
 
-            if (outcome) once(resolve, outcome.value);
-            else once(reject, abortErr("Lock cancelled."));
+            if (outcome) {
+              if (signal?.aborted) {
+                const cleaned = (await options.onPostCommitAbort?.().catch(() => false)) ?? true;
+                once(
+                  reject,
+                  abortErr(
+                    cleaned ? "Sandbox cleaned up." : "Cleanup unconfirmed; inspect your provider.",
+                  ),
+                );
+              } else {
+                once(resolve, outcome.value);
+              }
+            } else {
+              once(reject, abortErr("Lock cancelled."));
+            }
           },
           async (lockError) => {
             signal?.removeEventListener("abort", onAbort);
