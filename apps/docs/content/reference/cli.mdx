@@ -64,7 +64,7 @@ If `NAME` is unset or empty, the CLI exits immediately with code `2`.
 ### Lifecycle flags
 
 - Without `--key` or `--keep`, `run` destroys the sandbox when the command finishes.
-- With `--key <name>` or `--keep`, `run` calls `close()` and leaves the sandbox running.
+- With `--key <name>` or `--keep`, `run` calls `close()`, leaves the sandbox running, and prints `Kept sandbox <id>` to stderr in plain-text mode (or includes `sandboxId` in `--json`).
 - `exec <sandbox-id>` always calls `close()` and never destroys the target sandbox.
 - `memory` and `agentos` run in-process, so separate CLI invocations cannot reattach to their sandboxes.
 
@@ -109,11 +109,11 @@ sandbox-sdk exec --provider e2b sbx_12345 "ls -la"
 | Exit code | Meaning                                                                                                                                                                                  |
 | --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `0`       | Command succeeded                                                                                                                                                                        |
+| `2`       | Invalid CLI usage, unknown flag/command, or missing required credentials / `--secret-env` for `run`, `exec`, `list`, or `mcp`                                                            |
 | `1`–`255` | Non-zero sandbox command exit (`run`/`exec`), SDK/provider error (`1`), output backpressure truncation (`1`), or failed `doctor` check (`1`, e.g. old runtime or `--provider` not ready) |
 | `124`     | Sandbox command timed out                                                                                                                                                                |
 | `130`     | Interrupted (`SIGINT` / `SIGTERM`) after sandbox cleanup                                                                                                                                 |
 | `141`     | Output pipe closed while streaming (`run`/`exec`)                                                                                                                                        |
-| `2`       | Invalid CLI usage, unknown flag/command, or missing required credentials / `--secret-env` for `run`, `exec`, `list`, or `mcp`                                                            |
 
 For `run` and `exec`, the sandbox command's own exit code (`1`–`255`) is returned directly and can overlap with `2`, `124`, or `141`. Pass `--json` to inspect `result.exitCode`, `result.timedOut`, and `result.aborted` unambiguously.
 

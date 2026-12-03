@@ -958,6 +958,11 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
             if (!wrote && !io.signal?.aborted) brokenPipe = true;
           }
 
+          if (!args.flags.json && (args.values.key || args.flags.keep)) {
+            const safeId = scrubCredentials(redactor.text(redactHandleText(box, box.id)));
+            await writeErr(`Kept sandbox ${safeId}\n`);
+          }
+
           if (abortedBySignal || io.signal?.aborted) return 130;
 
           if (brokenPipe) return 141;
@@ -1100,15 +1105,16 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
       }
 
       case "mcp": {
+        const existingId = args.values.id;
+        const key = args.values.key;
+
+        if (existingId && key) throw new UsageError("Pass either --id or --key to mcp, not both.");
+
         const secrets = resolveSecretEnv(args.repeated["secret-env"], io.env, redactor);
         const allow = parseToolList(args.values.allow, "allow");
         const deny = parseToolList(args.values.deny, "deny");
         const timeoutMs = parsePositiveInt(args.values["timeout-ms"], "timeout-ms");
         const provider = await resolveProvider(args.values.provider, io);
-        const existingId = args.values.id;
-        const key = args.values.key;
-
-        if (existingId && key) throw new UsageError("Pass either --id or --key to mcp, not both.");
 
         const box = existingId
           ? await connectSandbox(provider, existingId, {

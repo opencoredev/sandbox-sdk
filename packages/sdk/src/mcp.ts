@@ -1176,6 +1176,7 @@ export async function serveMcpStdio(
 
     queue.length = 0;
     clearPendingFrames();
+    void nextChunkPromise?.catch(() => {});
     releaseInputStream(input);
 
     while (writeWaiters.length > 0) writeWaiters.shift()?.resolve();

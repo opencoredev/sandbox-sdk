@@ -119,14 +119,42 @@ class MinimalTomlParser {
     while (!this.eof() && (this.peek() === " " || this.peek() === "\t")) this.pos++;
   }
 
+  private skipComment(): void {
+    // Advance past '#' and validate all comment characters per TOML 1.1:
+    // tab (0x09) and non-control chars (>= 0x20, != 0x7f) are allowed; bare '\r' and other
+    // control characters are rejected. Stops before '\n' or '\r\n'.
+    this.pos++;
+
+    while (!this.eof()) {
+      const ch = this.peek();
+
+      if (ch === "\n") return;
+
+      if (ch === "\r") {
+        if (this.input[this.pos + 1] === "\n") return;
+        throw new TomlParseError("Bare carriage return in comment");
+      }
+
+      const code = ch.charCodeAt(0);
+
+      if ((code < 0x20 && code !== 0x09) || code === 0x7f)
+        throw new TomlParseError("Invalid control character in comment");
+
+      this.pos++;
+    }
+  }
+
   private skipWsAndComments(): void {
     while (!this.eof()) {
       const ch = this.peek();
 
-      if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+      if (ch === " " || ch === "\t" || ch === "\n") {
         this.pos++;
+      } else if (ch === "\r") {
+        if (this.input[this.pos + 1] !== "\n") throw new TomlParseError("Bare carriage return");
+        this.pos += 2;
       } else if (ch === "#") {
-        while (!this.eof() && this.peek() !== "\n") this.pos++;
+        this.skipComment();
       } else {
         break;
       }
@@ -138,9 +166,7 @@ class MinimalTomlParser {
 
     if (this.eof()) return;
 
-    if (this.peek() === "#") {
-      while (!this.eof() && this.peek() !== "\n") this.pos++;
-    }
+    if (this.peek() === "#") this.skipComment();
 
     if (this.eof()) return;
 

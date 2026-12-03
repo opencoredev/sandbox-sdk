@@ -245,10 +245,24 @@ export function makeProcesses(
   async function info(name: string): Promise<ProcessInfo> {
     const dir = nameOf(name);
 
+    const readPid = async (): Promise<string> => {
+      try {
+        return await files.read(`${dir}/pid`);
+      } catch (error) {
+        if (error instanceof SandboxError && (await isAbsent(error, `${dir}/pid`))) {
+          const liveHook = native.get(name);
+
+          return liveHook ? String(liveHook.pid) : "0";
+        }
+
+        throw error;
+      }
+    };
+
     const [record, exit, pid] = await Promise.all([
       files.read(`${dir}/spec.json`),
       exitCode(dir),
-      files.read(`${dir}/pid`),
+      readPid(),
     ]);
 
     const spec = parseProcessRecord(record);
@@ -1137,10 +1151,20 @@ export function makeProcesses(
           try {
             await files.write(`${dir}/pid`, String(hook.pid));
           } catch (error) {
+            try {
+              await hook.stop({ graceMs: 0 });
+            } catch (stopError) {
+              // Keep the process record and native stop handle intact when termination cannot be confirmed,
+              // so a retry cannot launch a second copy under the same name.
+              throw new SandboxError(
+                "Process start failed while recording PID, and stopping the launched process also failed. Check process status or call stop() before retrying.",
+                { code: "outcome_unknown", cause: redactor.error(stopError, provider.name, id) },
+              );
+            }
+
             if (native.get(options.name) === hook) native.delete(options.name);
 
             if (ownsController()) controller?.state("failed");
-            await hook.stop({ graceMs: 0 }).catch(() => {});
 
             if (await isStillOwned()) {
               await provider.files
@@ -1259,10 +1283,22 @@ export function makeProcesses(
                 await files.write(`${dir}/pid`, String(hook.pid));
               } catch (error) {
                 // The supervisor runs; stop it so a retry cannot start a second copy.
+                try {
+                  await hook.stop({ graceMs: 0 });
+                } catch (stopError) {
+                  // Keep the process record and native stop handle intact when termination cannot be confirmed.
+                  throw new SandboxError(
+                    "Process start failed while recording PID, and stopping the launched process also failed. Check process status or call stop() before retrying.",
+                    {
+                      code: "outcome_unknown",
+                      cause: redactor.error(stopError, provider.name, id),
+                    },
+                  );
+                }
+
                 if (native.get(options.name) === hook) native.delete(options.name);
 
                 if (ownsController()) controller?.state("failed");
-                await hook.stop({ graceMs: 0 }).catch(() => {});
 
                 if (startSignal?.aborted)
                   throw new SandboxError("Process start aborted.", { code: "aborted" });
@@ -1332,6 +1368,8 @@ export function makeProcesses(
             if (launching && error instanceof SandboxError && error.code === "outcome_unknown")
               throw error;
 
+            if (error instanceof SandboxError && error.code === "outcome_unknown") throw error;
+
             if (ownsController()) controller?.state("failed");
             await provider.files.remove(id, sedPath, { recursive: false }).catch(() => {});
 
@@ -1391,7 +1429,23 @@ export function makeProcesses(
             } else {
               // Atomically verify launchId and stop under the guest record lock so a
               // replacement started after this launch exited can never be signalled.
-              await exec(stopOwnedScript({ dir, launchId, graceMs: 1000 })).catch(() => {});
+              let stopResult: Awaited<ReturnType<typeof exec>>;
+
+              try {
+                stopResult = await exec(stopOwnedScript({ dir, launchId, graceMs: 1000 }));
+              } catch (stopError) {
+                throw new SandboxError(
+                  "Process start aborted, but stopping the launched process failed. Check process status or call stop() before retrying.",
+                  { code: "outcome_unknown", cause: redactor.error(stopError, provider.name, id) },
+                );
+              }
+
+              if (stopResult.timedOut || stopResult.exitCode !== 0) {
+                throw new SandboxError(
+                  "Process start aborted, but stopping the launched process could not be confirmed. Check process status or call stop() before retrying.",
+                  { code: "outcome_unknown" },
+                );
+              }
 
               // Update the shared handle ONLY if no newer launch has taken ownership in memory.
               if (ownsController()) {

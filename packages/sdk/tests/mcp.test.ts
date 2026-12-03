@@ -1,4 +1,5 @@
 import { describe, expect, test } from "vitest";
+import { z } from "zod";
 import { connectSandbox, createSandbox, SandboxError, type Sandbox } from "../src/index.js";
 import { memory } from "../src/memory.js";
 import type { Provider } from "../src/provider.js";
@@ -10,7 +11,7 @@ import {
   type McpResponse,
   type SandboxMcpServer,
 } from "../src/mcp.js";
-import { parseToolInput, type ToolName } from "../src/tool-core.js";
+import { allToolNames, parseToolInput, toolJsonSchemas, type ToolName } from "../src/tool-core.js";
 import { toolSchemas } from "../src/tools.js";
 import { isJsonObject, type JsonObject, type JsonValue } from "../src/shared/json.js";
 import { isNumber, isString } from "../src/shared/narrow.js";
@@ -2059,5 +2060,198 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     // Process record stays non-terminal so a retry cannot silently launch a duplicate.
     const list = await box.processes();
     expect(list.find((p) => p.name === "stuck-stop")?.status).toBe("running");
+  });
+
+  test("published MCP toolJsonSchemas match Zod toolSchemas across all tools", () => {
+    const propSchema = z.object({
+      minimum: z.number().optional(),
+      exclusiveMinimum: z.number().optional(),
+      maximum: z.number().optional(),
+      minLength: z.number().optional(),
+      maxLength: z.number().optional(),
+      pattern: z.string().optional(),
+    });
+
+    const jsonSchemaObj = z.object({
+      type: z.literal("object"),
+      additionalProperties: z.literal(false),
+      properties: z.record(z.string(), propSchema),
+      required: z.array(z.string()).optional(),
+    });
+
+    for (const name of allToolNames) {
+      const mcpSchema = jsonSchemaObj.parse(toolJsonSchemas[name]);
+      const zodSchema = jsonSchemaObj.parse(z.toJSONSchema(toolSchemas[name]));
+
+      expect(Object.keys(mcpSchema.properties).sort()).toEqual(
+        Object.keys(zodSchema.properties).sort(),
+      );
+      expect([...(mcpSchema.required ?? [])].sort()).toEqual(
+        [...(zodSchema.required ?? [])].sort(),
+      );
+    }
+
+    // Verify numeric and string constraint parity on key bounded fields.
+    const effectiveMin = (prop: z.infer<typeof propSchema> | undefined) =>
+      prop?.minimum !== undefined
+        ? prop.minimum
+        : prop?.exclusiveMinimum !== undefined
+          ? prop.exclusiveMinimum + 1
+          : undefined;
+
+    const effectiveMax = (prop: z.infer<typeof propSchema> | undefined) =>
+      prop?.maximum === Number.MAX_SAFE_INTEGER ? undefined : prop?.maximum;
+
+    const runProps = jsonSchemaObj.parse(toolJsonSchemas.run).properties;
+    const zodRunProps = jsonSchemaObj.parse(z.toJSONSchema(toolSchemas.run)).properties;
+    expect(effectiveMin(runProps.timeoutMs)).toBe(effectiveMin(zodRunProps.timeoutMs));
+    expect(effectiveMax(runProps.timeoutMs)).toBe(effectiveMax(zodRunProps.timeoutMs));
+
+    const readProps = jsonSchemaObj.parse(toolJsonSchemas.read_file).properties;
+    const zodReadProps = jsonSchemaObj.parse(z.toJSONSchema(toolSchemas.read_file)).properties;
+    expect(effectiveMin(readProps.offset)).toBe(effectiveMin(zodReadProps.offset));
+    expect(effectiveMin(readProps.limit)).toBe(effectiveMin(zodReadProps.limit));
+    expect(effectiveMax(readProps.limit)).toBe(effectiveMax(zodReadProps.limit));
+
+    const startProps = jsonSchemaObj.parse(toolJsonSchemas.start_process).properties;
+    const zodStartProps = jsonSchemaObj.parse(z.toJSONSchema(toolSchemas.start_process)).properties;
+    expect(effectiveMin(startProps.port)).toBe(effectiveMin(zodStartProps.port));
+    expect(effectiveMax(startProps.port)).toBe(effectiveMax(zodStartProps.port));
+    expect(startProps.name?.minLength).toBe(zodStartProps.name?.minLength);
+    expect(startProps.name?.maxLength).toBe(zodStartProps.name?.maxLength);
+    expect(startProps.name?.pattern).toBe(zodStartProps.name?.pattern);
+  });
+
+  test("PID-write failure with failed native stop and detached-shell abort stop failure both surface outcome_unknown without clearing records", async () => {
+    const base = memory();
+    let launches = 0;
+
+    const pidFailStopFailProvider: Provider = {
+      ...base,
+      processMode: "stream",
+      files: {
+        ...base.files,
+        write: async (id, path, data, opts) => {
+          if (path.endsWith("/pid")) {
+            throw new SandboxError("pid write failed", { code: "unavailable" });
+          }
+
+          return base.files.write(id, path, data, opts);
+        },
+      },
+      startProcess: async () => {
+        launches++;
+
+        return {
+          pid: 9000 + launches,
+          wait: () => new Promise(() => {}),
+          stop: async () => {
+            throw new SandboxError("stop rejected", { code: "unavailable" });
+          },
+        };
+      },
+    };
+
+    await using box = await createSandbox(pidFailStopFailProvider);
+
+    await expect(box.start("sleep 60", { name: "pid-fail" })).rejects.toMatchObject({
+      code: "outcome_unknown",
+    });
+
+    // Record stays present so a same-name retry is refused rather than launching a second copy.
+    const procs = await box.processes();
+    expect(procs.some((p) => p.name === "pid-fail")).toBe(true);
+    await expect(box.start("sleep 60", { name: "pid-fail" })).rejects.toMatchObject({
+      code: "invalid_argument",
+    });
+    expect(launches).toBe(1);
+
+    // Detached-shell start() abort when stopOwnedScript fails must throw outcome_unknown and leave handle running.
+    const sh = await shellProvider();
+
+    const failStopShell: Provider = {
+      ...sh,
+      exec: async (id, opts) => {
+        if (opts.command.includes("kill -TERM")) {
+          return { exitCode: 1, timedOut: false };
+        }
+
+        return sh.exec(id, opts);
+      },
+    };
+
+    await using shBox = await createSandbox(failStopShell);
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 80);
+
+    await expect(
+      shBox.start("sleep 30", {
+        name: "shell-abort-fail",
+        ready: { log: /NEVER_READY/ },
+        readyTimeoutMs: 5000,
+        signal: ac.signal,
+      }),
+    ).rejects.toMatchObject({ code: "outcome_unknown" });
+
+    const shProcs = await shBox.processes();
+    expect(shProcs.find((p) => p.name === "shell-abort-fail")?.status).toBe("running");
+
+    // Clean up via the unwrapped shell provider so no background sleep lingers.
+    const stopRes = await sh.exec(shBox.id, {
+      command: "pkill -f 'sleep 30' 2>/dev/null || true",
+      cwd: "/workspace",
+      env: {},
+      timeoutMs: 5000,
+      onChunk() {},
+    });
+
+    expect(stopRes.timedOut).toBe(false);
+  });
+
+  test("serveMcpStdio attaches rejection handler to in-flight iterator.next() on abort", async () => {
+    await using box = await createSandbox(memory());
+    const server = createSandboxMcpServer(box);
+    const ac = new AbortController();
+    let rejectNext!: (err: Error) => void;
+
+    const rejectingStdin: AsyncIterable<string> = {
+      [Symbol.asyncIterator]() {
+        return {
+          next() {
+            return new Promise<IteratorResult<string>>((_resolve, reject) => {
+              rejectNext = reject;
+            });
+          },
+          return() {
+            return Promise.resolve({ done: true, value: undefined });
+          },
+        };
+      },
+    };
+
+    let unhandledCount = 0;
+
+    const onUnhandled = () => {
+      unhandledCount++;
+    };
+
+    process.once("unhandledRejection", onUnhandled);
+
+    try {
+      const serving = serveMcpStdio(server, {
+        input: rejectingStdin,
+        write: () => true,
+        signal: ac.signal,
+      });
+
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      ac.abort();
+      await serving;
+      rejectNext(new Error("late stdin error after abort"));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(unhandledCount).toBe(0);
+    } finally {
+      process.removeListener("unhandledRejection", onUnhandled);
+    }
   });
 });

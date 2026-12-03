@@ -1002,4 +1002,68 @@ describe("sandbox-sdk CLI", () => {
     expect(code).toBe(130);
     expect(blockedDestroys).toBe(1);
   });
+
+  test("run --keep prints kept sandbox ID to stderr, mcp validates --id/--key before credentials, and Modal TOML rejects invalid comment control chars", async () => {
+    const base = memory();
+
+    const keepIo = makeIo({
+      providers: { memory: () => base },
+    });
+
+    expect(await runCli(["run", "--provider", "memory", "--keep", "echo hi"], keepIo.io)).toBe(0);
+    expect(keepIo.getStdout()).toBe("hi\n");
+    expect(keepIo.getStderr()).toMatch(/^Kept sandbox \S+\n$/);
+
+    // mcp checks mutually exclusive --id and --key BEFORE resolving provider credentials.
+    const conflictIo = makeIo({ env: {} });
+
+    expect(
+      await runCli(["mcp", "--provider", "e2b", "--id", "sbx_1", "--key", "k1"], conflictIo.io),
+    ).toBe(2);
+    expect(conflictIo.getStderr()).toContain("either --id or --key");
+
+    // Modal TOML comments reject bare CR, NUL, and control chars while allowing tabs and CRLF.
+    const tmpDir = mkdtempSync(join(tmpdir(), "modal-toml-comments-"));
+
+    try {
+      const checkModalToml = async (content: string) => {
+        const cfg = join(tmpDir, `modal-${Math.random().toString(36).slice(2)}.toml`);
+        writeFileSync(cfg, content, "utf8");
+
+        const io = makeIo({
+          env: { MODAL_CONFIG_PATH: cfg },
+          resolvePeer: () => true,
+        });
+
+        await runCli(["doctor", "--provider", "modal", "--json"], io.io);
+
+        return z
+          .object({ providers: z.array(z.object({ usable: z.boolean() })) })
+          .parse(JSON.parse(io.getStdout())).providers[0]?.usable;
+      };
+
+      expect(
+        await checkModalToml(
+          '[p]\r\ntoken_id = "ak-1" # ok\tcomment\r\ntoken_secret = "as-1"\r\nactive = true\r\n',
+        ),
+      ).toBe(true);
+      expect(
+        await checkModalToml(
+          '[p]\ntoken_id = "ak-1" # bad\rcomment\ntoken_secret = "as-1"\nactive = true\n',
+        ),
+      ).toBe(false);
+      expect(
+        await checkModalToml(
+          '[p]\ntoken_id = "ak-1"\ntoken_secret = "as-1"\nactive = true\n# bad\u0000nul\n',
+        ),
+      ).toBe(false);
+      expect(
+        await checkModalToml(
+          '[p]\ntoken_id = "ak-1"\ntoken_secret = "as-1"\nactive = true\n# bad\u001fus\n',
+        ),
+      ).toBe(false);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

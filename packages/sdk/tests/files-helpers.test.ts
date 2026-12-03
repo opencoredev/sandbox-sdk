@@ -652,4 +652,50 @@ describe("files.append, files.copy, files.move, files.chmod", () => {
       { code: "outcome_unknown", retryable: false },
     );
   });
+
+  test("enforces 64 MiB combined-file guard on RPC files.append before reading and after growth", async () => {
+    const maxBytes = 64 * 1024 * 1024;
+    const base = memory();
+    let readCalls = 0;
+
+    const trackedProvider: Provider = {
+      ...base,
+      files: {
+        ...base.files,
+        read: async (id, path) => {
+          readCalls++;
+
+          return base.files.read(id, path);
+        },
+        readRange: async (id, path, range) => {
+          readCalls++;
+
+          return (await base.files.read(id, path)).subarray(
+            range.offset,
+            range.offset + range.length,
+          );
+        },
+      },
+    };
+
+    await using box = await createSandbox(trackedProvider);
+    const full = new Uint8Array(maxBytes);
+    await box.files.write("big.bin", full);
+
+    // Exact 64 MiB combined size (appending 0 bytes) succeeds.
+    await box.files.append("big.bin", new Uint8Array(0));
+    expect((await box.files.stat("big.bin")).size).toBe(maxBytes);
+
+    // 64 MiB + 1 byte is rejected BEFORE calling read().
+    readCalls = 0;
+    await expect(box.files.append("big.bin", "x")).rejects.toMatchObject({ code: "unsupported" });
+    expect(readCalls).toBe(0);
+    expect((await box.files.stat("big.bin")).size).toBe(maxBytes);
+
+    // Single append > 64 MiB on a new file is also rejected before reading.
+    await expect(
+      box.files.append("too-big.bin", new Uint8Array(maxBytes + 1)),
+    ).rejects.toMatchObject({ code: "unsupported" });
+    expect(await box.files.exists("too-big.bin")).toBe(false);
+  });
 });

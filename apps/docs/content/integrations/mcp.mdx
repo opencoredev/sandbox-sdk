@@ -49,7 +49,7 @@ This creates a local sandbox, binds the selected tools with redaction enabled, a
 
 ## Handle messages directly
 
-`server.handle(message, context?)` processes a single parsed JSON-RPC 2.0 object without stdio, which makes it easy to embed over HTTP or unit-test with `memory()`:
+`server.handle(message, context?)` processes a parsed JSON-RPC 2.0 object (or a batch array on protocol `2025-03-26`) without stdio, which makes it easy to embed over HTTP or unit-test with `memory()`:
 
 ```ts
 import { createSandbox } from "@opencoredev/sandbox-sdk";

@@ -747,7 +747,7 @@ try:
  pfd,leaf=open_parent(p,create=False)
  try:
   try:
-   fd=os.open(leaf,os.O_RDONLY|NOFOLLOW,dir_fd=pfd)
+   fd=os.open(leaf,os.O_RDONLY|NOFOLLOW|getattr(os,"O_NONBLOCK",0),dir_fd=pfd)
   except OSError as e:
    if e.errno==errno.ELOOP:sys.exit(4)
    if e.errno==errno.ENOENT:sys.exit(2)
@@ -1535,6 +1535,8 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
               );
           }
 
+          const maxRpcAppendBytes = 64 * 1024 * 1024;
+
           await withAppendLock(dest, async () => {
             await rejectSymlinkAncestors(dest);
             const existing = await statOptional(dest);
@@ -1543,7 +1545,31 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
 
             if (existing?.type === "directory") invalid(`Cannot append to directory ${path}`);
 
-            const before = existing ? await fs.read(id, dest) : new Uint8Array(0);
+            if (
+              bytes.length > maxRpcAppendBytes ||
+              (existing?.size ?? 0) + bytes.length > maxRpcAppendBytes
+            ) {
+              throw new SandboxError(
+                `File append exceeds the 64 MiB RPC fallback limit at ${path}. Use a provider with shell append or rotate the file.`,
+                { code: "unsupported" },
+              );
+            }
+
+            const maxExisting = maxRpcAppendBytes - bytes.length;
+
+            const before = existing
+              ? fs.readRange
+                ? await fs.readRange(id, dest, { offset: 0, length: maxExisting + 1 })
+                : await fs.read(id, dest)
+              : new Uint8Array(0);
+
+            if (before.length + bytes.length > maxRpcAppendBytes) {
+              throw new SandboxError(
+                `File append exceeds the 64 MiB RPC fallback limit at ${path}. Use a provider with shell append or rotate the file.`,
+                { code: "unsupported" },
+              );
+            }
+
             const combined = new Uint8Array(before.length + bytes.length);
             combined.set(before, 0);
             combined.set(bytes, before.length);
