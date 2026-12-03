@@ -1541,8 +1541,10 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
               await fs.write(id, dest, combined, options);
             } catch (error) {
               // Mode-aware or multi-step provider writes (e.g. upload then chmod) can commit bytes
-              // before a follow-up request fails; only upfront non-mutation refusals stay retry-free.
-              if (error instanceof SandboxError && refusedCodes.has(error.code)) throw error;
+              // before a follow-up request fails (including retryable 429/503); only non-retryable
+              // upfront refusals stay unmapped so withRetry can never replay a committed append.
+              if (error instanceof SandboxError && !error.retryable && refusedCodes.has(error.code))
+                throw error;
               throw new SandboxError(
                 `File append outcome unknown at ${path}. The write may have committed before the provider failed. Read the file to check its state before retrying.`,
                 {

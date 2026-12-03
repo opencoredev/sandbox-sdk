@@ -142,7 +142,7 @@ Global options:
   -h, --help                    Show help (pass after a command for command-specific help)
 
 Shared command options:
-  --provider <name>             Provider name or SANDBOX_PROVIDER (doctor, run, exec, list, mcp)
+  --provider <name>             Provider name (doctor, run, exec, list, mcp; SANDBOX_PROVIDER for run, exec, list, mcp)
   --json                        Print machine-readable JSON (doctor, providers, run, exec, list)
 
 Providers options:
@@ -151,13 +151,15 @@ Providers options:
 List options:
   --label KEY=VALUE             Filter labels for list (repeatable)
 
+Run options:
+  --key <key>                   Get-or-create key (leaves sandbox running on exit)
+  --keep                        Close instead of destroying the sandbox after run
+  --network all|none            Network policy
+  --size small|medium|large     Machine size preset
+
 Run / exec options:
   --cwd <dir>                   Working directory inside sandbox (default: /workspace)
   --env KEY=VALUE               Environment variable (repeatable)
-  --key <key>                   Get-or-create key for run (leaves sandbox running on exit)
-  --keep                        Close instead of destroying the sandbox after run
-  --network all|none            Network policy for run
-  --size small|medium|large     Machine size preset for run
 
 Run / exec / mcp options:
   --timeout-ms <ms>             Command timeout in milliseconds

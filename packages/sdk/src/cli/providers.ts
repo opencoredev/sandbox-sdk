@@ -1,3 +1,4 @@
+import { createPrivateKey } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -14,6 +15,8 @@ interface ModalProfileEntry {
   oauth_jwt_key?: string;
 }
 
+const TOML_BARE_KEY = /^[A-Za-z0-9_-]+$/;
+
 function unquoteTomlString(raw: string): string | undefined {
   const trimmed = raw.trim();
 
@@ -28,13 +31,57 @@ function unquoteTomlString(raw: string): string | undefined {
   }
 
   if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
-    return trimmed.slice(1, -1);
+    const inner = trimmed.slice(1, -1);
+
+    if (inner.includes("'")) return undefined;
+
+    return inner;
   }
 
   return undefined;
 }
 
-function stripTomlComment(line: string): string {
+function parseTomlKey(raw: string): string | undefined {
+  const trimmed = raw.trim();
+
+  if (!trimmed) return undefined;
+
+  if (trimmed.startsWith('"') || trimmed.startsWith("'")) return unquoteTomlString(trimmed);
+
+  return TOML_BARE_KEY.test(trimmed) ? trimmed : undefined;
+}
+
+function findUnquotedChar(line: string, target: string): number {
+  let inDouble = false;
+  let inSingle = false;
+  let escaped = false;
+
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+
+    if (inDouble) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+    } else if (inSingle) {
+      if (ch === "'") inSingle = false;
+    } else if (ch === target) {
+      return i;
+    } else if (ch === '"') {
+      inDouble = true;
+    } else if (ch === "'") {
+      inSingle = true;
+    }
+  }
+
+  return -1;
+}
+
+function stripTomlComment(line: string): string | undefined {
   let inDouble = false;
   let inSingle = false;
   let escaped = false;
@@ -61,7 +108,30 @@ function stripTomlComment(line: string): string {
     }
   }
 
+  // Unterminated single-line quote is a TOML syntax error.
+  if (inDouble || inSingle) return undefined;
+
   return line;
+}
+
+function isValidTomlScalar(raw: string): boolean {
+  const value = raw.trim();
+
+  if (!value) return false;
+
+  if (value === "true" || value === "false") return true;
+
+  if (unquoteTomlString(value) !== undefined) return true;
+
+  if (/^[+-]?(?:\d[\d_]*)(?:\.\d[\d_]*)?(?:[eE][+-]?\d[\d_]*)?$/.test(value)) return true;
+
+  if (
+    (value.startsWith("[") && value.endsWith("]")) ||
+    (value.startsWith("{") && value.endsWith("}"))
+  )
+    return true;
+
+  return false;
 }
 
 function readModalProfiles(configPath: string): Map<string, ModalProfileEntry> {
@@ -74,35 +144,117 @@ function readModalProfiles(configPath: string): Map<string, ModalProfileEntry> {
     return profiles;
   }
 
+  const lines = text.split(/\r?\n/);
   let current: ModalProfileEntry | undefined;
+  let index = 0;
 
-  for (const rawLine of text.split(/\r?\n/)) {
-    const line = stripTomlComment(rawLine).trim();
+  // Match smol-toml behavior in the modal peer: any syntax error discards the entire file.
+  while (index < lines.length) {
+    const rawLine = lines[index] ?? "";
+    index++;
+
+    const trimmedRaw = rawLine.trim();
+
+    if (!trimmedRaw || trimmedRaw.startsWith("#")) continue;
+
+    const eqRaw = findUnquotedChar(rawLine, "=");
+
+    if (eqRaw > 0) {
+      const keyPart = rawLine.slice(0, eqRaw);
+      const valRaw = rawLine.slice(eqRaw + 1).trim();
+
+      if (valRaw.startsWith('"""') || valRaw.startsWith("'''")) {
+        const delim = valRaw.slice(0, 3);
+        const key = parseTomlKey(keyPart);
+
+        if (!key) return new Map();
+
+        let rest = valRaw.slice(3);
+
+        if (rest === "") {
+          if (index >= lines.length) return new Map();
+          rest = lines[index] ?? "";
+          index++;
+        }
+
+        let body = "";
+        let closed = false;
+
+        while (true) {
+          const closeIdx = rest.indexOf(delim);
+
+          if (closeIdx >= 0) {
+            body += rest.slice(0, closeIdx);
+            const trailing = stripTomlComment(rest.slice(closeIdx + 3));
+
+            if (trailing === undefined || trailing.trim() !== "") return new Map();
+            closed = true;
+            break;
+          }
+
+          body += `${rest}\n`;
+
+          if (index >= lines.length) break;
+          rest = lines[index] ?? "";
+          index++;
+        }
+
+        if (!closed) return new Map();
+
+        if (current) {
+          const decoded =
+            delim === '"""' ? unquoteTomlString(`"${body.replaceAll("\n", "\\n")}"`) : body;
+
+          if (decoded === undefined) return new Map();
+
+          if (
+            key === "token_id" ||
+            key === "token_secret" ||
+            key === "oauth_refresh_token" ||
+            key === "oauth_client_id" ||
+            key === "oauth_client_secret" ||
+            key === "oauth_jwt_key"
+          ) {
+            current[key] = decoded;
+          }
+        }
+
+        continue;
+      }
+    }
+
+    const stripped = stripTomlComment(rawLine);
+
+    if (stripped === undefined) return new Map();
+
+    const line = stripped.trim();
 
     if (!line) continue;
 
-    if (line.startsWith("[") && line.endsWith("]") && !line.startsWith("[[")) {
-      const inner = line.slice(1, -1).trim();
-      const name = unquoteTomlString(inner) ?? inner;
+    if (line.startsWith("[")) {
+      if (!line.endsWith("]") || line.startsWith("[[")) return new Map();
+      const name = parseTomlKey(line.slice(1, -1));
 
-      if (name) {
-        current = profiles.get(name) ?? {};
-        profiles.set(name, current);
-      } else {
-        current = undefined;
-      }
+      if (!name || profiles.has(name)) return new Map();
 
+      current = {};
+      profiles.set(name, current);
       continue;
     }
 
-    if (!current) continue;
+    const eq = findUnquotedChar(line, "=");
 
-    const eq = line.indexOf("=");
+    if (eq <= 0) return new Map();
 
-    if (eq <= 0) continue;
+    const key = parseTomlKey(line.slice(0, eq));
 
-    const key = line.slice(0, eq).trim();
+    if (!key) return new Map();
+
     const value = line.slice(eq + 1).trim();
+
+    if (!isValidTomlScalar(value)) return new Map();
+
+    if (!current) continue;
 
     if (key === "active") {
       if (value === "true") current.active = true;
@@ -122,6 +274,19 @@ function readModalProfiles(configPath: string): Map<string, ModalProfileEntry> {
   }
 
   return profiles;
+}
+
+/** Match Modal peer's parseOAuthJwtKey(): valid RSA private key >= 2048 bits. */
+function isValidModalOAuthJwtKey(privateKeyPem: string): boolean {
+  try {
+    const key = createPrivateKey(privateKeyPem.replaceAll("\\n", "\n"));
+
+    return (
+      key.asymmetricKeyType === "rsa" && (key.asymmetricKeyDetails?.modulusLength ?? 0) >= 2048
+    );
+  } catch {
+    return false;
+  }
 }
 
 function isModalConfigured(env: CliEnv): boolean {
@@ -162,9 +327,13 @@ function isModalConfigured(env: CliEnv): boolean {
   if (hasToken && hasOAuth) return false;
 
   if (hasOAuth) {
-    return Boolean(
-      oauthRefreshToken && oauthClientId && Boolean(oauthClientSecret) !== Boolean(oauthJwtKey),
-    );
+    if (!oauthRefreshToken || !oauthClientId) return false;
+
+    if (Boolean(oauthClientSecret) === Boolean(oauthJwtKey)) return false;
+
+    if (oauthJwtKey && !isValidModalOAuthJwtKey(oauthJwtKey)) return false;
+
+    return true;
   }
 
   return Boolean(tokenId && tokenSecret);

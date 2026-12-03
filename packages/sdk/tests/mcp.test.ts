@@ -1078,4 +1078,116 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     expect(running?.status).toBe("running");
     await replacement.stop();
   });
+
+  test("processes cancellation in chunk 3 even after 17 busy pings fill the write window under a held writer", async () => {
+    await using box = await createSandbox(memory());
+    let releaseWriter!: () => void;
+
+    const writerGate = new Promise<void>((resolve) => {
+      releaseWriter = resolve;
+    });
+
+    const out: JsonObject[] = [];
+    let chunk3Yielded = false;
+
+    async function* filledWriteQueueStream() {
+      yield `${JSON.stringify({ jsonrpc: "2.0", id: "slow", method: "tools/call", params: { name: "run", arguments: { command: "sleep 5" } } })}\n`;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      // Fill the entire in-flight write window with 17 busy pings while stdout is held.
+      const pings = Array.from({ length: 17 }, (_, idx) =>
+        JSON.stringify({ jsonrpc: "2.0", id: `p-${idx + 1}`, method: "ping" }),
+      );
+
+      yield `${pings.join("\n")}\n`;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      chunk3Yielded = true;
+      yield `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "slow" } })}\n`;
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      releaseWriter();
+    }
+
+    await serveMcpStdio(createSandboxMcpServer(box, { allow: ["run"] }), {
+      input: filledWriteQueueStream(),
+      write: async (line) => {
+        await writerGate;
+        out.push(expectObject(JSON.parse(line)));
+      },
+      maxInFlight: 1,
+      maxQueued: 0,
+    });
+
+    expect(chunk3Yielded).toBe(true);
+    expect(out.some((entry) => entry.id === "slow")).toBe(false);
+    expect(out.filter((entry) => isString(entry.id) && entry.id.startsWith("p-"))).toHaveLength(17);
+  });
+
+  test("cancelled start stops its native process even when post-launch exit stat rejects with unavailable", async () => {
+    const base = memory();
+    let enteredExitStat!: () => void;
+    let releaseExitStat!: () => void;
+    let started = false;
+    let statTripped = false;
+    let stopCalls = 0;
+
+    const exitStatEntered = new Promise<void>((resolve) => {
+      enteredExitStat = resolve;
+    });
+
+    const exitStatGate = new Promise<void>((resolve) => {
+      releaseExitStat = resolve;
+    });
+
+    const baseStartProcess = base.startProcess;
+
+    const flakyStatProvider: Provider = {
+      ...base,
+      startProcess: baseStartProcess
+        ? async (id, opts) => {
+            const hook = await baseStartProcess(id, opts);
+            started = true;
+
+            return {
+              ...hook,
+              stop: async (stopOpts) => {
+                stopCalls++;
+
+                return hook.stop(stopOpts);
+              },
+            };
+          }
+        : undefined,
+      files: {
+        ...base.files,
+        stat: async (id, path) => {
+          if (started && !statTripped && path.endsWith("/stat-abort-svc/exit")) {
+            statTripped = true;
+            enteredExitStat();
+            await exitStatGate;
+            throw new SandboxError("transient stat outage", { code: "unavailable" });
+          }
+
+          return base.files.stat(id, path);
+        },
+      },
+    };
+
+    await using box = await createSandbox(flakyStatProvider);
+    const ac = new AbortController();
+
+    const pending = box.start("sleep 30", {
+      name: "stat-abort-svc",
+      ready: { log: /never-printed/ },
+      signal: ac.signal,
+    });
+
+    await exitStatEntered;
+    ac.abort();
+    releaseExitStat();
+
+    await expect(pending).rejects.toMatchObject({ code: "aborted" });
+    expect(stopCalls).toBe(1);
+    const proc = (await box.processes()).find((entry) => entry.name === "stat-abort-svc");
+    expect(proc?.status).not.toBe("running");
+  });
 });

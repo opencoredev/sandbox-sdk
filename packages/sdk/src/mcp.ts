@@ -738,14 +738,88 @@ export async function serveMcpStdio(
     enqueueSingle(parsed);
   }
 
+  const iterator = input[Symbol.asyncIterator]();
+  let nextChunkPromise: Promise<IteratorResult<Uint8Array | string>> | undefined;
+  let inputDone = false;
+  let deferredInput = "";
+  let deferredBytes = 0;
+
+  const pullNextChunk = (): Promise<IteratorResult<Uint8Array | string>> => {
+    if (!nextChunkPromise) {
+      nextChunkPromise = iterator.next().then((result) => {
+        nextChunkPromise = undefined;
+
+        if (result.done) inputDone = true;
+
+        return result;
+      });
+    }
+
+    return nextChunkPromise;
+  };
+
+  function extractCancellationsFromDeferred(): void {
+    let cursor = 0;
+    let kept = "";
+
+    while (cursor < deferredInput.length) {
+      const nl = deferredInput.indexOf("\n", cursor);
+
+      if (nl === -1) {
+        kept += deferredInput.slice(cursor);
+        break;
+      }
+
+      const line = deferredInput.slice(cursor, nl);
+
+      if (isCancellationLine(line)) {
+        dispatchLine(line);
+      } else {
+        kept += `${line}\n`;
+      }
+
+      cursor = nl + 1;
+    }
+
+    deferredInput = kept;
+    deferredBytes = Buffer.byteLength(deferredInput);
+  }
+
   async function pauseForWriteCapacity(): Promise<boolean> {
-    const limit = inFlight.size === 0 ? maxPendingWrites : maxInFlightWrites;
+    while (!signal?.aborted) {
+      const limit = inFlight.size === 0 ? maxPendingWrites : maxInFlightWrites;
 
-    if (pendingWrites < limit) return true;
+      if (pendingWrites < limit) return true;
 
-    const waited = await raceAbort(waitForWriteCapacity(limit), signal);
+      if (inFlight.size === 0 || inputDone || deferredBytes >= maxBytes) {
+        const waited = await raceAbort(waitForWriteCapacity(limit), signal);
 
-    return waited !== "aborted" && !signal?.aborted;
+        if (waited === "aborted" || signal?.aborted) return false;
+        continue;
+      }
+
+      // While a request is in flight and outbound writes are backed up, keep pulling
+      // incoming chunks (up to maxBytes deferred) so notifications/cancelled still arrives
+      // immediately even when the writer is held.
+      const capReady = waitForWriteCapacity(limit).then(() => "capacity" as const);
+      const chunkReady = pullNextChunk().then((step) => ({ kind: "chunk" as const, step }));
+      const raced = await raceAbort(Promise.race([capReady, chunkReady]), signal);
+
+      if (raced === "aborted" || signal?.aborted) return false;
+
+      if (raced === "capacity") continue;
+
+      if (raced.step.done) continue;
+      const chunk = raced.step.value;
+      const text = isString(chunk) ? chunk : decoder.decode(chunk, { stream: true });
+
+      if (text) {
+        deferredInput += text;
+        extractCancellationsFromDeferred();
+      }
+    }
+
+    return false;
   }
 
   function isCancellationLine(line: string): boolean {
@@ -871,18 +945,36 @@ export async function serveMcpStdio(
   const onSignalAbort = () => abortAll();
   signal?.addEventListener("abort", onSignalAbort, { once: true });
 
-  const iterator = input[Symbol.asyncIterator]();
-
   try {
     while (true) {
-      // Pause reading between chunks when writes are backed up and nothing is in flight to cancel,
-      // or when in-flight rejection writes have hit the bounded output window.
-      if (!(await pauseForWriteCapacity())) {
-        void iterator.return?.().catch(() => {});
-        break;
+      if (deferredInput.length > 0) {
+        const pending = deferredInput;
+        deferredInput = "";
+        deferredBytes = 0;
+        await feedText(pending);
+
+        if (signal?.aborted) {
+          void iterator.return?.().catch(() => {});
+          break;
+        }
+
+        continue;
       }
 
-      const step = await raceAbort(iterator.next(), signal);
+      if (inputDone) break;
+
+      // Only pause before reading when nothing is in flight to cancel; while requests are in flight,
+      // keep reading incoming chunks so cancellations arrive immediately even with a held writer.
+      if (inFlight.size === 0 && pendingWrites >= maxPendingWrites) {
+        const waited = await raceAbort(waitForWriteCapacity(maxPendingWrites), signal);
+
+        if (waited === "aborted" || signal?.aborted) {
+          void iterator.return?.().catch(() => {});
+          break;
+        }
+      }
+
+      const step = await raceAbort(pullNextChunk(), signal);
 
       if (step === "aborted" || signal?.aborted) {
         void iterator.return?.().catch(() => {});
@@ -901,9 +993,16 @@ export async function serveMcpStdio(
     }
   } finally {
     if (!signal?.aborted) {
+      if (deferredInput.length > 0) {
+        const pending = deferredInput;
+        deferredInput = "";
+        deferredBytes = 0;
+        await feedText(pending);
+      }
+
       const finalTail = decoder.decode();
 
-      if (finalTail || pendingHighSurrogate) await feedText(finalTail, true);
+      if (!signal?.aborted && (finalTail || pendingHighSurrogate)) await feedText(finalTail, true);
 
       if (!signal?.aborted && !discarding && buffered) dispatchLine(buffered);
     }

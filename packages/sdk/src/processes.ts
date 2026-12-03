@@ -16,6 +16,7 @@ import {
   recordSetupScript,
   redactionSedScript,
   secretLinesText,
+  stopOwnedScript,
   supervisorScript,
 } from "./shell/process-records.js";
 
@@ -906,6 +907,9 @@ export function makeProcesses(
             await provider.files
               .remove(id, `${dir}/spec.json`, { recursive: false })
               .catch(() => {});
+
+            if (startSignal?.aborted)
+              throw new SandboxError("Process start aborted.", { code: "aborted" });
             throw error;
           }
         } else {
@@ -923,6 +927,9 @@ export function makeProcesses(
           } catch (error) {
             controller?.state("failed");
             controller?.ready(false);
+
+            if (startSignal?.aborted)
+              throw new SandboxError("Process start aborted.", { code: "aborted" });
             throw error;
           }
 
@@ -1197,34 +1204,38 @@ export function makeProcesses(
           }
         }
 
+        let abortCleaned = false;
+
         const abortOwned = async (): Promise<never> => {
-          if (launched) {
-            const stillOwned = await isStillOwned();
+          if (launched && !abortCleaned) {
+            abortCleaned = true;
 
-            if (stillOwned) {
-              if (ownedHook) {
-                await ownedHook.stop({ graceMs: 1000 }).catch(() => {});
-
-                if (native.get(options.name) === ownedHook) native.delete(options.name);
-
-                if (await isStillOwned()) {
-                  if (!(await files.exists(`${dir}/exit`)))
-                    await files.write(`${dir}/exit`, "143").catch(() => {});
-                  await provider.files
-                    .remove(id, `${dir}/redact.sed`, { recursive: false })
-                    .catch(() => {});
-                  await provider.files
-                    .remove(id, `${dir}/redact.txt`, { recursive: false })
-                    .catch(() => {});
-                  controller?.state("exited");
-                  controller?.ready(false);
-                }
-              } else if (!(await files.exists(`${dir}/exit`)) && (await isStillOwned())) {
-                await handle.stop().catch(() => {});
-              }
-            } else if (ownedHook) {
-              // A replacement launch already owns the named record; stop only our detached hook.
+            if (ownedHook) {
               await ownedHook.stop({ graceMs: 1000 }).catch(() => {});
+
+              if (native.get(options.name) === ownedHook) native.delete(options.name);
+
+              if (await isStillOwned()) {
+                if (!(await files.exists(`${dir}/exit`)))
+                  await files.write(`${dir}/exit`, "143").catch(() => {});
+                await provider.files
+                  .remove(id, `${dir}/redact.sed`, { recursive: false })
+                  .catch(() => {});
+                await provider.files
+                  .remove(id, `${dir}/redact.txt`, { recursive: false })
+                  .catch(() => {});
+                controller?.state("exited");
+                controller?.ready(false);
+              }
+            } else {
+              // Atomically verify launchId and stop under the guest record lock so a
+              // replacement started after this launch exited can never be signalled.
+              await exec(stopOwnedScript({ dir, launchId, graceMs: 1000 })).catch(() => {});
+
+              if (await isStillOwned()) {
+                controller?.state("exited");
+                controller?.ready(false);
+              }
             }
           }
 
@@ -1250,102 +1261,114 @@ export function makeProcesses(
           }
         };
 
-        if (startSignal?.aborted) await abortOwned();
+        try {
+          if (startSignal?.aborted) return await abortOwned();
 
-        if (!options.ready) {
-          // Native hooks get the same ~100 ms window the shell launcher checks in the guest.
-          if (early === undefined && hookExit)
-            await raceStartAbort(Promise.race([hookExit, delay(100)]));
+          if (!options.ready) {
+            // Native hooks get the same ~100 ms window the shell launcher checks in the guest.
+            if (early === undefined && hookExit)
+              await raceStartAbort(Promise.race([hookExit, delay(100)]));
 
-          if (startSignal?.aborted) await abortOwned();
-          const code = launched ? early : 1;
-          controller?.state(code === undefined ? "running" : code === 0 ? "exited" : "failed");
-          controller?.ready(code === undefined || code === 0);
+            if (startSignal?.aborted) return await abortOwned();
+            const code = launched ? early : 1;
+            controller?.state(code === undefined ? "running" : code === 0 ? "exited" : "failed");
+            controller?.ready(code === undefined || code === 0);
 
-          return;
-        }
+            return;
+          }
 
-        if (launched) controller?.state("running");
-        const end = Date.now() + (options.readyTimeoutMs ?? 60_000);
-        let readyCursor: string | undefined;
-        let readyTail = "";
-        let exited = false;
-        const lastLines = () => readyTail.replace(/\n$/, "").split("\n").slice(-50).join("\n");
+          if (launched) controller?.state("running");
+          const end = Date.now() + (options.readyTimeoutMs ?? 60_000);
+          let readyCursor: string | undefined;
+          let readyTail = "";
+          let exited = false;
+          const lastLines = () => readyTail.replace(/\n$/, "").split("\n").slice(-50).join("\n");
 
-        do {
-          if (startSignal?.aborted) await abortOwned();
+          do {
+            if (startSignal?.aborted) return await abortOwned();
 
-          const pageOutcome = await raceStartAbort(
-            handle.logs({ after: readyCursor, maxBytes: 1_048_576 }),
-          );
-
-          if (pageOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
-          const page = pageOutcome;
-          readyCursor = page.nextCursor;
-          readyTail = Buffer.from(readyTail + page.text)
-            .subarray(-262_144)
-            .toString();
-          exited = await files.exists(`${dir}/exit`);
-
-          if (startSignal?.aborted) await abortOwned();
-
-          if (exited && page.truncated) continue;
-
-          if (exited) {
-            const current = await info(options.name);
-            controller?.state(current.status);
-            throw new SandboxError(
-              `Process exited before readiness. Exit ${current.exitCode}. Check the last logs: ${lastLines()}`,
-              { code: "process_exited" },
+            const pageOutcome = await raceStartAbort(
+              handle.logs({ after: readyCursor, maxBytes: 1_048_576 }),
             );
-          }
 
-          if ("log" in options.ready) {
-            options.ready.log.lastIndex = 0;
+            if (pageOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
+            const page = pageOutcome;
+            readyCursor = page.nextCursor;
+            readyTail = Buffer.from(readyTail + page.text)
+              .subarray(-262_144)
+              .toString();
 
-            if (options.ready.log.test(readyTail)) {
-              controller?.ready(true);
+            const exitedOutcome = await raceStartAbort(files.exists(`${dir}/exit`));
 
-              return;
-            }
-          } else if (port) {
-            try {
-              // Placeholder previews are never served, so issuing the URL is the readiness signal.
-              const previewOutcome = await raceStartAbort(
-                preview(
-                  port,
-                  provider.previewMode === "placeholder"
-                    ? {}
-                    : {
-                        path: "http" in options.ready ? options.ready.http.path : undefined,
-                        waitMs: Math.max(1, Math.min(5000, end - Date.now())),
-                      },
-                ),
+            if (exitedOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
+            exited = exitedOutcome;
+
+            if (exited && page.truncated) continue;
+
+            if (exited) {
+              const infoOutcome = await raceStartAbort(info(options.name));
+
+              if (infoOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
+              controller?.state(infoOutcome.status);
+              throw new SandboxError(
+                `Process exited before readiness. Exit ${infoOutcome.exitCode}. Check the last logs: ${lastLines()}`,
+                { code: "process_exited" },
               );
-
-              if (previewOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
-              const access = previewOutcome;
-              controller?.access(access.url);
-              controller?.ready(true);
-
-              return;
-            } catch (error) {
-              if (startSignal?.aborted) await abortOwned();
-
-              if (!(error instanceof SandboxError) || error.code !== "port_not_ready") throw error;
             }
-          }
 
-          if (Date.now() >= end) break;
-          await raceStartAbort(delay(25));
-        } while (exited || Date.now() <= end);
+            if ("log" in options.ready) {
+              options.ready.log.lastIndex = 0;
 
-        if (startSignal?.aborted) await abortOwned();
+              if (options.ready.log.test(readyTail)) {
+                controller?.ready(true);
 
-        throw new SandboxError(
-          `Process is still running but readiness timed out. No readiness signal arrived. Inspect logs: ${lastLines()}`,
-          { code: "timeout" },
-        );
+                return;
+              }
+            } else if (port) {
+              try {
+                // Placeholder previews are never served, so issuing the URL is the readiness signal.
+                const previewOutcome = await raceStartAbort(
+                  preview(
+                    port,
+                    provider.previewMode === "placeholder"
+                      ? {}
+                      : {
+                          path: "http" in options.ready ? options.ready.http.path : undefined,
+                          waitMs: Math.max(1, Math.min(5000, end - Date.now())),
+                        },
+                  ),
+                );
+
+                if (previewOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
+                const access = previewOutcome;
+                controller?.access(access.url);
+                controller?.ready(true);
+
+                return;
+              } catch (error) {
+                if (startSignal?.aborted) return await abortOwned();
+
+                if (!(error instanceof SandboxError) || error.code !== "port_not_ready")
+                  throw error;
+              }
+            }
+
+            if (Date.now() >= end) break;
+            await raceStartAbort(delay(25));
+          } while (exited || Date.now() <= end);
+
+          if (startSignal?.aborted) return await abortOwned();
+
+          throw new SandboxError(
+            `Process is still running but readiness timed out. No readiness signal arrived. Inspect logs: ${lastLines()}`,
+            { code: "timeout" },
+          );
+        } catch (error) {
+          if (error instanceof SandboxError && error.code === "aborted") throw error;
+
+          if (startSignal?.aborted) return await abortOwned();
+          throw error;
+        }
       };
 
       await launch(options.signal);

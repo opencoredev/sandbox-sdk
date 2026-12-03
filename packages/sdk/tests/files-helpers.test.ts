@@ -433,7 +433,7 @@ describe("files.append, files.copy, files.move, files.chmod", () => {
     expect((await box3.files.stat("ro-copy")).mode).toBe(0o555);
   });
 
-  test("restores original destination on partial RPC remove and returns outcome_unknown if rollback remove fails", async () => {
+  test("restores original destination on recoverable partial RPC remove", async () => {
     const base4 = memory();
     let failRemoveOnce = true;
 
@@ -459,9 +459,9 @@ describe("files.append, files.copy, files.move, files.chmod", () => {
       code: "unavailable",
     });
     expect(await box4.files.read("dst/keep.txt")).toBe("precious");
+  });
 
-    // If rollback removal of the partially written replacement fails, throw non-retryable outcome_unknown
-    // instead of restoring into a mixed tree and returning the original retryable error.
+  test("returns outcome_unknown when RPC rollback removal of a partial replacement fails", async () => {
     const baseMixed = memory();
     let removeDstCalls = 0;
 
@@ -502,7 +502,7 @@ describe("files.append, files.copy, files.move, files.chmod", () => {
     });
   });
 
-  test("prevents mode-aware RPC append replay even when a follow-up failure carries ECONNREFUSED cause", async () => {
+  test("prevents mode-aware RPC append replay after ECONNREFUSED or retryable quota follow-up failure", async () => {
     const base5 = memory();
     let failWriteOnce = true;
 
@@ -537,6 +537,36 @@ describe("files.append, files.copy, files.move, files.chmod", () => {
       withRetry(() => box5.files.append("once2.log", "A", { mode: 0o600 }), { attempts: 3 }),
     ).rejects.toMatchObject({ code: "outcome_unknown", retryable: false });
     expect(await box5.files.read("once2.log")).toBe("A");
+
+    // A retryable quota (HTTP 429) error from a follow-up chmod must also never replay the write.
+    const baseQuota = memory();
+    let failQuotaOnce = true;
+
+    const rateLimitedFollowUp: Provider = {
+      ...baseQuota,
+      files: {
+        ...baseQuota.files,
+        writeSupportsMode: true,
+        write: async (id, path, data, opts) => {
+          await baseQuota.files.write(id, path, data, opts);
+
+          if (failQuotaOnce && path === "/workspace/once429.log") {
+            failQuotaOnce = false;
+            throw new SandboxError("rate limited on follow-up chmod", {
+              code: "quota",
+              retryable: true,
+            });
+          }
+        },
+      },
+    };
+
+    await using boxQuota = await createSandbox(rateLimitedFollowUp);
+
+    await expect(
+      withRetry(() => boxQuota.files.append("once429.log", "A", { mode: 0o600 }), { attempts: 3 }),
+    ).rejects.toMatchObject({ code: "outcome_unknown", retryable: false });
+    expect(await boxQuota.files.read("once429.log")).toBe("A");
   });
 
   test("cleans up hidden backup directory when overwriting an owner-owned mode-0555 POSIX target", async () => {

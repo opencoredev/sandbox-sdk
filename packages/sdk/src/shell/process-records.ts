@@ -71,6 +71,29 @@ function unlockCommand(lock: string): string {
   return `rm ${lock}/"$lock_me" 2>/dev/null && rmdir ${lock}`;
 }
 
+/** Atomically stop a shell-launched process only if spec.json still carries `launchId`.
+ * Holds the process record lock across the generation check, signal, and exit write so a
+ * replacement launch under the same name can never be signalled by a cancelled predecessor. */
+export function stopOwnedScript(input: { dir: string; launchId: string; graceMs: number }): string {
+  const file = records(input.dir);
+  const token = quote(`"launchId":"${input.launchId}"`);
+  const sed = quote(`${input.dir}/redact.sed`);
+  const txt = quote(`${input.dir}/redact.txt`);
+  const steps = Math.max(1, Math.ceil(input.graceMs / 50));
+
+  return [
+    `[ -f ${file.spec} ] || exit 0`,
+    ...lockLines(file.lock),
+    `trap ${quote(unlockCommand(file.lock))} EXIT`,
+    `grep -Fq ${token} ${file.spec} || exit 0`,
+    `if [ -f ${file.exit} ]; then rm -f ${sed} ${txt}; exit 0; fi`,
+    `p=$(cat ${file.pid} 2>/dev/null || echo 0)`,
+    `if [ -n "$p" ] && [ "$p" -gt 0 ] 2>/dev/null; then kill -TERM -"$p" 2>/dev/null || true; i=0; while kill -0 -"$p" 2>/dev/null && [ "$i" -lt ${steps} ]; do sleep .05; i=$((i+1)); done; kill -KILL -"$p" 2>/dev/null || true; fi`,
+    `[ -f ${file.exit} ] || printf 143 > ${file.exit}`,
+    `rm -f ${sed} ${txt}`,
+  ].join("; ");
+}
+
 /** Print spec.json, a NUL, a `base start size status` header line, then a base64 log window.
  * It takes the writer's lock, so rotation cannot pair a new base with an old log. */
 export function logPageScript(input: {

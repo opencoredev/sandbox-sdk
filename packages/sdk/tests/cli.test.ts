@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
+import { generateKeyPairSync } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -457,6 +458,63 @@ describe("sandbox-sdk CLI", () => {
       });
 
       expect(await runCli(["doctor", "--provider", "modal", "--json"], conflictModal.io)).toBe(1);
+
+      // Quoted TOML keys in an active profile ARE configured.
+      writeFileSync(
+        join(fakeHome, ".modal.toml"),
+        '[default]\nactive = true\n"token_id" = "ak-q"\n"token_secret" = "as-q"\n',
+      );
+
+      const quotedModal = makeIo({
+        env: { HOME: fakeHome },
+        resolvePeer: (pkg) => pkg === "modal",
+      });
+
+      expect(await runCli(["doctor", "--provider", "modal", "--json"], quotedModal.io)).toBe(0);
+
+      // Malformed TOML discards the entire file (matching smol-toml in the Modal peer).
+      writeFileSync(
+        join(fakeHome, ".modal.toml"),
+        '[default]\nactive = true\ntoken_id = "ak-1"\ntoken_secret = "as-1"\n[invalid\n',
+      );
+
+      const malformedModal = makeIo({
+        env: { HOME: fakeHome },
+        resolvePeer: (pkg) => pkg === "modal",
+      });
+
+      expect(await runCli(["doctor", "--provider", "modal", "--json"], malformedModal.io)).toBe(1);
+
+      // Invalid OAuth JWT key is rejected; valid 2048-bit RSA key is accepted.
+      const badJwtModal = makeIo({
+        env: {
+          HOME: join(fakeHome, "no-config"),
+          MODAL_OAUTH_REFRESH_TOKEN: "rt-1",
+          MODAL_OAUTH_CLIENT_ID: "cid-1",
+          MODAL_OAUTH_JWT_KEY: "not-a-pem-key",
+        },
+        resolvePeer: (pkg) => pkg === "modal",
+      });
+
+      expect(await runCli(["doctor", "--provider", "modal", "--json"], badJwtModal.io)).toBe(1);
+
+      const { privateKey } = generateKeyPairSync("rsa", {
+        modulusLength: 2048,
+        privateKeyEncoding: { type: "pkcs8", format: "pem" },
+        publicKeyEncoding: { type: "spki", format: "pem" },
+      });
+
+      const validJwtModal = makeIo({
+        env: {
+          HOME: join(fakeHome, "no-config"),
+          MODAL_OAUTH_REFRESH_TOKEN: "rt-1",
+          MODAL_OAUTH_CLIENT_ID: "cid-1",
+          MODAL_OAUTH_JWT_KEY: privateKey,
+        },
+        resolvePeer: (pkg) => pkg === "modal",
+      });
+
+      expect(await runCli(["doctor", "--provider", "modal", "--json"], validJwtModal.io)).toBe(0);
     } finally {
       rmSync(fakeHome, { recursive: true, force: true });
     }
@@ -494,8 +552,9 @@ describe("sandbox-sdk CLI", () => {
     // Top-level help groups options strictly per supported command.
     const rootHelp = makeIo();
     expect(await runCli(["--help"], rootHelp.io)).toBe(0);
-    expect(rootHelp.getStdout()).toContain("doctor, run, exec, list, mcp");
+    expect(rootHelp.getStdout()).toContain("SANDBOX_PROVIDER for run, exec, list, mcp");
     expect(rootHelp.getStdout()).toContain("doctor, providers, run, exec, list");
+    expect(rootHelp.getStdout()).toContain("Run options:");
     expect(rootHelp.getStdout()).toContain("Run / exec options:");
   });
 
