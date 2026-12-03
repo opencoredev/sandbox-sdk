@@ -13,6 +13,7 @@ import type {
   SnapshotOptions,
 } from "./provider.js";
 import type { Files } from "./files.js";
+import type { SandboxEventListener } from "./events.js";
 import type { Git } from "./git.js";
 import type { ProcessHandle, ProcessInfo, StartOptions } from "./processes.js";
 
@@ -40,10 +41,16 @@ export interface CreateOptions extends Omit<CreateInput, "labels"> {
   keyMode?: "exact" | "best-effort";
   /** Record a "start" checkpoint at create so `files.changes()` works without `since`. Costs one exec. */
   trackChanges?: boolean;
+  /**
+   * Optional lifecycle observer. Receives redacted {@link SandboxEvent} records for create,
+   * commands, files, background processes, previews, pause/resume, snapshots, close, and destroy.
+   * Exceptions or rejected promises from the callback are ignored.
+   */
+  onEvent?: SandboxEventListener;
 }
 
 /** Options for `connectSandbox`. */
-export interface ConnectOptions extends Pick<CreateOptions, "secrets"> {
+export interface ConnectOptions extends Pick<CreateOptions, "secrets" | "onEvent"> {
   /**
    * Read back the secrets recorded at creation so they stay in the environment and redacted. It costs one
    * command, run before the first `run`, `start`, `process`, `files`, or `terminal` call, never on connect.

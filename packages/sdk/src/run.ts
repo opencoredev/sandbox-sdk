@@ -282,6 +282,14 @@ export class OutputBus {
   }
 }
 
+export interface RunObservation {
+  readonly command: string;
+  readonly cwd: string;
+  readonly durationMs: number;
+  readonly result?: RunResult;
+  readonly error?: SandboxError;
+}
+
 /** `guard` runs before each command: it throws when the handle is closed and waits for secret recovery. baseEnv is read per command. */
 export function makeRun(
   provider: Provider,
@@ -290,6 +298,7 @@ export function makeRun(
   baseEnv: Record<string, string>,
   count: (bytes: number) => void,
   guard: () => void | Promise<void> = () => {},
+  onFinish?: (observation: RunObservation) => void,
 ) {
   return (command: string, initial: RunOptions = {}): RunHandle => {
     let options = { ...initial };
@@ -304,119 +313,140 @@ export function makeRun(
       }));
 
     async function execute(streaming: boolean): Promise<RunResult> {
-      await guard();
-      const timeoutMs = options.timeoutMs ?? 120_000;
-      const max = options.maxOutputBytes ?? 1_048_576;
-
-      if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || !Number.isSafeInteger(max) || max < 1)
-        invalid("timeoutMs and maxOutputBytes must be positive");
-      const cwd = pathOf(options.cwd);
       const started = Date.now();
-
-      const stdout = new BufferCap(max),
-        stderr = new BufferCap(max),
-        output = new BufferCap(max * 2);
-
-      const controller = new AbortController();
-      let timedOut = options.signal?.aborted ?? false;
-
-      const abort = () => {
-        timedOut = true;
-        controller.abort();
-      };
-
-      options.signal?.addEventListener("abort", abort, { once: true });
-      const timer = setTimeout(abort, timeoutMs);
-      const activePath = `/tmp/.sandbox-sdk/runs/${crypto.randomUUID()}`;
-      let completed = false;
-      const finish = trackRun(provider.name, id);
-
-      const interleaved = chunkRedactor(
-        redactor,
-        (chunk) => {
-          output.add(chunk.text);
-          bus.emit(chunk);
-        },
-        true,
-      );
-
-      const filter = chunkRedactor(redactor, (chunk) => {
-        (chunk.stream === "stdout" ? stdout : stderr).add(chunk.text);
-        interleaved.push(chunk);
-      });
+      const cwd = pathOf(options.cwd);
 
       try {
-        if (timedOut) controller.abort();
+        await guard();
+        const timeoutMs = options.timeoutMs ?? 120_000;
+        const max = options.maxOutputBytes ?? 1_048_576;
 
-        const result = timedOut
-          ? { exitCode: null, timedOut: true }
-          : await provider.exec(id, {
-              // Pass the exact command as an argument to a fresh shell. User exit,
-              // exec, traps, comments and stdin cannot bypass the parent's cleanup.
-              // Marker mode drains both pipes before removing activity: background descendants
-              // can retain stdout/stderr after the command shell itself has exited. procActivity
-              // adapters need no marker: idle scans find the tag in every live descendant.
-              command: provider.inlineActivity
-                ? command
-                : provider.procActivity
-                  ? taggedCommand(command, provider.commandShell)
-                  : activityCommand(command, activePath, provider.commandShell),
-              cwd,
-              env: { ...baseEnv, ...options.env, ...defaults },
-              stdin: options.stdin,
-              timeoutMs,
-              signal: controller.signal,
-              streaming,
-              envMode: options.env === undefined ? "sandbox" : undefined,
-              activityPath: provider.inlineActivity ? activePath : undefined,
-              onChunk: (chunk) => filter.push(chunk),
-            });
+        if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || !Number.isSafeInteger(max) || max < 1)
+          invalid("timeoutMs and maxOutputBytes must be positive");
 
-        completed =
-          result.exitCode !== null &&
-          result.exitCode >= 0 &&
-          result.exitCode < 128 &&
-          !result.timedOut &&
-          !controller.signal.aborted;
-        timedOut ||= result.timedOut;
-        filter.flush();
-        interleaved.flush();
-        count(stdout.total + stderr.total);
+        const stdout = new BufferCap(max),
+          stderr = new BufferCap(max),
+          output = new BufferCap(max * 2);
 
-        return {
-          ok: !timedOut && result.exitCode === 0,
-          exitCode: timedOut ? null : result.exitCode,
-          stdout: stdout.text(),
-          stderr: stderr.text(),
-          output: output.text(),
-          durationMs: Date.now() - started,
-          truncated:
-            stdout.truncated ||
-            stderr.truncated ||
-            output.truncated ||
-            filter.truncated ||
-            interleaved.truncated,
-          timedOut,
-          cwd,
-          command: redactor.text(command),
+        const controller = new AbortController();
+        let timedOut = options.signal?.aborted ?? false;
+
+        const abort = () => {
+          timedOut = true;
+          controller.abort();
         };
-      } catch (error) {
-        filter.flush();
-        interleaved.flush();
-        const mapped = redactor.error(error, provider.name, id);
-        bus.fail(mapped);
-        throw mapped;
-      } finally {
-        clearTimeout(timer);
-        options.signal?.removeEventListener("abort", abort);
 
-        // Backup for the guest's own EXIT trap, which a kill can skip. The run's result stands.
-        if (!completed && !provider.inlineActivity && !provider.procActivity)
-          await Promise.resolve()
-            .then(() => provider.files.remove(id, activePath, { recursive: true }))
-            .catch(() => {});
-        finish();
-        bus.end();
+        options.signal?.addEventListener("abort", abort, { once: true });
+        const timer = setTimeout(abort, timeoutMs);
+        const activePath = `/tmp/.sandbox-sdk/runs/${crypto.randomUUID()}`;
+        let completed = false;
+        const finish = trackRun(provider.name, id);
+
+        const interleaved = chunkRedactor(
+          redactor,
+          (chunk) => {
+            output.add(chunk.text);
+            bus.emit(chunk);
+          },
+          true,
+        );
+
+        const filter = chunkRedactor(redactor, (chunk) => {
+          (chunk.stream === "stdout" ? stdout : stderr).add(chunk.text);
+          interleaved.push(chunk);
+        });
+
+        try {
+          if (timedOut) controller.abort();
+
+          const result = timedOut
+            ? { exitCode: null, timedOut: true }
+            : await provider.exec(id, {
+                // Pass the exact command as an argument to a fresh shell. User exit,
+                // exec, traps, comments and stdin cannot bypass the parent's cleanup.
+                // Marker mode drains both pipes before removing activity: background descendants
+                // can retain stdout/stderr after the command shell itself has exited. procActivity
+                // adapters need no marker: idle scans find the tag in every live descendant.
+                command: provider.inlineActivity
+                  ? command
+                  : provider.procActivity
+                    ? taggedCommand(command, provider.commandShell)
+                    : activityCommand(command, activePath, provider.commandShell),
+                cwd,
+                env: { ...baseEnv, ...options.env, ...defaults },
+                stdin: options.stdin,
+                timeoutMs,
+                signal: controller.signal,
+                streaming,
+                envMode: options.env === undefined ? "sandbox" : undefined,
+                activityPath: provider.inlineActivity ? activePath : undefined,
+                onChunk: (chunk) => filter.push(chunk),
+              });
+
+          completed =
+            result.exitCode !== null &&
+            result.exitCode >= 0 &&
+            result.exitCode < 128 &&
+            !result.timedOut &&
+            !controller.signal.aborted;
+          timedOut ||= result.timedOut;
+          filter.flush();
+          interleaved.flush();
+          count(stdout.total + stderr.total);
+
+          const outcome: RunResult = {
+            ok: !timedOut && result.exitCode === 0,
+            exitCode: timedOut ? null : result.exitCode,
+            stdout: stdout.text(),
+            stderr: stderr.text(),
+            output: output.text(),
+            durationMs: Date.now() - started,
+            truncated:
+              stdout.truncated ||
+              stderr.truncated ||
+              output.truncated ||
+              filter.truncated ||
+              interleaved.truncated,
+            timedOut,
+            cwd,
+            command: redactor.text(command),
+          };
+
+          onFinish?.({
+            command: outcome.command,
+            cwd,
+            durationMs: outcome.durationMs,
+            result: outcome,
+          });
+
+          return outcome;
+        } catch (error) {
+          filter.flush();
+          interleaved.flush();
+          const mapped = redactor.error(error, provider.name, id);
+          bus.fail(mapped);
+          throw mapped;
+        } finally {
+          clearTimeout(timer);
+          options.signal?.removeEventListener("abort", abort);
+
+          // Backup for the guest's own EXIT trap, which a kill can skip. The run's result stands.
+          if (!completed && !provider.inlineActivity && !provider.procActivity)
+            await Promise.resolve()
+              .then(() => provider.files.remove(id, activePath, { recursive: true }))
+              .catch(() => {});
+          finish();
+          bus.end();
+        }
+      } catch (error) {
+        const mapped = redactor.error(error, provider.name, id);
+        onFinish?.({
+          command: redactor.text(command),
+          cwd,
+          durationMs: Date.now() - started,
+          error: mapped,
+        });
+        throw mapped;
       }
     }
 

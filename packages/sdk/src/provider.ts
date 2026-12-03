@@ -154,6 +154,8 @@ export interface ProviderFiles {
   stat(id: string, path: string): Promise<FileInfo>;
   remove(id: string, path: string, options: { recursive: boolean }): Promise<void>;
   mkdir(id: string, path: string): Promise<void>;
+  /** Apply POSIX permission bits natively when the runtime cannot use guest `chmod`. */
+  chmod?(id: string, path: string, mode: number): Promise<void>;
 }
 
 export interface Preview {

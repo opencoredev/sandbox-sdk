@@ -181,6 +181,9 @@ export function memory(options: MemoryOptions = {}): Provider<MemoryNative, "net
     async mkdir(id, path) {
       mkdir(id, path);
     },
+    async chmod(id, path, mode) {
+      node(id, path).mode = mode;
+    },
   };
 
   const wait: CommandHandler = ({ args, signal }) =>

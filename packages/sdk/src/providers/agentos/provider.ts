@@ -391,6 +391,7 @@ export function createAgentosProvider<V extends AgentosVm>(
           true,
         ),
       stat: (id, path) => safe(id, async (vm) => fileStat(vm, path), true),
+      chmod: (id, path, mode) => safe(id, (vm) => chmod(vm, path, mode), true),
       list: (id, path) =>
         safe(
           id,

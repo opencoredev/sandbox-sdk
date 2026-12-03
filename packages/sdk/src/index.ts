@@ -17,6 +17,7 @@ import type {
   SandboxBase,
 } from "./types.js";
 import { SandboxError, Redactor, invalid, isNotFound } from "./errors.js";
+import { observeAcquire } from "./events.js";
 import { forgetKey, forgetSandbox, knownKey, rememberKey, withKeyLock } from "./keys.js";
 
 export { SandboxError } from "./errors.js";
@@ -61,7 +62,14 @@ export type {
 
 export type { NativeApi, NativeRequestOptions, HttpMethod } from "./native.js";
 
-export type { Files, FileDiff, FileEvent } from "./files.js";
+export type { Files, FileDiff, FileEvent, CopyOptions, MoveOptions } from "./files.js";
+
+export type {
+  SandboxEvent,
+  SandboxEventBase,
+  SandboxEventListener,
+  FileOperation,
+} from "./events.js";
 
 export type {
   ProcessHandle,
@@ -247,6 +255,7 @@ export async function createSandbox(
           locator: _locator,
           keyMode: _keyMode,
           trackChanges: _trackChanges,
+          onEvent: _onEvent,
           ...input
         } = options;
 
@@ -344,9 +353,15 @@ export async function createSandbox(
     }
   }
 
-  if (!options.key) return acquire();
-
-  return withKeyLock(provider, options.key, options, acquire);
+  return observeAcquire(
+    "sandbox.create",
+    options.onEvent,
+    redactor,
+    provider.name,
+    (box) => box.created,
+    options.key,
+    () => (options.key ? withKeyLock(provider, options.key, options, acquire) : acquire()),
+  );
 }
 
 export function connectSandbox<P extends Provider>(
@@ -362,27 +377,37 @@ export async function connectSandbox(
   const redactor = new Redactor();
   redactor.add(Object.values(options.secrets ?? {}));
 
-  try {
-    validate(provider, options);
-    const info = await provider.connect(id);
-    const { makeHandle } = await import("./handle.js");
+  return observeAcquire(
+    "sandbox.connect",
+    options.onEvent,
+    redactor,
+    provider.name,
+    () => options.recoverSecrets === false,
+    undefined,
+    async () => {
+      try {
+        validate(provider, options);
+        const info = await provider.connect(id);
+        const { makeHandle } = await import("./handle.js");
 
-    // A sleeping sandbox's key can't be read on such a provider, so it may be keyed: disposal closes
-    // the handle rather than destroy what may be someone's keyed sandbox.
-    const unread = provider.readsMetadataOnlyWhenRunning === true && info.state !== "running";
+        // A sleeping sandbox's key can't be read on such a provider, so it may be keyed: disposal closes
+        // the handle rather than destroy what may be someone's keyed sandbox.
+        const unread = provider.readsMetadataOnlyWhenRunning === true && info.state !== "running";
 
-    return await makeHandle(
-      provider,
-      info,
-      false,
-      { ...options, key: info.key },
-      redactor,
-      options.recoverSecrets ?? true,
-      unread,
-    );
-  } catch (error) {
-    throw redactor.error(error, provider.name, id);
-  }
+        return await makeHandle(
+          provider,
+          info,
+          false,
+          { ...options, key: info.key },
+          redactor,
+          options.recoverSecrets ?? true,
+          unread,
+        );
+      } catch (error) {
+        throw redactor.error(error, provider.name, id);
+      }
+    },
+  );
 }
 
 export async function listSandboxes(

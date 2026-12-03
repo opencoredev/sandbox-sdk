@@ -5,6 +5,7 @@ import { promisify } from "node:util";
 import { promises as local } from "node:fs";
 import type { Provider, FileEvent, FileInfo, WriteOptions } from "./provider.js";
 import { SandboxError, invalid, isNotFound, type ErrorCode, type Redactor } from "./errors.js";
+import type { FileOperation } from "./events.js";
 import { neverSent } from "./http.js";
 import { pathOf, defaults } from "./run.js";
 import { quote } from "./shared/shell.js";
@@ -19,12 +20,32 @@ export interface FileDiff {
   patch: string;
 }
 
+export interface CopyOptions {
+  /** Copy directories recursively. Required when `source` is a directory. Default: `false`. */
+  recursive?: boolean;
+  /** Replace an existing target path. Default: `true`. */
+  overwrite?: boolean;
+}
+
+export interface MoveOptions {
+  /** Replace an existing target path. Default: `true`. */
+  overwrite?: boolean;
+}
+
 export interface Files {
   read(path: string): Promise<string>;
   read(path: string, options: { as: "bytes" }): Promise<Uint8Array>;
   write(path: string, data: string | Uint8Array, options?: WriteOptions): Promise<void>;
   write(files: Record<string, string | Uint8Array>, options?: WriteOptions): Promise<void>;
+  /** Append bytes or UTF-8 text to a file, creating it and missing parent directories if needed. */
+  append(path: string, data: string | Uint8Array, options?: WriteOptions): Promise<void>;
   edit(path: string, edit: { find: string; replace: string }): Promise<void>;
+  /** Copy a file, or a directory with `{ recursive: true }`. Rejects symlinks. */
+  copy(source: string, target: string, options?: CopyOptions): Promise<void>;
+  /** Move or rename a file or directory. Rejects symlinks and overlapping trees. */
+  move(source: string, target: string, options?: MoveOptions): Promise<void>;
+  /** Change POSIX permission bits (0 to 0o7777) on a file or directory. Rejects symlinks. */
+  chmod(path: string, mode: number): Promise<void>;
   list(path?: string, options?: { recursive?: boolean; glob?: string }): Promise<FileInfo[]>;
   stat(path: string): Promise<FileInfo>;
   exists(path: string): Promise<boolean>;
@@ -260,6 +281,228 @@ interface SearchInput {
   order: "name" | "directory";
 }
 
+interface AppendInput {
+  path: string;
+  dataB64: string;
+  mode?: number;
+}
+
+interface CopyInput {
+  src: string;
+  dest: string;
+  recursive: boolean;
+  overwrite: boolean;
+}
+
+interface MoveInput {
+  src: string;
+  dest: string;
+  overwrite: boolean;
+}
+
+type GuestInput = EditInput | SearchInput | AppendInput | CopyInput | MoveInput;
+
+// Atomic POSIX append: O_APPEND | O_CREAT | O_NOFOLLOW, rejecting symlinks and non-regular files.
+// Exit codes: 0 ok, 4 symlink, 5 not regular file (e.g. directory), 70 fall back to RPC before mutation.
+const appendScript = `import base64,errno,json,os,stat,sys
+try:
+ a=json.loads(os.environ.get("SANDBOX_SDK_INPUT") or sys.stdin.buffer.read())
+ p=a["path"];data=base64.b64decode(a["dataB64"]);mode=a.get("mode")
+except Exception:sys.exit(70)
+cur="/"
+for part in [x for x in p.split("/") if x][:-1]:
+ cur=os.path.join(cur,part)
+ try:
+  st=os.lstat(cur)
+  if stat.S_ISLNK(st.st_mode):sys.exit(4)
+  if not stat.S_ISDIR(st.st_mode):sys.exit(5)
+ except FileNotFoundError:break
+ except Exception:sys.exit(70)
+try:
+ st=os.lstat(p)
+ if stat.S_ISLNK(st.st_mode):sys.exit(4)
+ if not stat.S_ISREG(st.st_mode):sys.exit(5)
+except FileNotFoundError:pass
+except Exception:sys.exit(70)
+parent=os.path.dirname(p)
+if parent:
+ try:os.makedirs(parent,exist_ok=True)
+ except Exception:sys.exit(70)
+flags=os.O_WRONLY|os.O_CREAT|os.O_APPEND|getattr(os,"O_NOFOLLOW",0)
+try:fd=os.open(p,flags,mode if mode is not None else 0o666)
+except OSError as e:
+ if e.errno==errno.ELOOP:sys.exit(4)
+ if e.errno==errno.EISDIR:sys.exit(5)
+ sys.exit(70)
+try:
+ v=memoryview(data)
+ while v:v=v[os.write(fd,v):]
+ if mode is not None:os.fchmod(fd,mode)
+finally:os.close(fd)`;
+
+// Atomic guest copy: preserves modes, rejects symlinks/special files and overlapping trees.
+// Exit codes: 0 ok, 2 missing src, 4 symlink, 5 special/unsupported, 6 exists (!overwrite), 7 type mismatch, 8 dir needs recursive, 9 overlap, 70 fallback.
+const copyScript = `import json,os,stat,sys
+try:
+ a=json.loads(os.environ.get("SANDBOX_SDK_INPUT") or sys.stdin.buffer.read())
+ src=a["src"];dest=a["dest"];rec=bool(a["recursive"]);ow=bool(a["overwrite"])
+except Exception:sys.exit(70)
+def check_anc(path):
+ cur="/"
+ for part in [x for x in path.split("/") if x][:-1]:
+  cur=os.path.join(cur,part)
+  try:
+   st=os.lstat(cur)
+   if stat.S_ISLNK(st.st_mode):sys.exit(4)
+  except FileNotFoundError:break
+check_anc(src);check_anc(dest)
+try:sst=os.lstat(src)
+except FileNotFoundError:sys.exit(2)
+except Exception:sys.exit(70)
+if stat.S_ISLNK(sst.st_mode):sys.exit(4)
+if not (stat.S_ISREG(sst.st_mode) or stat.S_ISDIR(sst.st_mode)):sys.exit(5)
+if src==dest:
+ if not ow:sys.exit(6)
+ sys.exit(0)
+if stat.S_ISDIR(sst.st_mode):
+ if not rec:sys.exit(8)
+ if dest==src or dest.startswith(src.rstrip("/")+"/"):sys.exit(9)
+try:dst=os.lstat(dest)
+except FileNotFoundError:dst=None
+except Exception:sys.exit(70)
+if dst is not None:
+ if stat.S_ISLNK(dst.st_mode):sys.exit(4)
+ if not ow:sys.exit(6)
+ if stat.S_ISDIR(sst.st_mode)!=stat.S_ISDIR(dst.st_mode):sys.exit(7)
+def copy_file(s,d,st):
+ parent=os.path.dirname(d)
+ if parent:os.makedirs(parent,exist_ok=True)
+ tmp="%s/.%s.%s.sdk-cp"%(parent or ".",os.path.basename(d),os.urandom(6).hex())
+ fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+ try:
+  with os.fdopen(fd,"wb") as out,open(s,"rb") as inp:
+   while True:
+    b=inp.read(65536)
+    if not b:break
+    out.write(b)
+  os.chmod(tmp,stat.S_IMODE(st.st_mode))
+  os.replace(tmp,d)
+ except Exception:
+  try:os.unlink(tmp)
+  except Exception:pass
+  raise
+if stat.S_ISREG(sst.st_mode):
+ copy_file(src,dest,sst)
+ sys.exit(0)
+items=[]
+def walk(s,d):
+ for name in os.listdir(s):
+  sp=os.path.join(s,name);dp=os.path.join(d,name);st=os.lstat(sp)
+  if stat.S_ISLNK(st.st_mode):sys.exit(4)
+  if stat.S_ISDIR(st.st_mode):
+   items.append(("d",sp,dp,st));walk(sp,dp)
+  elif stat.S_ISREG(st.st_mode):
+   items.append(("f",sp,dp,st))
+  else:sys.exit(5)
+walk(src,dest)
+os.makedirs(dest,exist_ok=True)
+os.chmod(dest,stat.S_IMODE(sst.st_mode))
+for kind,sp,dp,st in items:
+ if kind=="d":
+  os.makedirs(dp,exist_ok=True);os.chmod(dp,stat.S_IMODE(st.st_mode))
+ else:
+  try:
+   ex=os.lstat(dp)
+   if stat.S_ISLNK(ex.st_mode):sys.exit(4)
+   if stat.S_ISDIR(ex.st_mode):sys.exit(7)
+  except FileNotFoundError:pass
+  copy_file(sp,dp,st)`;
+
+// Atomic guest move: os.replace on same filesystem (preserving inode & mode), EXDEV fallback preserving mode.
+// Exit codes: 0 ok, 2 missing src, 4 symlink, 5 special, 6 exists (!overwrite), 7 type mismatch, 9 overlap, 70 fallback, 71 copied but failed to remove src.
+const moveScript = `import errno,json,os,shutil,stat,sys
+try:
+ a=json.loads(os.environ.get("SANDBOX_SDK_INPUT") or sys.stdin.buffer.read())
+ src=a["src"];dest=a["dest"];ow=bool(a["overwrite"])
+except Exception:sys.exit(70)
+def check_anc(path):
+ cur="/"
+ for part in [x for x in path.split("/") if x][:-1]:
+  cur=os.path.join(cur,part)
+  try:
+   st=os.lstat(cur)
+   if stat.S_ISLNK(st.st_mode):sys.exit(4)
+  except FileNotFoundError:break
+check_anc(src);check_anc(dest)
+try:sst=os.lstat(src)
+except FileNotFoundError:sys.exit(2)
+except Exception:sys.exit(70)
+if stat.S_ISLNK(sst.st_mode):sys.exit(4)
+if not (stat.S_ISREG(sst.st_mode) or stat.S_ISDIR(sst.st_mode)):sys.exit(5)
+if src==dest:
+ if not ow:sys.exit(6)
+ sys.exit(0)
+if stat.S_ISDIR(sst.st_mode):
+ if dest.startswith(src.rstrip("/")+"/") or src.startswith(dest.rstrip("/")+"/"):sys.exit(9)
+try:dst=os.lstat(dest)
+except FileNotFoundError:dst=None
+except Exception:sys.exit(70)
+if dst is not None:
+ if stat.S_ISLNK(dst.st_mode):sys.exit(4)
+ if not ow:sys.exit(6)
+ if stat.S_ISDIR(sst.st_mode)!=stat.S_ISDIR(dst.st_mode):sys.exit(7)
+parent=os.path.dirname(dest)
+if parent:os.makedirs(parent,exist_ok=True)
+bak=None
+try:
+ if dst is not None and stat.S_ISDIR(dst.st_mode):
+  bak="%s/.%s.%s.sdk-mv"%(parent or ".",os.path.basename(dest),os.urandom(6).hex())
+  os.replace(dest,bak)
+ os.replace(src,dest)
+ if bak is not None:
+  try:shutil.rmtree(bak)
+  except Exception:pass
+ sys.exit(0)
+except OSError as e:
+ if bak is not None and not os.path.exists(dest):
+  try:os.replace(bak,dest);bak=None
+  except Exception:pass
+ if e.errno!=errno.EXDEV:raise
+if stat.S_ISREG(sst.st_mode):
+ shutil.copy2(src,dest)
+ try:os.unlink(src)
+ except Exception:sys.exit(71)
+else:
+ if dst is not None and stat.S_ISDIR(dst.st_mode):
+  bak="%s/.%s.%s.sdk-mv"%(parent or ".",os.path.basename(dest),os.urandom(6).hex())
+  os.replace(dest,bak)
+ try:
+  shutil.copytree(src,dest,symlinks=False)
+ except Exception:
+  if bak is not None:
+   try:
+    if os.path.exists(dest):shutil.rmtree(dest)
+    os.replace(bak,dest)
+   except Exception:pass
+  raise
+ if bak is not None:
+  try:shutil.rmtree(bak)
+  except Exception:pass
+ try:shutil.rmtree(src)
+ except Exception:sys.exit(71)`;
+
+function validateMode(mode: number) {
+  if (!Number.isSafeInteger(mode) || mode < 0 || mode > 0o7777)
+    invalid("mode must be an integer from 0 to 0o7777, such as 0o600");
+}
+
+function isSameOrInside(parent: string, child: string): boolean {
+  if (parent === child) return true;
+  const prefix = parent === "/" ? "/" : `${parent}/`;
+
+  return child.startsWith(prefix);
+}
+
 // Refusals an adapter reports before anything starts in the guest.
 const refusedCodes = new Set<ErrorCode>([
   "auth",
@@ -301,6 +544,12 @@ export function readAtMost(files: Files, path: string, maxBytes: number) {
   return bounded ? bounded(path, maxBytes) : files.read(path, { as: "bytes" });
 }
 
+export type FileObserver = <T>(
+  operation: FileOperation,
+  path: string | undefined,
+  action: () => Promise<T>,
+) => Promise<T>;
+
 /** `guard` throws synchronously when the handle is closed; `ready` resolves once the handle may touch the sandbox (secret recovery). */
 export function makeFiles(
   provider: Provider,
@@ -308,6 +557,7 @@ export function makeFiles(
   redactor: Redactor,
   guard: () => void = () => {},
   ready: () => Promise<void> = async () => {},
+  observe?: FileObserver,
 ): Files & Disposable {
   const fs = provider.files;
   const watchers = new Set<() => void>();
@@ -373,11 +623,12 @@ export function makeFiles(
   // other failure before the guest commits a change falls back for this call only.
   let guestPython = provider.name !== "memory";
 
-  // A stopped guest edit may already have renamed its file, so only read-only calls fall back after one.
+  // A stopped guest mutation may already have committed, so only read-only calls fall back after one.
   async function guest(
     script: string,
-    value: EditInput | SearchInput,
+    value: GuestInput,
     mutates: boolean,
+    label = "File edit",
   ): Promise<{ exitCode: number; stdout: string }> {
     if (!guestPython) return { exitCode: 70, stdout: "" };
     let stdout = "";
@@ -401,10 +652,10 @@ export function makeFiles(
         },
       });
     } catch (error) {
-      // An edit may have committed before a timeout, a cut stream or a lost answer, so a retry could apply it twice.
+      // A mutation may have committed before a timeout, a cut stream or a lost answer, so a retry could apply it twice.
       if (!mutates || neverRan(error)) throw error;
       throw new SandboxError(
-        "File edit outcome unknown. The guest command may have run before the call failed. Read the file to check its state before retrying.",
+        `${label} outcome unknown. The guest command may have run before the call failed. Inspect the file state before retrying.`,
         {
           code: "outcome_unknown",
           provider: provider.name,
@@ -417,7 +668,7 @@ export function makeFiles(
     if (result.timedOut || result.exitCode === null || result.exitCode >= 128) {
       if (!mutates) return { exitCode: 70, stdout: "" };
       throw new SandboxError(
-        "File edit outcome unknown. The guest command was stopped before it reported. Read the file to check its state before retrying.",
+        `${label} outcome unknown. The guest command was stopped before it reported. Inspect the file state before retrying.`,
         { code: "outcome_unknown" },
       );
     }
@@ -437,6 +688,113 @@ export function makeFiles(
       throw redactor.error(error, provider.name, id);
     }
   };
+
+  const track = <T>(
+    operation: FileOperation,
+    path: string | undefined,
+    action: () => Promise<T>,
+  ) => (observe ? observe(operation, path, action) : action());
+
+  async function applyMode(paths: readonly string[], mode: number) {
+    if (!paths.length) return;
+
+    if (fs.chmod) {
+      for (const target of paths) await fs.chmod(id, target, mode);
+
+      return;
+    }
+
+    let result: Awaited<ReturnType<Provider["exec"]>>;
+
+    try {
+      result = await provider.exec(id, {
+        command: `chmod ${mode.toString(8)} -- ${paths.map(quote).join(" ")}`,
+        cwd: "/workspace",
+        env: defaults,
+        timeoutMs: 30_000,
+        onChunk() {},
+      });
+    } catch (error) {
+      if (neverRan(error)) throw error;
+      throw new SandboxError(
+        "File mode outcome unknown. chmod may have run before the call failed. Inspect permissions before retrying.",
+        { code: "outcome_unknown", cause: redactor.error(error, provider.name, id) },
+      );
+    }
+
+    if (result.timedOut || result.exitCode === null)
+      throw new SandboxError(
+        "File mode outcome unknown. chmod did not finish before the timeout. Inspect permissions before retrying.",
+        { code: "outcome_unknown" },
+      );
+
+    if (result.exitCode === 127)
+      throw new SandboxError("chmod unavailable. The sandbox image has no chmod command.", {
+        code: "unsupported",
+      });
+
+    if (result.exitCode !== 0)
+      throw new SandboxError(
+        `File mode not applied. chmod exited with ${result.exitCode}. Check that the paths are writable and retry.`,
+        { code: "provider" },
+      );
+  }
+
+  async function statOptional(absPath: string): Promise<FileInfo | undefined> {
+    try {
+      return await fs.stat(id, absPath);
+    } catch (error) {
+      if (isNotFound(error)) return undefined;
+      throw error;
+    }
+  }
+
+  async function rejectSymlinkAncestors(absPath: string) {
+    let current = "/";
+
+    for (const part of absPath.split("/").filter(Boolean).slice(0, -1)) {
+      current = posix.join(current, part);
+      const info = await statOptional(current);
+
+      if (!info) break;
+
+      if (info.type === "symlink")
+        invalid("Symlink path rejected. Use a regular path without symlink components");
+    }
+  }
+
+  async function copyTreeRpc(src: string, dest: string) {
+    const entries: { kind: "dir" | "file"; src: string; dest: string }[] = [];
+
+    async function collect(s: string, d: string) {
+      for (const entry of await fs.list(id, s)) {
+        const nextDest = posix.join(d, posix.basename(entry.path));
+
+        if (entry.type === "symlink") invalid("Copying symlinks is unsupported");
+
+        if (entry.type === "directory") {
+          entries.push({ kind: "dir", src: entry.path, dest: nextDest });
+          await collect(entry.path, nextDest);
+        } else entries.push({ kind: "file", src: entry.path, dest: nextDest });
+      }
+    }
+
+    await collect(src, dest);
+    await fs.mkdir(id, dest);
+
+    for (const item of entries) {
+      if (item.kind === "dir") await fs.mkdir(id, item.dest);
+      else {
+        const existing = await statOptional(item.dest);
+
+        if (existing?.type === "symlink") invalid("Destination path is a symlink");
+
+        if (existing?.type === "directory") invalid("Cannot overwrite a directory with a file");
+        const bytes = await fs.read(id, item.src);
+        await fs.write(id, item.dest, bytes);
+      }
+    }
+  }
 
   async function list(
     path = ".",
@@ -497,8 +855,7 @@ export function makeFiles(
     // One mkdir per distinct parent within a call; later calls re-check, since commands may remove directories.
     const made = new Set<string>();
     await safe(async () => {
-      if (mode !== undefined && (!Number.isSafeInteger(mode) || mode < 0 || mode > 0o7777))
-        invalid("mode must be an integer from 0 to 0o7777, such as 0o600");
+      if (mode !== undefined) validateMode(mode);
       const written: string[] = [];
 
       for (const [path, value] of entries) {
@@ -522,8 +879,14 @@ export function makeFiles(
       // Providers without native modes get one chmod for the whole call, after every file exists.
       if (mode === undefined || fs.writeSupportsMode || !written.length) return;
 
+      if (fs.chmod) {
+        for (const target of written) await fs.chmod(id, target, mode);
+
+        return;
+      }
+
       const result = await provider.exec(id, {
-        command: `chmod ${mode.toString(8)} ${written.map(quote).join(" ")}`,
+        command: `chmod ${mode.toString(8)} -- ${written.map(quote).join(" ")}`,
         cwd: "/workspace",
         env: defaults,
         timeoutMs: 30_000,
@@ -719,253 +1082,520 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
   const baseline = (since?: string) =>
     missingStart(since, () => read(checkpoint(since ?? "start")));
 
+  function publicRead(path: string): Promise<string>;
+  function publicRead(path: string, options: { as: "bytes" }): Promise<Uint8Array>;
+  function publicRead(path: string, options?: { as: "bytes" }): Promise<string | Uint8Array> {
+    return track<string | Uint8Array>("read", pathOf(path), () =>
+      options ? read(path, options) : read(path),
+    );
+  }
+
+  function publicWrite(
+    path: string,
+    data: string | Uint8Array,
+    options?: WriteOptions,
+  ): Promise<void>;
+  function publicWrite(
+    files: Record<string, string | Uint8Array>,
+    options?: WriteOptions,
+  ): Promise<void>;
+  function publicWrite(
+    input: string | Record<string, string | Uint8Array>,
+    data?: string | Uint8Array | WriteOptions,
+    maybeOptions?: WriteOptions,
+  ): Promise<void> {
+    return track("write", isString(input) ? pathOf(input) : undefined, () =>
+      isString(input)
+        ? write(input, isContent(data) ? data : "", maybeOptions)
+        : write(input, isContent(data) ? undefined : data),
+    );
+  }
+
   const result: Files & Disposable = {
     [Symbol.dispose]() {
       for (const stop of watchers) stop();
     },
-    read,
-    write,
-    list: (path, options) => safe(() => list(path, options)),
-    stat: (path) => safe(() => fs.stat(id, pathOf(path))),
-    exists: (path) =>
-      safe(async () => {
-        try {
-          await fs.stat(id, pathOf(path));
+    read: publicRead,
+    write: publicWrite,
+    append: (path, data, options) =>
+      track("append", pathOf(path), () =>
+        safe(async () => {
+          const mode = options?.mode;
 
-          return true;
-        } catch (error) {
-          if (isNotFound(error)) return false;
-          throw error;
-        }
-      }),
-    remove: (path, options) =>
-      safe(() => fs.remove(id, pathOf(path), { recursive: options?.recursive ?? false })),
-    edit: (path, { find, replace }) =>
-      safe(async () => {
-        if (!find) invalid("find cannot be empty");
+          if (mode !== undefined) validateMode(mode);
+          const dest = pathOf(path);
+          const bytes = isString(data) ? new TextEncoder().encode(data) : data;
 
-        const dest = pathOf(path);
+          if (guestPython && fs.checkpoints !== "files" && wellFormed(dest)) {
+            const appendInput: AppendInput = {
+              path: dest,
+              dataB64: Buffer.from(bytes).toString("base64"),
+            };
 
-        if (fs.editInGuest && byteExact(find) && wellFormed(replace) && wellFormed(dest)) {
-          const { exitCode, stdout } = await guest(
-            editScript,
-            { path: dest, find, replace, write: fs.editInGuest },
-            true,
-          );
+            if (mode !== undefined) appendInput.mode = mode;
 
-          if (exitCode === 0) return;
+            const { exitCode } = await guest(appendScript, appendInput, true, "File append");
 
-          if (exitCode === 3)
-            throw editFailed(path, stdout.trim() ? stdout.trim().split(" ").map(Number) : []);
+            if (exitCode === 0) return;
 
-          if (exitCode === 71)
-            throw new SandboxError(
-              `File edit outcome unknown at ${path}. Writing the file failed and its original contents could not be restored. Read the file to check its state before retrying.`,
-              { code: "outcome_unknown" },
-            );
-        }
+            if (exitCode === 4) invalid("Appending to a symlink is unsupported");
 
-        const text = await read(path);
-        const matches: number[] = [];
-        let offset = text.indexOf(find);
-
-        while (offset !== -1) {
-          matches.push(text.slice(0, offset).split("\n").length);
-          offset = text.indexOf(find, offset + 1);
-        }
-
-        if (matches.length !== 1) throw editFailed(path, matches);
-        // The file exists, so its parent does too: write without the mkdir.
-        await fs.write(id, dest, new TextEncoder().encode(text.replace(find, () => replace)));
-      }),
-    upload: (source, target, options) =>
-      safe(async () => {
-        const root = resolve(source);
-
-        const rootStat = await onHost(root, () => local.lstat(root));
-
-        if (fs.transfer !== "files" && rootStat.isDirectory()) {
-          const temporary = await local.mkdtemp(resolve(tmpdir(), "sandbox-sdk-upload-"));
-          const archive = `/tmp/.sandbox-sdk/upload-${crypto.randomUUID()}.tar`;
-
-          try {
-            const localArchive = resolve(temporary, "files.tar");
-            await hostExec(
-              "tar",
-              [
-                "-cf",
-                localArchive,
-                "-C",
-                root,
-                ...(options?.ignore ?? []).flatMap((pattern) => ["--exclude", pattern]),
-                ".",
-              ],
-              { timeout: 120_000 },
-            );
-            await write(archive, new Uint8Array(await local.readFile(localArchive)));
-            await fs.mkdir(id, pathOf(target));
-            await remote(`tar -xf ${quote(archive)} -C ${quote(pathOf(target))} --no-same-owner`);
-          } finally {
-            await local.rm(temporary, { recursive: true, force: true });
-            // The transfer's outcome stands; a leftover archive in the sandbox's /tmp is harmless.
-            await fs.remove(id, archive, { recursive: false }).catch(() => {});
+            if (exitCode === 5) invalid(`Cannot append to non-regular file ${path}`);
           }
 
-          return;
-        }
+          await rejectSymlinkAncestors(dest);
+          const existing = await statOptional(dest);
 
-        async function visit(src: string, dest: string) {
-          const stat = await onHost(src, () => local.lstat(src));
+          if (existing?.type === "symlink") invalid("Appending to a symlink is unsupported");
 
-          if (stat.isSymbolicLink()) invalid("Uploading symlinks is unsupported");
+          if (existing?.type === "directory") invalid(`Cannot append to directory ${path}`);
 
-          if (stat.isDirectory()) {
-            await fs.mkdir(id, pathOf(dest));
+          const before = existing ? await fs.read(id, dest) : new Uint8Array(0);
+          const combined = new Uint8Array(before.length + bytes.length);
+          combined.set(before, 0);
+          combined.set(bytes, before.length);
+          const parent = posix.dirname(dest);
 
-            for (const entry of await onHost(src, () => local.readdir(src)))
-              if (
-                !options?.ignore?.some(
-                  (pattern) =>
-                    globMatch(relative(root, resolve(src, entry)), pattern) || pattern === entry,
-                )
-              )
-                await visit(resolve(src, entry), posix.join(dest, entry));
-          } else await write(dest, new Uint8Array(await onHost(src, () => local.readFile(src))));
-        }
+          if (!fs.writeCreatesParents) await fs.mkdir(id, parent);
+          await fs.write(id, dest, combined, options);
 
-        await visit(root, target);
-      }),
-    download: (source, target) =>
-      safe(async () => {
-        if (fs.transfer !== "files" && (await fs.stat(id, pathOf(source))).type === "directory") {
-          const temporary = await local.mkdtemp(resolve(tmpdir(), "sandbox-sdk-download-"));
-          const archive = `/tmp/.sandbox-sdk/download-${crypto.randomUUID()}.tar`;
+          if (mode !== undefined && !fs.writeSupportsMode) await applyMode([dest], mode);
+        }),
+      ),
+    copy: (source, target, options = {}) =>
+      track("copy", pathOf(source), () =>
+        safe(async () => {
+          const src = pathOf(source);
+          const dest = pathOf(target);
+          const recursive = options.recursive ?? false;
+          const overwrite = options.overwrite ?? true;
 
-          try {
-            // The records directory may not exist yet on a fresh sandbox; make it in the same exec.
-            await remote(
-              `mkdir -p ${quote(posix.dirname(archive))} && tar -cf ${quote(archive)} -C ${quote(pathOf(source))} .`,
+          if (guestPython && fs.checkpoints !== "files" && wellFormed(src) && wellFormed(dest)) {
+            const { exitCode } = await guest(
+              copyScript,
+              { src, dest, recursive, overwrite },
+              true,
+              "File copy",
             );
-            const localArchive = resolve(temporary, "files.tar");
-            await local.writeFile(localArchive, await fs.read(id, archive));
-            await onHost(target, () => local.mkdir(resolve(target), { recursive: true }));
-            await hostExec(
-              "tar",
-              [
-                "-xf",
-                localArchive,
-                "-C",
-                resolve(target),
-                "--no-same-owner",
-                "--no-same-permissions",
-              ],
-              { timeout: 120_000 },
-            );
-          } finally {
-            await local.rm(temporary, { recursive: true, force: true });
-            // The transfer's outcome stands; a leftover archive in the sandbox's /tmp is harmless.
-            await fs.remove(id, archive, { recursive: false }).catch(() => {});
+
+            if (exitCode === 0) return;
+
+            if (exitCode === 2)
+              throw new SandboxError(`File ${source} not found. Check the source path.`, {
+                code: "file_not_found",
+              });
+
+            if (exitCode === 4) invalid("Copying symlinks or through symlink paths is unsupported");
+
+            if (exitCode === 5) invalid("Copying special files is unsupported");
+
+            if (exitCode === 6)
+              invalid(`Target path ${target} already exists and overwrite is false`);
+
+            if (exitCode === 7) invalid(`Cannot overwrite ${target} with a different file type`);
+
+            if (exitCode === 8)
+              invalid(`Source ${source} is a directory. Pass { recursive: true } to copy it`);
+
+            if (exitCode === 9) invalid("Cannot copy a directory into itself");
           }
 
-          return;
-        }
+          await rejectSymlinkAncestors(src);
+          await rejectSymlinkAncestors(dest);
+          const srcStat = await fs.stat(id, src);
 
-        async function visit(src: string, dest: string) {
-          const stat = await fs.stat(id, src);
+          if (srcStat.type === "symlink") invalid("Copying symlinks is unsupported");
 
-          if (stat.type === "symlink") invalid("Downloading symlinks is unsupported");
+          if (src === dest) {
+            if (!overwrite) invalid(`Target path ${target} already exists and overwrite is false`);
 
-          if (stat.type === "directory") {
-            await onHost(dest, () => local.mkdir(dest, { recursive: true }));
-
-            for (const entry of await fs.list(id, src))
-              await visit(entry.path, resolve(dest, posix.basename(entry.path)));
-          } else {
-            const data = await fs.read(id, src);
-
-            await onHost(dest, async () => {
-              await local.mkdir(resolve(dest, ".."), { recursive: true });
-              await local.writeFile(dest, data);
-            });
+            return;
           }
-        }
 
-        await visit(pathOf(source), resolve(target));
-      }),
-    search: (query, options = {}) =>
-      safe(async () => {
-        const result: { path: string; line: number; text: string }[] = [];
-        const max = options.maxMatches ?? 200;
+          if (srcStat.type === "directory") {
+            if (!recursive)
+              invalid(`Source ${source} is a directory. Pass { recursive: true } to copy it`);
 
-        if (!Number.isSafeInteger(max) || max < 1) invalid("maxMatches must be positive");
+            if (isSameOrInside(src, dest)) invalid("Cannot copy a directory into itself");
+          }
 
-        const root = pathOf(options.path);
+          const destStat = await statOptional(dest);
 
-        // An empty query also matches the empty tail after a final newline, and no line holds a newline: keep the RPC walk for both.
-        // The guest walks in the adapter's list order, so maxMatches stops at the same files; without one, keep the RPC walk.
-        if (
-          fs.listOrder &&
-          query &&
-          !query.includes("\n") &&
-          byteExact(query) &&
-          wellFormed(root)
-        ) {
-          const glob = options.glob ?? "";
+          if (destStat) {
+            if (destStat.type === "symlink") invalid("Destination path is a symlink");
 
-          const { exitCode, stdout } = await guest(
-            searchScript,
-            {
-              root,
-              query,
-              pattern: glob && pythonGlob(glob),
-              base: glob !== "" && !glob.includes("/"),
-              max,
-              order: fs.listOrder,
-            },
-            false,
-          );
+            if (!overwrite) invalid(`Target path ${target} already exists and overwrite is false`);
 
-          if (exitCode === 0) {
-            for (const line of stdout.split("\n")) {
-              if (!line) continue;
-              const row: unknown = JSON.parse(line);
+            if (srcStat.type !== destStat.type)
+              invalid(`Cannot overwrite ${target} with a different file type`);
+          }
 
-              if (!isSearchRow(row)) {
-                result.length = 0;
-                break;
-              }
+          if (srcStat.type === "directory") {
+            await copyTreeRpc(src, dest);
 
-              const text = new TextDecoder("utf-8", { ignoreBOM: row[1] !== 1 }).decode(
-                Buffer.from(row[2], "base64"),
+            return;
+          }
+
+          const bytes = await fs.read(id, src);
+
+          if (!fs.writeCreatesParents) await fs.mkdir(id, posix.dirname(dest));
+          await fs.write(id, dest, bytes);
+        }),
+      ),
+    move: (source, target, options = {}) =>
+      track("move", pathOf(source), () =>
+        safe(async () => {
+          const src = pathOf(source);
+          const dest = pathOf(target);
+          const overwrite = options.overwrite ?? true;
+
+          if (guestPython && fs.checkpoints !== "files" && wellFormed(src) && wellFormed(dest)) {
+            const { exitCode } = await guest(
+              moveScript,
+              { src, dest, overwrite },
+              true,
+              "File move",
+            );
+
+            if (exitCode === 0) return;
+
+            if (exitCode === 2)
+              throw new SandboxError(`File ${source} not found. Check the source path.`, {
+                code: "file_not_found",
+              });
+
+            if (exitCode === 4) invalid("Moving symlinks or through symlink paths is unsupported");
+
+            if (exitCode === 5) invalid("Moving special files is unsupported");
+
+            if (exitCode === 6)
+              invalid(`Target path ${target} already exists and overwrite is false`);
+
+            if (exitCode === 7) invalid(`Cannot overwrite ${target} with a different file type`);
+
+            if (exitCode === 9) invalid("Cannot move a directory into or over its own hierarchy");
+
+            if (exitCode === 71)
+              throw new SandboxError(
+                `File move outcome unknown at ${source}. Target ${target} was written, but removing the source failed. Inspect both paths before retrying.`,
+                { code: "outcome_unknown" },
               );
+          }
 
-              if (!text.includes(query)) {
-                result.length = 0;
-                break;
-              }
+          await rejectSymlinkAncestors(src);
+          await rejectSymlinkAncestors(dest);
+          const srcStat = await fs.stat(id, src);
 
-              result.push({ path: row[0], line: row[1], text: redactor.text(text) });
+          if (srcStat.type === "symlink") invalid("Moving symlinks is unsupported");
+
+          if (src === dest) {
+            if (!overwrite) invalid(`Target path ${target} already exists and overwrite is false`);
+
+            return;
+          }
+
+          if (
+            srcStat.type === "directory" &&
+            (isSameOrInside(src, dest) || isSameOrInside(dest, src))
+          )
+            invalid("Cannot move a directory into or over its own hierarchy");
+
+          const destStat = await statOptional(dest);
+
+          if (destStat) {
+            if (destStat.type === "symlink") invalid("Destination path is a symlink");
+
+            if (!overwrite) invalid(`Target path ${target} already exists and overwrite is false`);
+
+            if (srcStat.type !== destStat.type)
+              invalid(`Cannot overwrite ${target} with a different file type`);
+          }
+
+          if (srcStat.type === "directory") {
+            if (destStat) await fs.remove(id, dest, { recursive: true });
+            await copyTreeRpc(src, dest);
+          } else {
+            const bytes = await fs.read(id, src);
+
+            if (!fs.writeCreatesParents) await fs.mkdir(id, posix.dirname(dest));
+            await fs.write(id, dest, bytes);
+          }
+
+          try {
+            await fs.remove(id, src, { recursive: srcStat.type === "directory" });
+          } catch (error) {
+            throw new SandboxError(
+              `File move outcome unknown at ${source}. Target ${target} was written, but removing the source failed. Inspect both paths before retrying.`,
+              { code: "outcome_unknown", cause: redactor.error(error, provider.name, id) },
+            );
+          }
+        }),
+      ),
+    chmod: (path, mode) =>
+      track("chmod", pathOf(path), () =>
+        safe(async () => {
+          validateMode(mode);
+          const dest = pathOf(path);
+          await rejectSymlinkAncestors(dest);
+          const stat = await fs.stat(id, dest);
+
+          if (stat.type === "symlink") invalid("Changing permissions on a symlink is unsupported");
+          await applyMode([dest], mode);
+        }),
+      ),
+    list: (path, options) => track("list", pathOf(path), () => safe(() => list(path, options))),
+    stat: (path) => track("stat", pathOf(path), () => safe(() => fs.stat(id, pathOf(path)))),
+    exists: (path) =>
+      track("exists", pathOf(path), () =>
+        safe(async () => {
+          try {
+            await fs.stat(id, pathOf(path));
+
+            return true;
+          } catch (error) {
+            if (isNotFound(error)) return false;
+            throw error;
+          }
+        }),
+      ),
+    remove: (path, options) =>
+      track("remove", pathOf(path), () =>
+        safe(() => fs.remove(id, pathOf(path), { recursive: options?.recursive ?? false })),
+      ),
+    edit: (path, { find, replace }) =>
+      track("edit", pathOf(path), () =>
+        safe(async () => {
+          if (!find) invalid("find cannot be empty");
+
+          const dest = pathOf(path);
+
+          if (fs.editInGuest && byteExact(find) && wellFormed(replace) && wellFormed(dest)) {
+            const { exitCode, stdout } = await guest(
+              editScript,
+              { path: dest, find, replace, write: fs.editInGuest },
+              true,
+            );
+
+            if (exitCode === 0) return;
+
+            if (exitCode === 3)
+              throw editFailed(path, stdout.trim() ? stdout.trim().split(" ").map(Number) : []);
+
+            if (exitCode === 71)
+              throw new SandboxError(
+                `File edit outcome unknown at ${path}. Writing the file failed and its original contents could not be restored. Read the file to check its state before retrying.`,
+                { code: "outcome_unknown" },
+              );
+          }
+
+          const text = await read(path);
+          const matches: number[] = [];
+          let offset = text.indexOf(find);
+
+          while (offset !== -1) {
+            matches.push(text.slice(0, offset).split("\n").length);
+            offset = text.indexOf(find, offset + 1);
+          }
+
+          if (matches.length !== 1) throw editFailed(path, matches);
+          // The file exists, so its parent does too: write without the mkdir.
+          await fs.write(id, dest, new TextEncoder().encode(text.replace(find, () => replace)));
+        }),
+      ),
+    upload: (source, target, options) =>
+      track("upload", pathOf(target), () =>
+        safe(async () => {
+          const root = resolve(source);
+
+          const rootStat = await onHost(root, () => local.lstat(root));
+
+          if (fs.transfer !== "files" && rootStat.isDirectory()) {
+            const temporary = await local.mkdtemp(resolve(tmpdir(), "sandbox-sdk-upload-"));
+            const archive = `/tmp/.sandbox-sdk/upload-${crypto.randomUUID()}.tar`;
+
+            try {
+              const localArchive = resolve(temporary, "files.tar");
+              await hostExec(
+                "tar",
+                [
+                  "-cf",
+                  localArchive,
+                  "-C",
+                  root,
+                  ...(options?.ignore ?? []).flatMap((pattern) => ["--exclude", pattern]),
+                  ".",
+                ],
+                { timeout: 120_000 },
+              );
+              await write(archive, new Uint8Array(await local.readFile(localArchive)));
+              await fs.mkdir(id, pathOf(target));
+              await remote(`tar -xf ${quote(archive)} -C ${quote(pathOf(target))} --no-same-owner`);
+            } finally {
+              await local.rm(temporary, { recursive: true, force: true });
+              // The transfer's outcome stands; a leftover archive in the sandbox's /tmp is harmless.
+              await fs.remove(id, archive, { recursive: false }).catch(() => {});
             }
 
-            if (result.length || !stdout) return result;
+            return;
           }
-        }
 
-        for (const entry of await list(options.path, { recursive: true, glob: options.glob }))
-          if (entry.type === "file") {
-            // Strip a leading UTF-8 BOM from line 1 so matching behaves consistently on BOM files.
-            const lines = (await read(entry.path)).replace(/^\uFEFF/, "").split("\n");
+          async function visit(src: string, dest: string) {
+            const stat = await onHost(src, () => local.lstat(src));
 
-            for (const [index, text] of lines.entries())
-              if (text.includes(query)) {
-                result.push({ path: entry.path, line: index + 1, text: redactor.text(text) });
+            if (stat.isSymbolicLink()) invalid("Uploading symlinks is unsupported");
 
-                if (result.length >= max) return result;
+            if (stat.isDirectory()) {
+              await fs.mkdir(id, pathOf(dest));
+
+              for (const entry of await onHost(src, () => local.readdir(src)))
+                if (
+                  !options?.ignore?.some(
+                    (pattern) =>
+                      globMatch(relative(root, resolve(src, entry)), pattern) || pattern === entry,
+                  )
+                )
+                  await visit(resolve(src, entry), posix.join(dest, entry));
+            } else await write(dest, new Uint8Array(await onHost(src, () => local.readFile(src))));
+          }
+
+          await visit(root, target);
+        }),
+      ),
+    download: (source, target) =>
+      track("download", pathOf(source), () =>
+        safe(async () => {
+          if (fs.transfer !== "files" && (await fs.stat(id, pathOf(source))).type === "directory") {
+            const temporary = await local.mkdtemp(resolve(tmpdir(), "sandbox-sdk-download-"));
+            const archive = `/tmp/.sandbox-sdk/download-${crypto.randomUUID()}.tar`;
+
+            try {
+              // The records directory may not exist yet on a fresh sandbox; make it in the same exec.
+              await remote(
+                `mkdir -p ${quote(posix.dirname(archive))} && tar -cf ${quote(archive)} -C ${quote(pathOf(source))} .`,
+              );
+              const localArchive = resolve(temporary, "files.tar");
+              await local.writeFile(localArchive, await fs.read(id, archive));
+              await onHost(target, () => local.mkdir(resolve(target), { recursive: true }));
+              await hostExec(
+                "tar",
+                [
+                  "-xf",
+                  localArchive,
+                  "-C",
+                  resolve(target),
+                  "--no-same-owner",
+                  "--no-same-permissions",
+                ],
+                { timeout: 120_000 },
+              );
+            } finally {
+              await local.rm(temporary, { recursive: true, force: true });
+              // The transfer's outcome stands; a leftover archive in the sandbox's /tmp is harmless.
+              await fs.remove(id, archive, { recursive: false }).catch(() => {});
+            }
+
+            return;
+          }
+
+          async function visit(src: string, dest: string) {
+            const stat = await fs.stat(id, src);
+
+            if (stat.type === "symlink") invalid("Downloading symlinks is unsupported");
+
+            if (stat.type === "directory") {
+              await onHost(dest, () => local.mkdir(dest, { recursive: true }));
+
+              for (const entry of await fs.list(id, src))
+                await visit(entry.path, resolve(dest, posix.basename(entry.path)));
+            } else {
+              const data = await fs.read(id, src);
+
+              await onHost(dest, async () => {
+                await local.mkdir(resolve(dest, ".."), { recursive: true });
+                await local.writeFile(dest, data);
+              });
+            }
+          }
+
+          await visit(pathOf(source), resolve(target));
+        }),
+      ),
+    search: (query, options = {}) =>
+      track("search", pathOf(options.path), () =>
+        safe(async () => {
+          const result: { path: string; line: number; text: string }[] = [];
+          const max = options.maxMatches ?? 200;
+
+          if (!Number.isSafeInteger(max) || max < 1) invalid("maxMatches must be positive");
+
+          const root = pathOf(options.path);
+
+          // An empty query also matches the empty tail after a final newline, and no line holds a newline: keep the RPC walk for both.
+          // The guest walks in the adapter's list order, so maxMatches stops at the same files; without one, keep the RPC walk.
+          if (
+            fs.listOrder &&
+            query &&
+            !query.includes("\n") &&
+            byteExact(query) &&
+            wellFormed(root)
+          ) {
+            const glob = options.glob ?? "";
+
+            const { exitCode, stdout } = await guest(
+              searchScript,
+              {
+                root,
+                query,
+                pattern: glob && pythonGlob(glob),
+                base: glob !== "" && !glob.includes("/"),
+                max,
+                order: fs.listOrder,
+              },
+              false,
+            );
+
+            if (exitCode === 0) {
+              for (const line of stdout.split("\n")) {
+                if (!line) continue;
+                const row: unknown = JSON.parse(line);
+
+                if (!isSearchRow(row)) {
+                  result.length = 0;
+                  break;
+                }
+
+                const text = new TextDecoder("utf-8", { ignoreBOM: row[1] !== 1 }).decode(
+                  Buffer.from(row[2], "base64"),
+                );
+
+                if (!text.includes(query)) {
+                  result.length = 0;
+                  break;
+                }
+
+                result.push({ path: row[0], line: row[1], text: redactor.text(text) });
               }
+
+              if (result.length || !stdout) return result;
+            }
           }
 
-        return result;
-      }),
+          for (const entry of await list(options.path, { recursive: true, glob: options.glob }))
+            if (entry.type === "file") {
+              // Strip a leading UTF-8 BOM from line 1 so matching behaves consistently on BOM files.
+              const lines = (await read(entry.path)).replace(/^\uFEFF/, "").split("\n");
+
+              for (const [index, text] of lines.entries())
+                if (text.includes(query)) {
+                  result.push({ path: entry.path, line: index + 1, text: redactor.text(text) });
+
+                  if (result.length >= max) return result;
+                }
+            }
+
+          return result;
+        }),
+      ),
     watch(path, callback, options = {}) {
       guard();
       let stopped = false;
@@ -1062,69 +1692,73 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
       return stop;
     },
     mark: (name = `mark-${Date.now()}-${Math.random().toString(36).slice(2)}`) =>
-      safe(async () => {
-        if (fs.checkpoints === "files")
-          await write(checkpoint(name), JSON.stringify(await snapshot()));
-        else await tree(checkpoint(name));
+      track("mark", undefined, () =>
+        safe(async () => {
+          if (fs.checkpoints === "files")
+            await write(checkpoint(name), JSON.stringify(await snapshot()));
+          else await tree(checkpoint(name));
 
-        return name;
-      }),
+          return name;
+        }),
+      ),
     changes: (options = {}) =>
-      safe(async () => {
-        if (fs.checkpoints !== "files") {
-          const before = (await baseline(options.since)).trim(),
-            after = await tree();
+      track("changes", undefined, () =>
+        safe(async () => {
+          if (fs.checkpoints !== "files") {
+            const before = (await baseline(options.since)).trim(),
+              after = await tree();
 
-          // Both IDs come from guest stdout and go into a shell command, so both must be object IDs.
-          if (!gitObjectId.test(before) || !gitObjectId.test(after))
-            invalid("Invalid git checkpoint");
+            // Both IDs come from guest stdout and go into a shell command, so both must be object IDs.
+            if (!gitObjectId.test(before) || !gitObjectId.test(after))
+              invalid("Invalid git checkpoint");
 
-          const names = (await git(`diff --no-renames --name-status -z ${before} ${after}`)).split(
-            "\0",
-          );
+            const names = (
+              await git(`diff --no-renames --name-status -z ${before} ${after}`)
+            ).split("\0");
 
-          const diff: FileDiff = {
-            added: [],
-            modified: [],
-            removed: [],
-            patch: redactor.text(await git(`diff --no-ext-diff --binary ${before} ${after}`)),
-          };
+            const diff: FileDiff = {
+              added: [],
+              modified: [],
+              removed: [],
+              patch: redactor.text(await git(`diff --no-ext-diff --binary ${before} ${after}`)),
+            };
 
-          for (let index = 0; index + 1 < names.length; index += 2) {
-            const status = names[index],
-              path = names[index + 1];
+            for (let index = 0; index + 1 < names.length; index += 2) {
+              const status = names[index],
+                path = names[index + 1];
 
-            if (path)
-              (status === "A" ? diff.added : status === "D" ? diff.removed : diff.modified).push(
-                pathOf(path),
-              );
+              if (path)
+                (status === "A" ? diff.added : status === "D" ? diff.removed : diff.modified).push(
+                  pathOf(path),
+                );
+            }
+
+            return diff;
           }
 
-          return diff;
-        }
+          const before = await missingStart(options.since, () => load(options.since ?? "start")),
+            after = await snapshot();
 
-        const before = await missingStart(options.since, () => load(options.since ?? "start")),
-          after = await snapshot();
+          const added = Object.keys(after).filter((path) => !(path in before));
+          const removed = Object.keys(before).filter((path) => !(path in after));
 
-        const added = Object.keys(after).filter((path) => !(path in before));
-        const removed = Object.keys(before).filter((path) => !(path in after));
+          const modified = Object.keys(after).filter(
+            (path) => path in before && before[path] !== after[path],
+          );
 
-        const modified = Object.keys(after).filter(
-          (path) => path in before && before[path] !== after[path],
-        );
+          const patch = [...added, ...modified, ...removed]
+            .map((path) =>
+              wholeFilePatch(
+                posix.relative("/workspace", path),
+                path in before ? Buffer.from(before[path] ?? "", "base64").toString() : undefined,
+                path in after ? Buffer.from(after[path] ?? "", "base64").toString() : undefined,
+              ),
+            )
+            .join("");
 
-        const patch = [...added, ...modified, ...removed]
-          .map((path) =>
-            wholeFilePatch(
-              posix.relative("/workspace", path),
-              path in before ? Buffer.from(before[path] ?? "", "base64").toString() : undefined,
-              path in after ? Buffer.from(after[path] ?? "", "base64").toString() : undefined,
-            ),
-          )
-          .join("");
-
-        return { added, modified, removed, patch: redactor.text(patch) };
-      }),
+          return { added, modified, removed, patch: redactor.text(patch) };
+        }),
+      ),
   };
 
   boundedReads.set(result, (path, maxBytes) =>
