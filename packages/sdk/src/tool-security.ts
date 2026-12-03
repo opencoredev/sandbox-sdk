@@ -25,6 +25,10 @@ export function redactToolText(box: SandboxBase<unknown>, text: string) {
   return redactorOf(box).text(stripVTControlCharacters(text));
 }
 
+export function redactHandleText(box: SandboxBase<unknown>, text: string) {
+  return redactorOf(box).text(text);
+}
+
 /** ANSI sequences and secrets can both cross transport boundaries. Normalize before redacting. */
 export function toolOutputFilter(box: SandboxBase<unknown>, emit: (chunk: OutputChunk) => void) {
   type State = "plain" | "escape" | "csi" | "string" | "string_escape";

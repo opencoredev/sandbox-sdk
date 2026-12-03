@@ -60,7 +60,7 @@ await box.files.move("logs-backup/run.log", "logs-backup/archived.log", { overwr
 await box.files.chmod("logs-backup/archived.log", 0o640);
 ```
 
-`append` creates missing parent directories and uses atomic `O_APPEND` on POSIX guests. `copy` requires `recursive: true` for directories, and both `copy` and `move` reject symlinks and overlapping directory trees. `chmod` validates modes in `0..0o7777` and rejects symlinks.
+`append` creates missing parent directories and uses `dir_fd` + `O_NOFOLLOW` + atomic `O_APPEND` on POSIX guests with `python3` (falling back to serialized per-handle read-modify-write on RPC-only providers). `copy` requires `recursive: true` for directories; when `overwrite: true` (default) on an existing target directory, the target directory is replaced rather than merged. Both `copy` and `move` reject symlinks (including nested symlinks) and overlapping directory trees in either direction, preserve file permissions, and use atomic `overwrite: false` semantics on POSIX guests (best-effort existence checks on RPC-only providers). `chmod` validates modes in `0..0o7777`, clears special bits cleanly, and rejects symlinks.
 
 ## List, inspect, remove
 

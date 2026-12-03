@@ -5,9 +5,11 @@ import { connectSandbox, createSandbox, listSandboxes, SandboxError } from "../i
 import { Redactor, scrubCredentials } from "../errors.js";
 import { createSandboxMcpServer, serveMcpStdio } from "../mcp.js";
 import type { Provider } from "../provider.js";
+import { isJsonObject, type JsonObject, type JsonValue } from "../shared/json.js";
 import { isString } from "../shared/narrow.js";
 import { quote } from "../shared/shell.js";
 import { allToolNames, type ToolName } from "../tool-core.js";
+import { redactHandleText } from "../tool-security.js";
 import { version as sdkVersion } from "../version.js";
 import {
   CLI_PROVIDER_MAP,
@@ -24,8 +26,8 @@ const execHost = promisify(execFile);
 export interface CliIo {
   readonly env: CliEnv;
   readonly stdin?: AsyncIterable<Uint8Array | string>;
-  stdout(text: string): void;
-  stderr(text: string): void;
+  stdout(text: string): boolean | void | Promise<boolean | void>;
+  stderr(text: string): boolean | void | Promise<boolean | void>;
   readonly signal?: AbortSignal;
   /** Test hook: override provider resolution by name. */
   readonly providers?: Readonly<Record<string, () => Promise<Provider> | Provider>>;
@@ -89,7 +91,41 @@ interface ParsedArgs {
   values: Partial<Record<ValueFlag, string>>;
   repeated: Record<RepeatableFlag, string[]>;
   flags: Record<BoolFlag, boolean>;
+  usedFlags: Set<string>;
 }
+
+const COMMAND_FLAGS: Record<Command, ReadonlySet<string>> = {
+  doctor: new Set(["provider", "json", "help", "version"]),
+  providers: new Set(["configured", "json", "help", "version"]),
+  list: new Set(["provider", "label", "json", "help", "version"]),
+  run: new Set([
+    "provider",
+    "key",
+    "cwd",
+    "timeout-ms",
+    "env",
+    "secret-env",
+    "network",
+    "size",
+    "keep",
+    "json",
+    "help",
+    "version",
+  ]),
+  exec: new Set(["provider", "cwd", "timeout-ms", "env", "secret-env", "json", "help", "version"]),
+  mcp: new Set([
+    "provider",
+    "key",
+    "id",
+    "timeout-ms",
+    "secret-env",
+    "root",
+    "allow",
+    "deny",
+    "help",
+    "version",
+  ]),
+};
 
 const HELP = `Usage: sandbox-sdk <command> [options]
 
@@ -105,14 +141,17 @@ Common options:
   --provider <name>             Provider name (or SANDBOX_PROVIDER)
   --json                        Print machine-readable JSON
   -v, --version                 Show package version
-  -h, --help                    Show this help
+  -h, --help                    Show help (pass after a command for command-specific help)
 
-Run / exec / mcp options:
-  --key <key>                   Get-or-create key (leaves sandbox running on exit)
+Providers options:
+  --configured                  Show only providers whose credentials are set
+
+Run / exec / list / mcp options:
+  --key <key>                   Get-or-create key for run/mcp (leaves sandbox running on exit)
   --id <sandbox-id>             Existing sandbox ID (for mcp)
   --cwd <dir>                   Working directory inside sandbox (default: /workspace)
   --timeout-ms <ms>             Command timeout in milliseconds
-  --env KEY=VALUE               Environment variable (repeatable)
+  --env KEY=VALUE               Environment variable for run/exec (repeatable)
   --secret-env NAME             Read secret from host env NAME and redact everywhere (repeatable)
   --network all|none            Network policy for run
   --size small|medium|large     Machine size preset for run
@@ -128,12 +167,22 @@ Command quoting:
   Secrets are never accepted as raw CLI values; pass --secret-env NAME instead.
 `;
 
+const COMMAND_HELP: Record<Command, string> = {
+  doctor: `Usage: sandbox-sdk doctor [--provider <name>] [--json]\n\nCheck Node/Bun version, host tar, Docker reachability, credentials, and optional peer SDKs.\n`,
+  providers: `Usage: sandbox-sdk providers [--configured] [--json]\n\nList built-in providers, optional peer packages, credential env vars, and readiness.\n`,
+  list: `Usage: sandbox-sdk list --provider <name> [--label KEY=VALUE]... [--json]\n\nList sandboxes created by Sandbox SDK on the selected provider.\n`,
+  run: `Usage: sandbox-sdk run --provider <name> [options] [--] <command...>\n\nOptions:\n  --key <key>            Reuse or create a keyed sandbox (leaves it running)\n  --keep                 Close instead of destroying the sandbox on exit\n  --cwd <dir>            Working directory inside the sandbox\n  --timeout-ms <ms>      Command timeout in milliseconds\n  --env KEY=VALUE        Environment variable (repeatable)\n  --secret-env NAME      Inject host env NAME as a redacted secret (repeatable)\n  --network all|none     Network policy\n  --size small|medium|large  Machine size preset\n  --json                 Print machine-readable JSON\n`,
+  exec: `Usage: sandbox-sdk exec --provider <name> [options] <sandbox-id> [--] <command...>\n\nOptions:\n  --cwd <dir>            Working directory inside the sandbox\n  --timeout-ms <ms>      Command timeout in milliseconds\n  --env KEY=VALUE        Command environment variable (repeatable)\n  --secret-env NAME      Additional host env NAME to redact (repeatable)\n  --json                 Print machine-readable JSON\n`,
+  mcp: `Usage: sandbox-sdk mcp --provider <name> [options]\n\nServe Sandbox SDK tools over MCP stdio (stdout carries JSON-RPC frames only).\n\nOptions:\n  --key <key>            Reuse or create a keyed sandbox\n  --id <sandbox-id>      Connect to an existing sandbox\n  --secret-env NAME      Inject host env NAME as a redacted secret (repeatable)\n  --root <dir>           File tool root directory (default: /workspace)\n  --allow <t1,t2>        Allowed tool names (comma-separated)\n  --deny <t1,t2>         Denied tool names (comma-separated)\n  --timeout-ms <ms>      Default tool run timeout in milliseconds\n`,
+};
+
 function parseArgs(argv: readonly string[]): ParsedArgs {
   const parsed: ParsedArgs = {
     positionals: [],
     values: {},
     repeated: { env: [], "secret-env": [], label: [] },
     flags: { json: false, configured: false, keep: false, help: false, version: false },
+    usedFlags: new Set<string>(),
   };
 
   let optionsEnded = false;
@@ -148,18 +197,24 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
 
     if (!optionsEnded && (arg === "-h" || arg === "--help")) {
       parsed.flags.help = true;
+      parsed.usedFlags.add("help");
       continue;
     }
 
     if (!optionsEnded && (arg === "-v" || arg === "--version")) {
       parsed.flags.version = true;
+      parsed.usedFlags.add("version");
       continue;
     }
 
     if (!optionsEnded && (arg === "--json" || arg === "--configured" || arg === "--keep")) {
       const flag = arg.slice(2);
 
-      if (flag === "json" || flag === "configured" || flag === "keep") parsed.flags[flag] = true;
+      if (flag === "json" || flag === "configured" || flag === "keep") {
+        parsed.flags[flag] = true;
+        parsed.usedFlags.add(flag);
+      }
+
       continue;
     }
 
@@ -168,21 +223,34 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
       const name = eq >= 0 ? arg.slice(2, eq) : arg.slice(2);
       const inline = eq >= 0 ? arg.slice(eq + 1) : undefined;
 
-      if (isValueFlag(name)) {
-        const value = inline ?? argv[++index];
+      const readFlagValue = (): string => {
+        if (inline !== undefined) {
+          if (inline === "") throw new UsageError(`Option --${name} requires a value.`);
 
-        if (value === undefined || value === "")
-          throw new UsageError(`Option --${name} requires a value.`);
-        parsed.values[name] = value;
+          return inline;
+        }
+
+        const next = argv[index + 1];
+
+        if (next === undefined || next === "" || next === "--" || next.startsWith("-"))
+          throw new UsageError(
+            `Option --${name} requires a value. Use --${name}=<value> if the value starts with "-".`,
+          );
+
+        index++;
+
+        return next;
+      };
+
+      if (isValueFlag(name)) {
+        parsed.values[name] = readFlagValue();
+        parsed.usedFlags.add(name);
         continue;
       }
 
       if (isRepeatableFlag(name)) {
-        const value = inline ?? argv[++index];
-
-        if (value === undefined || value === "")
-          throw new UsageError(`Option --${name} requires a value.`);
-        parsed.repeated[name].push(value);
+        parsed.repeated[name].push(readFlagValue());
+        parsed.usedFlags.add(name);
         continue;
       }
 
@@ -207,6 +275,25 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
   }
 
   return parsed;
+}
+
+function validateCommandOptions(command: Command, args: ParsedArgs): void {
+  const allowed = COMMAND_FLAGS[command];
+
+  for (const flag of args.usedFlags) {
+    if (!allowed.has(flag))
+      throw new UsageError(
+        `Option --${flag} is not valid for "${command}". Run "sandbox-sdk ${command} --help" for supported options.`,
+      );
+  }
+
+  if (
+    (command === "doctor" || command === "providers" || command === "list" || command === "mcp") &&
+    args.positionals.length > 0
+  )
+    throw new UsageError(
+      `Command "${command}" does not accept positional arguments (got "${args.positionals[0]}").`,
+    );
 }
 
 const envNamePattern = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -392,8 +479,27 @@ async function resolveProvider(nameRaw: string | undefined, io: CliIo): Promise<
   return spec.load();
 }
 
-function redactJsonText(redactor: Redactor, json: string): string {
-  return `${scrubCredentials(redactor.text(json))}\n`;
+/** Scrub every string leaf before JSON.stringify so structural keys and JSON syntax stay intact. */
+function scrubJsonValue(value: JsonValue, scrub: (text: string) => string): JsonValue {
+  if (isString(value)) return scrub(value);
+
+  if (Array.isArray(value)) return value.map((entry) => scrubJsonValue(entry, scrub));
+
+  if (isJsonObject(value)) {
+    const out: JsonObject = {};
+
+    for (const [key, entry] of Object.entries(value)) {
+      if (entry !== undefined) out[key] = scrubJsonValue(entry, scrub);
+    }
+
+    return out;
+  }
+
+  return value;
+}
+
+function formatRedactedJson(payload: JsonValue, scrub: (text: string) => string): string {
+  return `${JSON.stringify(scrubJsonValue(payload, scrub), null, 2)}\n`;
 }
 
 /** Run the `sandbox-sdk` CLI with injected I/O. Returns exit code (0 ok, 1/exitCode failure, 2 usage). */
@@ -412,12 +518,15 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
     }
 
     if (args.flags.help || args.command === undefined) {
-      io.stdout(HELP);
+      io.stdout(args.command ? COMMAND_HELP[args.command] : HELP);
 
       return 0;
     }
 
+    validateCommandOptions(args.command, args);
+
     const resolvePeer = io.resolvePeer ?? isPeerResolvable;
+    const scrubHost = (text: string) => scrubCredentials(redactor.text(text));
 
     switch (args.command) {
       case "providers": {
@@ -543,12 +652,24 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
         );
 
         if (args.flags.json) {
-          io.stdout(
-            redactJsonText(
-              redactor,
-              JSON.stringify({ provider: provider.name, sandboxes: boxes }, null, 2),
-            ),
-          );
+          const payload: JsonObject = {
+            provider: provider.name,
+            sandboxes: boxes.map((box) => {
+              const entry: JsonObject = {
+                id: box.id,
+                state: box.state,
+                createdAt: box.createdAt,
+              };
+
+              if (box.key !== undefined) entry.key = box.key;
+
+              if (box.labels !== undefined) entry.labels = box.labels;
+
+              return entry;
+            }),
+          };
+
+          io.stdout(formatRedactedJson(payload, scrubHost));
 
           return 0;
         }
@@ -623,23 +744,31 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
           const result = await handle;
 
           if (args.flags.json) {
-            io.stdout(
-              redactJsonText(
-                redactor,
-                JSON.stringify(
-                  {
-                    provider: box.provider,
-                    sandboxId: box.id,
-                    key: box.key,
-                    created: box.created,
-                    kept: Boolean(args.values.key || args.flags.keep),
-                    result,
-                  },
-                  null,
-                  2,
-                ),
-              ),
-            );
+            const scrubWithHandle = (text: string) =>
+              scrubCredentials(redactor.text(redactHandleText(box, text)));
+
+            const payload: JsonObject = {
+              provider: box.provider,
+              sandboxId: box.id,
+              created: box.created,
+              kept: Boolean(args.values.key || args.flags.keep),
+              result: {
+                ok: result.ok,
+                exitCode: result.exitCode,
+                stdout: result.stdout,
+                stderr: result.stderr,
+                output: result.output,
+                durationMs: result.durationMs,
+                truncated: result.truncated,
+                timedOut: result.timedOut,
+                cwd: result.cwd,
+                command: result.command,
+              },
+            };
+
+            if (box.key !== undefined) payload.key = box.key;
+
+            io.stdout(formatRedactedJson(payload, scrubWithHandle));
           }
 
           if (result.ok) return 0;
@@ -689,20 +818,27 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
           const result = await handle;
 
           if (args.flags.json) {
-            io.stdout(
-              redactJsonText(
-                redactor,
-                JSON.stringify(
-                  {
-                    provider: box.provider,
-                    sandboxId: box.id,
-                    result,
-                  },
-                  null,
-                  2,
-                ),
-              ),
-            );
+            const scrubWithHandle = (text: string) =>
+              scrubCredentials(redactor.text(redactHandleText(box, text)));
+
+            const payload: JsonObject = {
+              provider: box.provider,
+              sandboxId: box.id,
+              result: {
+                ok: result.ok,
+                exitCode: result.exitCode,
+                stdout: result.stdout,
+                stderr: result.stderr,
+                output: result.output,
+                durationMs: result.durationMs,
+                truncated: result.truncated,
+                timedOut: result.timedOut,
+                cwd: result.cwd,
+                command: result.command,
+              },
+            };
+
+            io.stdout(formatRedactedJson(payload, scrubWithHandle));
           }
 
           if (result.ok) return 0;
@@ -749,6 +885,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
           await serveMcpStdio(server, {
             input: io.stdin ?? process.stdin,
             write: (line) => io.stdout(line),
+            signal: io.signal,
           });
 
           return 0;

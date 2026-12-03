@@ -1,10 +1,11 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, test } from "vitest";
 import { z } from "zod";
 import { createSandbox } from "../src/index.js";
 import { memory } from "../src/memory.js";
+import { isPeerResolvable } from "../src/cli/providers.js";
 import { runCli, type CliIo } from "../src/cli/run.js";
 
 function makeIo(overrides: Partial<CliIo> = {}) {
@@ -253,5 +254,157 @@ describe("sandbox-sdk CLI", () => {
 
     expect(run.status).toBe(0);
     expect(run.stdout).toBe("cli-subprocess\n");
+  });
+
+  test("hardens --json output, recovered metadata redaction, per-command flags, Daytona JWT, peer resolution, and >32-bit timeoutMs", async () => {
+    const provider = memory();
+
+    // #14: --json with credential-shaped text (`password: configured`) must stay valid JSON.
+    const credJson = makeIo({ providers: { memory: () => provider } });
+
+    expect(
+      await runCli(
+        ["run", "--provider", "memory", "--json", "--", "echo", "password: configured"],
+        credJson.io,
+      ),
+    ).toBe(0);
+
+    const parsedCred = runOutputSchema.parse(JSON.parse(credJson.getStdout()));
+    expect(parsedCred.result.ok).toBe(true);
+    expect(parsedCred.result.stdout).not.toContain("configured");
+
+    // #11: exec --json reattaching to a sandbox redacts recovered secrets in metadata (cwd, key).
+    const recoveredSecret = "sk_live_recovered_meta_secret_445566";
+
+    const original = await createSandbox(provider, {
+      key: `team-${recoveredSecret}`,
+      secrets: { RECOVERED: recoveredSecret },
+    });
+
+    await original.files.write(`${recoveredSecret}/f.txt`, "hi");
+    await original.close();
+
+    const reattach = makeIo({ providers: { memory: () => provider } });
+
+    expect(
+      await runCli(
+        [
+          "exec",
+          "--provider",
+          "memory",
+          "--cwd",
+          `/workspace/${recoveredSecret}`,
+          "--json",
+          original.id,
+          "--",
+          "echo",
+          "ok",
+        ],
+        reattach.io,
+      ),
+    ).toBe(0);
+    expect(reattach.getStdout()).not.toContain(recoveredSecret);
+    expect(JSON.parse(reattach.getStdout())).toMatchObject({
+      result: { ok: true, cwd: "/workspace/[REDACTED]" },
+    });
+    await provider.destroy(original.id);
+
+    // #16: real peer resolution finds installed peers whose exports hide package.json (e.g. modal, railway, @upstash/box).
+    expect(isPeerResolvable("modal")).toBe(true);
+    expect(isPeerResolvable("railway")).toBe(true);
+    expect(isPeerResolvable("@upstash/box")).toBe(true);
+    expect(isPeerResolvable("@nonexistent/definitely-missing-peer-xyz")).toBe(false);
+
+    // #17: Daytona JWT + organization ID counts as configured and ready in doctor.
+    const daytonaJwt = makeIo({
+      env: { DAYTONA_JWT_TOKEN: "jwt_tok_123", DAYTONA_ORGANIZATION_ID: "org_123" },
+    });
+
+    expect(await runCli(["doctor", "--provider", "daytona", "--json"], daytonaJwt.io)).toBe(0);
+    expect(daytonaJwt.getStdout()).not.toContain("jwt_tok_123");
+
+    // #18: per-command flag validation rejects wrong-subcommand flags and missing flag values.
+    const wrongFlag = makeIo({ providers: { memory: () => provider } });
+
+    expect(
+      await runCli(["run", "--provider", "memory", "--id", "sb_1", "echo hi"], wrongFlag.io),
+    ).toBe(2);
+
+    const missingVal = makeIo({ providers: { memory: () => provider } });
+
+    expect(
+      await runCli(["run", "--provider", "memory", "--key", "--keep", "echo hi"], missingVal.io),
+    ).toBe(2);
+
+    const extraPositional = makeIo();
+    expect(await runCli(["providers", "extra-arg"], extraPositional.io)).toBe(2);
+
+    // #19: timeoutMs > 2_147_483_647 works cleanly without returning 124.
+    const longTimeout = makeIo({ providers: { memory: () => provider } });
+
+    expect(
+      await runCli(
+        ["run", "--provider", "memory", "--timeout-ms", "2147483648", "--", "echo", "long-ok"],
+        longTimeout.io,
+      ),
+    ).toBe(0);
+    expect(longTimeout.getStdout()).toBe("long-ok\n");
+
+    // Nit 2: per-command --help documents command-specific options.
+    const provHelp = makeIo();
+    expect(await runCli(["providers", "--help"], provHelp.io)).toBe(0);
+    expect(provHelp.getStdout()).toContain("--configured");
+  });
+
+  test("built dist/cli.js mcp exits promptly on SIGTERM even while stdin stays open", async () => {
+    const cliPath = resolve(import.meta.dirname, "../dist/cli.js");
+
+    if (!existsSync(cliPath)) return;
+
+    const child = spawn("node", [cliPath, "mcp", "--provider", "memory"], {
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    let stdout = "";
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      stdout += chunk;
+    });
+
+    child.stdin.write(
+      `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } })}\n`,
+    );
+
+    // Wait for initialize response before sending SIGTERM while keeping stdin open (#15).
+    await new Promise<void>((resolveReady, rejectReady) => {
+      const timer = setTimeout(() => rejectReady(new Error("MCP init timed out")), 5000);
+
+      const check = () => {
+        if (stdout.includes("\n")) {
+          clearTimeout(timer);
+          resolveReady();
+        } else {
+          setTimeout(check, 20);
+        }
+      };
+
+      check();
+    });
+
+    child.kill("SIGTERM");
+
+    const exitCode = await new Promise<number | null>((resolveExit, rejectExit) => {
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        rejectExit(new Error("CLI MCP did not exit promptly after SIGTERM"));
+      }, 5000);
+
+      child.once("exit", (code) => {
+        clearTimeout(timer);
+        resolveExit(code);
+      });
+    });
+
+    expect(exitCode).toBe(0);
   });
 });

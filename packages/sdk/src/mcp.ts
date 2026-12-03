@@ -341,8 +341,12 @@ async function writeStdoutWithBackpressure(line: string): Promise<void> {
   }
 }
 
-function isPausable(value: unknown): value is { pause(): void } {
-  return isObject(value) && "pause" in value && isFunction(value.pause);
+function releaseInputStream(value: AsyncIterable<Uint8Array | string>): void {
+  if (!isObject(value)) return;
+
+  if ("pause" in value && isFunction(value.pause)) value.pause();
+
+  if ("unref" in value && isFunction(value.unref)) value.unref();
 }
 
 function isHighSurrogate(code: number): boolean {
@@ -644,8 +648,7 @@ export async function serveMcpStdio(
   const abortAll = () => {
     for (const controller of controllers.values()) controller.abort();
     queue.length = 0;
-
-    if (isPausable(input)) input.pause();
+    releaseInputStream(input);
   };
 
   if (signal?.aborted) {

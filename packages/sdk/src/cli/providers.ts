@@ -18,11 +18,17 @@ export interface CliProviderSpec {
 /** Check whether an optional peer package is resolvable without executing its module code. */
 export function isPeerResolvable(packageName: string): boolean {
   try {
-    import.meta.resolve(`${packageName}/package.json`);
+    import.meta.resolve(packageName);
 
     return true;
   } catch {
-    return false;
+    try {
+      import.meta.resolve(`${packageName}/package.json`);
+
+      return true;
+    } catch {
+      return false;
+    }
   }
 }
 
@@ -78,8 +84,8 @@ export const CLI_PROVIDERS: readonly CliProviderSpec[] = [
     name: "daytona",
     label: "Daytona",
     subpath: "@opencoredev/sandbox-sdk/daytona",
-    credentialGroups: [["DAYTONA_API_KEY"]],
-    optionalEnv: ["DAYTONA_API_URL", "DAYTONA_TARGET"],
+    credentialGroups: [["DAYTONA_API_KEY"], ["DAYTONA_JWT_TOKEN", "DAYTONA_ORGANIZATION_ID"]],
+    optionalEnv: ["DAYTONA_API_URL", "DAYTONA_SERVER_URL", "DAYTONA_TARGET"],
     load: async () => (await import("../providers/daytona/index.js")).daytona(),
   },
   {

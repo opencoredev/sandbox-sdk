@@ -32,7 +32,7 @@ sandbox-sdk doctor --provider e2b --json
 sandbox-sdk providers --configured
 ```
 
-`doctor` checks whether optional peer SDKs are resolvable without importing or executing them, and never prints environment variable values.
+`doctor` checks whether optional peer SDKs are resolvable without importing or executing them, recognizes alternative credential sets (such as Daytona's `DAYTONA_API_KEY` or `DAYTONA_JWT_TOKEN` + `DAYTONA_ORGANIZATION_ID`), and never prints environment variable values. Pass `--help` after any command (`sandbox-sdk run --help`, `sandbox-sdk mcp --help`) for command-specific options. `sandbox-sdk mcp` handles `SIGINT` and `SIGTERM` cleanly even while stdin remains open, destroying ephemeral sandboxes before exit.
 
 ## Run a command
 

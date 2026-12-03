@@ -71,9 +71,9 @@ console.log(response);
 ## Protocol and transport guarantees
 
 - **Zero peers:** `@opencoredev/sandbox-sdk/mcp` does not require `zod` or `@modelcontextprotocol/sdk`.
-- **Protocol versions:** negotiates `2025-06-18` (default), `2025-03-26`, and `2024-11-05`. JSON-RPC batch arrays are rejected on `2025-06-18` per the MCP specification and accepted on earlier revisions.
-- **Typed `isError`:** tool failures set `isError: true` from the structured tool outcome rather than inspecting formatted text.
-- **Bounded stdio:** `serveMcpStdio` enforces `maxMessageBytes` (default 1 MiB) before buffering unbounded lines, caps concurrent execution (`maxInFlight`, default 16; `maxQueued`, default 256), and processes `notifications/cancelled` even when the queue is full.
+- **Protocol versions:** negotiates `2025-06-18` (default), `2025-03-26`, and `2024-11-05`. Per the MCP specification, JSON-RPC batch arrays are accepted only on `2025-03-26` and rejected with `-32600` on `2025-06-18` and `2024-11-05`.
+- **Typed `isError`:** tool failures set `isError: true` from the structured tool outcome rather than inspecting formatted text. Protocol errors for unknown methods or tools return fixed diagnostic messages without echoing untrusted names.
+- **Bounded stdio:** `serveMcpStdio` enforces `maxMessageBytes` (default 1 MiB, exact UTF-8 byte accounting across chunk and surrogate-pair boundaries) before buffering unbounded lines, counts `maxInFlight` (default 16) and `maxQueued` (default 256) per individual request (including batch members), applies output backpressure, handles per-request `notifications/cancelled` even when the queue is full, and stops promptly when `signal` aborts.
 
 ## Security model
 
