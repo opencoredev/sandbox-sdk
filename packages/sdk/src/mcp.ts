@@ -755,14 +755,16 @@ export async function serveMcpStdio(
 
   const iterator = input[Symbol.asyncIterator]();
   const pendingFrames: PendingFrame[] = [];
-  const maxPendingFrames = maxInFlightWrites;
-  const maxPendingBytes = Math.max(16 * 1024, maxBytes);
+  const maxBackpressuredFrames = 16;
+  const maxBackpressuredBytes = Math.max(16 * 1024, maxBytes);
   const oversizedFrameCharge = Math.max(128, Math.min(maxBytes, 1024));
   let nextChunkPromise: Promise<IteratorResult<Uint8Array | string>> | undefined;
   let queuedStep: IteratorResult<Uint8Array | string> | undefined;
   let inputDone = false;
   let eofFlushed = false;
   let pendingFrameBytes = 0;
+  let backpressuredPullFrames = 0;
+  let backpressuredPullBytes = 0;
 
   const startPull = (): Promise<IteratorResult<Uint8Array | string>> => {
     if (queuedStep !== undefined) return Promise.resolve(queuedStep);
@@ -1004,6 +1006,11 @@ export async function serveMcpStdio(
   }
 
   function drainPendingFrames(): void {
+    if (pendingWrites < (inFlight.size === 0 ? maxPendingWrites : maxInFlightWrites)) {
+      backpressuredPullFrames = 0;
+      backpressuredPullBytes = 0;
+    }
+
     while (pendingFrames.length > 0 && !signal?.aborted) {
       const limit = inFlight.size === 0 ? maxPendingWrites : maxInFlightWrites;
 
@@ -1079,11 +1086,12 @@ export async function serveMcpStdio(
 
         const cap = waitForWriteCapacity(limit);
 
-        const backlogFull =
-          pendingFrames.length >= maxPendingFrames || pendingFrameBytes >= maxPendingBytes;
+        const lookaheadFull =
+          backpressuredPullFrames >= maxBackpressuredFrames ||
+          backpressuredPullBytes >= maxBackpressuredBytes;
 
         try {
-          if (inFlight.size === 0 || inputDone || backlogFull) {
+          if (inFlight.size === 0 || inputDone || lookaheadFull) {
             const waited = await raceAbort(cap.promise, signal);
 
             if (waited === "aborted" || signal?.aborted) {
@@ -1092,7 +1100,8 @@ export async function serveMcpStdio(
             }
           } else {
             // While a request is in flight and outbound writes are backed up, keep pulling
-            // chunks through the single ordered framer so cancellations fire immediately.
+            // bounded lookahead chunks through the single ordered framer so cancellations
+            // fire immediately even after a large earlier burst chunk.
             const raced = await raceAbort(
               Promise.race([
                 cap.promise.then(() => "capacity" as const),
@@ -1110,6 +1119,9 @@ export async function serveMcpStdio(
               const step = takePulledStep();
 
               if (step !== undefined) {
+                const framesBefore = pendingFrames.length;
+                const bytesBefore = pendingFrameBytes;
+
                 if (step.done) {
                   flushInputEof();
                 } else {
@@ -1117,6 +1129,11 @@ export async function serveMcpStdio(
                   const text = isString(chunk) ? chunk : decoder.decode(chunk, { stream: true });
                   feedText(text);
                 }
+
+                const addedFrames = Math.max(0, pendingFrames.length - framesBefore);
+                const addedBytes = Math.max(0, pendingFrameBytes - bytesBefore);
+                backpressuredPullFrames += addedFrames;
+                backpressuredPullBytes += addedBytes;
               }
             }
           }

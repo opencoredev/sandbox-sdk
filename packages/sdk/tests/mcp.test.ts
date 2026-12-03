@@ -1393,7 +1393,7 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
 
     expect(raceOut.some((entry) => entry.id === 20)).toBe(true);
 
-    // 2) Finding 2: 21 pings in chunk 2 with maxMessageBytes=128 still reads chunk 3 cancellation while writer is held.
+    // 2) Finding 2: 34 pings in chunk 2 with maxMessageBytes=128 still reads chunk 3 cancellation while writer is held.
     let releaseSmallCap!: () => void;
 
     const smallCapGate = new Promise<void>((resolve) => {
@@ -1406,7 +1406,7 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
       yield `${JSON.stringify({ jsonrpc: "2.0", id: "r1", method: "tools/call", params: { name: "run", arguments: { command: "sleep 5" } } })}\n`;
       await new Promise((resolve) => setTimeout(resolve, 15));
 
-      const pings = Array.from({ length: 21 }, (_, idx) =>
+      const pings = Array.from({ length: 34 }, (_, idx) =>
         JSON.stringify({ jsonrpc: "2.0", id: `sp-${idx + 1}`, method: "ping" }),
       );
 
@@ -1522,5 +1522,30 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
 
     await expect(pending).rejects.toMatchObject({ code: "aborted" });
     expect(stopCalls).toBe(1);
+  });
+
+  test("failed shell restart updates handle status from exited to failed", async () => {
+    const base = await shellProvider();
+    let failSetup = false;
+
+    const flakyRestart: Provider = {
+      ...base,
+      exec: async (id, opts) => {
+        if (failSetup && opts.command.includes("base64 -d >")) {
+          return { exitCode: 1, stdout: "", stderr: "setup failed", timedOut: false };
+        }
+
+        return base.exec(id, opts);
+      },
+    };
+
+    await using box = await createSandbox(flakyRestart);
+    const proc = await box.start("true", { name: "restart-fail-svc" });
+    await proc.wait();
+    expect(proc.status).toBe("exited");
+
+    failSetup = true;
+    await expect(proc.restart()).rejects.toMatchObject({ code: "provider" });
+    expect(proc.status).toBe("failed");
   });
 });

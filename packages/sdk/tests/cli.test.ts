@@ -544,6 +544,21 @@ describe("sandbox-sdk CLI", () => {
         1,
       );
 
+      // Dotted assignment through an implicit header parent is also invalid TOML.
+      writeFileSync(
+        join(fakeHome, ".modal.toml"),
+        '[a.b.c]\nx = 1\n[a]\nb.y = 2\n[default]\nactive = true\ntoken_id = "ak-1"\ntoken_secret = "as-1"\n',
+      );
+
+      const implicitParentModal = makeIo({
+        env: { HOME: fakeHome },
+        resolvePeer: (pkg) => pkg === "modal",
+      });
+
+      expect(
+        await runCli(["doctor", "--provider", "modal", "--json"], implicitParentModal.io),
+      ).toBe(1);
+
       // Numeric profile keys follow JS Object.entries order ([1] selected before [2]).
       writeFileSync(
         join(fakeHome, ".modal.toml"),

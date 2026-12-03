@@ -840,9 +840,13 @@ export function makeProcesses(
             : undefined;
 
       const launch = async (startSignal?: AbortSignal) => {
+        const priorGen = activeGeneration.get(options.name);
         const gen = ++nextGeneration;
         const launchId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
         const ownsController = () => activeGeneration.get(options.name) === gen;
+
+        const canUpdatePreClaim = () =>
+          activeGeneration.get(options.name) === priorGen || ownsController();
 
         const spec = JSON.stringify({
           launchId,
@@ -952,7 +956,7 @@ export function makeProcesses(
             controller?.state("failed");
             controller?.ready(false);
           } else if (result.timedOut || result.exitCode !== 0) {
-            if (ownsController()) {
+            if (canUpdatePreClaim()) {
               controller?.state("failed");
               controller?.ready(false);
             }
