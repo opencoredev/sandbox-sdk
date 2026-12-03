@@ -1490,17 +1490,17 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
 
     await new Promise((resolve) => setTimeout(resolve, 50));
     const initialPulled = pulledSlow;
-    expect(initialPulled).toBe(34);
+    expect(initialPulled).toBe(33);
 
-    // Release exactly 1 write -> should pull at most 1 more frame (35), not 50.
+    // Release exactly 1 write -> should pull at most 1 more frame (34), not +16.
+    writeResolvers.shift()?.();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(pulledSlow).toBe(34);
+
+    // Release 1 more write -> should pull at most 1 more frame (35), not +16.
     writeResolvers.shift()?.();
     await new Promise((resolve) => setTimeout(resolve, 30));
     expect(pulledSlow).toBe(35);
-
-    // Release 1 more write -> should pull at most 1 more frame (36), not 64.
-    writeResolvers.shift()?.();
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    expect(pulledSlow).toBe(36);
 
     // Drain remaining writes cleanly.
     const drainTimer = setInterval(() => {
@@ -1512,6 +1512,69 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     } finally {
       clearInterval(drainTimer);
     }
+
+    // 5) Cancelling buffered frames refunds their backpressured lookahead budget so active cancellation still reads.
+    const cancelBudgetResolvers: (() => void)[] = [];
+    const cancelBudgetOut: JsonObject[] = [];
+    let ping34Read!: () => void;
+
+    const ping34Done = new Promise<void>((resolve) => {
+      ping34Read = resolve;
+    });
+
+    let activeCancelled = false;
+
+    async function* cancelBudgetStream() {
+      yield `${JSON.stringify({ jsonrpc: "2.0", id: "active-cb", method: "tools/call", params: { name: "run", arguments: { command: "sleep 5" } } })}\n`;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+
+      for (let i = 1; i <= 32; i++) {
+        yield `${JSON.stringify({ jsonrpc: "2.0", id: `cb-${i}`, method: "ping" })}\n`;
+      }
+
+      const cancels = Array.from({ length: 15 }, (_, idx) =>
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "notifications/cancelled",
+          params: { requestId: `cb-${18 + idx}` },
+        }),
+      );
+
+      yield `${cancels.join("\n")}\n`;
+      yield `${JSON.stringify({ jsonrpc: "2.0", id: "cb-33", method: "ping" })}\n`;
+      ping34Read();
+      yield `${JSON.stringify({ jsonrpc: "2.0", id: "cb-34", method: "ping" })}\n`;
+      yield `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "active-cb" } })}\n`;
+      activeCancelled = true;
+    }
+
+    const cancelBudgetRun = serveMcpStdio(createSandboxMcpServer(box, { allow: ["run"] }), {
+      input: cancelBudgetStream(),
+      write: (line) =>
+        new Promise<void>((resolve) => {
+          cancelBudgetOut.push(expectObject(JSON.parse(line)));
+          cancelBudgetResolvers.push(resolve);
+        }),
+      maxInFlight: 1,
+      maxQueued: 0,
+    });
+
+    await ping34Done;
+    cancelBudgetResolvers.shift()?.();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(activeCancelled).toBe(true);
+
+    const drainCb = setInterval(() => {
+      while (cancelBudgetResolvers.length > 0) cancelBudgetResolvers.shift()?.();
+    }, 10);
+
+    try {
+      await cancelBudgetRun;
+    } finally {
+      clearInterval(drainCb);
+    }
+
+    expect(cancelBudgetOut.some((entry) => entry.id === "active-cb")).toBe(false);
   });
 
   test("abort during a failing native PID write stops the hook and rejects with aborted", async () => {

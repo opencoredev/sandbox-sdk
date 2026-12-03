@@ -751,7 +751,9 @@ export async function serveMcpStdio(
     enqueueSingle(parsed);
   }
 
-  type PendingFrame = { kind: "line"; line: string; bytes: number } | { kind: "oversized" };
+  type PendingFrame =
+    | { kind: "line"; line: string; bytes: number; backpressured: boolean }
+    | { kind: "oversized"; backpressured: boolean };
 
   const iterator = input[Symbol.asyncIterator]();
   const pendingFrames: PendingFrame[] = [];
@@ -762,9 +764,22 @@ export async function serveMcpStdio(
   let queuedStep: IteratorResult<Uint8Array | string> | undefined;
   let inputDone = false;
   let eofFlushed = false;
-  let pendingFrameBytes = 0;
-  let backpressuredPullFrames = 0;
-  let backpressuredPullBytes = 0;
+  let pullingUnderBackpressure = false;
+
+  const isBackpressuredLookaheadFull = (): boolean => {
+    let frames = 0;
+    let bytes = 0;
+
+    for (const frame of pendingFrames) {
+      if (!frame.backpressured) continue;
+      frames++;
+      bytes += frame.kind === "oversized" ? oversizedFrameCharge : frame.bytes;
+
+      if (frames >= maxBackpressuredFrames || bytes >= maxBackpressuredBytes) return true;
+    }
+
+    return false;
+  };
 
   const startPull = (): Promise<IteratorResult<Uint8Array | string>> => {
     if (queuedStep !== undefined) return Promise.resolve(queuedStep);
@@ -824,7 +839,6 @@ export async function serveMcpStdio(
         JSON.stringify(parsed.id) === targetKey
       ) {
         pendingFrames.splice(i, 1);
-        pendingFrameBytes = Math.max(0, pendingFrameBytes - frame.bytes);
         continue;
       }
 
@@ -839,8 +853,6 @@ export async function serveMcpStdio(
         );
 
         if (remaining.length !== parsed.length) {
-          pendingFrameBytes = Math.max(0, pendingFrameBytes - frame.bytes);
-
           if (remaining.length === 0) {
             pendingFrames.splice(i, 1);
             continue;
@@ -848,8 +860,13 @@ export async function serveMcpStdio(
 
           const updated = JSON.stringify(remaining);
           const updatedBytes = Buffer.byteLength(updated);
-          pendingFrames[i] = { kind: "line", line: updated, bytes: updatedBytes };
-          pendingFrameBytes += updatedBytes;
+
+          pendingFrames[i] = {
+            kind: "line",
+            line: updated,
+            bytes: updatedBytes,
+            backpressured: frame.backpressured,
+          };
         }
       }
 
@@ -903,16 +920,26 @@ export async function serveMcpStdio(
 
         const rewritten = JSON.stringify(nonCancel);
         const bytes = Buffer.byteLength(rewritten);
-        pendingFrames.push({ kind: "line", line: rewritten, bytes });
-        pendingFrameBytes += bytes;
+
+        pendingFrames.push({
+          kind: "line",
+          line: rewritten,
+          bytes,
+          backpressured: pullingUnderBackpressure,
+        });
 
         return;
       }
     }
 
     const bytes = Buffer.byteLength(line);
-    pendingFrames.push({ kind: "line", line, bytes });
-    pendingFrameBytes += bytes;
+
+    pendingFrames.push({
+      kind: "line",
+      line,
+      bytes,
+      backpressured: pullingUnderBackpressure,
+    });
   }
 
   function consumeSegment(text: string): void {
@@ -940,8 +967,7 @@ export async function serveMcpStdio(
           discarding = true;
           buffered = "";
           bufferedBytes = 0;
-          pendingFrames.push({ kind: "oversized" });
-          pendingFrameBytes += oversizedFrameCharge;
+          pendingFrames.push({ kind: "oversized", backpressured: pullingUnderBackpressure });
 
           return;
         }
@@ -958,8 +984,7 @@ export async function serveMcpStdio(
       if (bufferedBytes + partBytes > maxBytes) {
         buffered = "";
         bufferedBytes = 0;
-        pendingFrames.push({ kind: "oversized" });
-        pendingFrameBytes += oversizedFrameCharge;
+        pendingFrames.push({ kind: "oversized", backpressured: pullingUnderBackpressure });
       } else {
         const line = buffered + part;
         buffered = "";
@@ -1015,11 +1040,6 @@ export async function serveMcpStdio(
 
       if (!frame) return;
 
-      const drainedBytes = frame.kind === "oversized" ? oversizedFrameCharge : frame.bytes;
-      pendingFrameBytes = Math.max(0, pendingFrameBytes - drainedBytes);
-      backpressuredPullFrames = Math.max(0, backpressuredPullFrames - 1);
-      backpressuredPullBytes = Math.max(0, backpressuredPullBytes - drainedBytes);
-
       if (frame.kind === "oversized") {
         void send(
           jsonRpcError(
@@ -1032,11 +1052,6 @@ export async function serveMcpStdio(
         dispatchLine(frame.line);
       }
     }
-
-    if (pendingFrames.length === 0) {
-      backpressuredPullFrames = 0;
-      backpressuredPullBytes = 0;
-    }
   }
 
   const abortAll = () => {
@@ -1046,7 +1061,6 @@ export async function serveMcpStdio(
 
     queue.length = 0;
     pendingFrames.length = 0;
-    pendingFrameBytes = 0;
     releaseInputStream(input);
 
     while (writeWaiters.length > 0) writeWaiters.shift()?.resolve();
@@ -1089,12 +1103,8 @@ export async function serveMcpStdio(
 
         const cap = waitForWriteCapacity(limit);
 
-        const lookaheadFull =
-          backpressuredPullFrames >= maxBackpressuredFrames ||
-          backpressuredPullBytes >= maxBackpressuredBytes;
-
         try {
-          if (inFlight.size === 0 || inputDone || lookaheadFull) {
+          if (inFlight.size === 0 || inputDone || isBackpressuredLookaheadFull()) {
             const waited = await raceAbort(cap.promise, signal);
 
             if (waited === "aborted" || signal?.aborted) {
@@ -1122,21 +1132,19 @@ export async function serveMcpStdio(
               const step = takePulledStep();
 
               if (step !== undefined) {
-                const framesBefore = pendingFrames.length;
-                const bytesBefore = pendingFrameBytes;
+                pullingUnderBackpressure = true;
 
-                if (step.done) {
-                  flushInputEof();
-                } else {
-                  const chunk = step.value;
-                  const text = isString(chunk) ? chunk : decoder.decode(chunk, { stream: true });
-                  feedText(text);
+                try {
+                  if (step.done) {
+                    flushInputEof();
+                  } else {
+                    const chunk = step.value;
+                    const text = isString(chunk) ? chunk : decoder.decode(chunk, { stream: true });
+                    feedText(text);
+                  }
+                } finally {
+                  pullingUnderBackpressure = false;
                 }
-
-                const addedFrames = Math.max(0, pendingFrames.length - framesBefore);
-                const addedBytes = Math.max(0, pendingFrameBytes - bytesBefore);
-                backpressuredPullFrames += addedFrames;
-                backpressuredPullBytes += addedBytes;
               }
             }
           }
@@ -1171,15 +1179,21 @@ export async function serveMcpStdio(
       }
 
       const step = takePulledStep() ?? pulled;
+      pullingUnderBackpressure =
+        pendingWrites >= (inFlight.size === 0 ? maxPendingWrites : maxInFlightWrites);
 
-      if (step.done) {
-        flushInputEof();
-        continue;
+      try {
+        if (step.done) {
+          flushInputEof();
+          continue;
+        }
+
+        const chunk = step.value;
+        const text = isString(chunk) ? chunk : decoder.decode(chunk, { stream: true });
+        feedText(text);
+      } finally {
+        pullingUnderBackpressure = false;
       }
-
-      const chunk = step.value;
-      const text = isString(chunk) ? chunk : decoder.decode(chunk, { stream: true });
-      feedText(text);
     }
   } finally {
     if (!signal?.aborted) {
