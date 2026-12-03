@@ -704,6 +704,11 @@ try:
       try:rmtree_fd(dpfd,tmp)
       except Exception:pass
       sys.exit(6)
+     except OSError as e:
+      try:rmtree_fd(dpfd,tmp)
+      except Exception:pass
+      if e.errno in (errno.ENOSYS,errno.EINVAL,errno.EOPNOTSUPP):sys.exit(10)
+      raise
     else:
      bak2=None
      mark()
@@ -1165,6 +1170,15 @@ export function makeFiles(
         } catch (rollbackError) {
           throw new SandboxError(
             `${opLabel} outcome unknown at ${targetLabel}. Replacing the destination failed and restoring the previous directory also failed. Inspect ${targetLabel} before retrying.`,
+            { code: "outcome_unknown", cause: redactor.error(rollbackError, provider.name, id) },
+          );
+        }
+      } else {
+        try {
+          if (await statOptional(dest)) await fs.remove(id, dest, { recursive: true });
+        } catch (rollbackError) {
+          throw new SandboxError(
+            `${opLabel} outcome unknown at ${targetLabel}. Creating the destination failed and rolling back partial files also failed. Inspect ${targetLabel} before retrying.`,
             { code: "outcome_unknown", cause: redactor.error(rollbackError, provider.name, id) },
           );
         }

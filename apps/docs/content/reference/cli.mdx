@@ -86,7 +86,7 @@ sandbox-sdk exec --provider e2b sbx_12345 "ls -la"
 - `-v`, `--version` (global): print the package version.
 - `-h`, `--help` (global or per command): print top-level or command-specific help.
 
-### Execution (`run` and `exec`)
+### Execution and runtime options
 
 - `--key <key>` (`run`, `mcp`): get-or-create a keyed sandbox and leave it running on exit.
 - `--keep` (`run`): call `close()` instead of `destroy()` on exit.
@@ -114,5 +114,7 @@ sandbox-sdk exec --provider e2b sbx_12345 "ls -la"
 | `130`     | Interrupted (`SIGINT` / `SIGTERM`) after sandbox cleanup                                                                                                                                 |
 | `141`     | Output pipe closed while streaming (`run`/`exec`)                                                                                                                                        |
 | `2`       | Invalid CLI usage, unknown flag/command, or missing required credentials / `--secret-env` for `run`, `exec`, `list`, or `mcp`                                                            |
+
+For `run` and `exec`, the sandbox command's own exit code (`1`–`255`) is returned directly and can overlap with `2`, `124`, or `141`. Pass `--json` to inspect `result.exitCode`, `result.timedOut`, and `result.aborted` unambiguously.
 
 Next: [MCP integration](/integrations/mcp) or [Sandbox API](/reference/sandbox).

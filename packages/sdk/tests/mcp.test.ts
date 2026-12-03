@@ -2016,4 +2016,48 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     expect(writes).toBe(2);
     expect(activeAborted).toBe(true);
   });
+
+  test("start() with ready.port rejects with process_exited on boot crash and surfaces outcome_unknown if native abort stop fails", async () => {
+    await using memBox = await createSandbox(memory());
+
+    await expect(
+      memBox.start("echo boot-error; exit 3", { name: "boot-crash", ready: { port: 3000 } }),
+    ).rejects.toMatchObject({
+      code: "process_exited",
+      message: expect.stringContaining("boot-error"),
+    });
+
+    // When start() aborts during readiness and native hook.stop() rejects, preserve the record and throw outcome_unknown.
+    const base = memory();
+
+    const failingStopProvider: Provider = {
+      ...base,
+      processMode: "stream",
+      startProcess: async () => ({
+        pid: 4242,
+        wait: () => new Promise(() => {}),
+        stop: async () => {
+          throw new SandboxError("stop transport failed", { code: "unavailable" });
+        },
+      }),
+    };
+
+    await using box = await createSandbox(failingStopProvider);
+    const ac = new AbortController();
+
+    setTimeout(() => ac.abort(), 40);
+
+    await expect(
+      box.start("sleep 60", {
+        name: "stuck-stop",
+        ready: { log: /READY/ },
+        readyTimeoutMs: 5000,
+        signal: ac.signal,
+      }),
+    ).rejects.toMatchObject({ code: "outcome_unknown" });
+
+    // Process record stays non-terminal so a retry cannot silently launch a duplicate.
+    const list = await box.processes();
+    expect(list.find((p) => p.name === "stuck-stop")?.status).toBe("running");
+  });
 });

@@ -948,4 +948,58 @@ describe("sandbox-sdk CLI", () => {
     expect(await runCli(["mcp", "--provider", "memory"], badMcpIo.io)).toBe(1);
     expect(mcpDestroyed).toBe(1);
   });
+
+  test("rejects whitespace --provider in doctor, returns 141 on closed --json pipe, and unblocks --json on SIGTERM with full stdout", async () => {
+    const whitespaceDoctor = makeIo();
+
+    expect(await runCli(["doctor", "--provider", "   "], whitespaceDoctor.io)).toBe(2);
+    expect(whitespaceDoctor.getStderr()).toContain("non-empty provider name");
+
+    const base = memory();
+
+    const closedJsonIo = makeIo({
+      providers: { memory: () => base },
+      stdout: () => false,
+    });
+
+    expect(
+      await runCli(["run", "--provider", "memory", "--json", "echo ok"], closedJsonIo.io),
+    ).toBe(141);
+
+    // SIGTERM arriving while stdout is held/blocked during run --json must not hang and must destroy the sandbox.
+    let releaseBlocked!: () => void;
+
+    const blocked = new Promise<void>((resolve) => {
+      releaseBlocked = resolve;
+    });
+
+    let blockedDestroys = 0;
+
+    const tracked = {
+      ...base,
+      destroy: async (id: string) => {
+        blockedDestroys++;
+
+        return base.destroy(id);
+      },
+    };
+
+    const ac = new AbortController();
+
+    const blockedJsonIo = makeIo({
+      providers: { memory: () => tracked },
+      signal: ac.signal,
+      stdout: async () => {
+        await blocked;
+      },
+    });
+
+    const pending = runCli(["run", "--provider", "memory", "--json", "echo ok"], blockedJsonIo.io);
+
+    setTimeout(() => ac.abort(), 30);
+    const code = await pending;
+    releaseBlocked();
+    expect(code).toBe(130);
+    expect(blockedDestroys).toBe(1);
+  });
 });

@@ -911,8 +911,10 @@ export function makeProcesses(
         let launched = true;
         // An exit seen while launching, so start() does not report a finished command as running.
         let early: number | undefined;
+        let hookFailed = false;
         // A native hook reports its exit from its own stream, so waiting on it costs no provider call.
         let hookExit: Promise<unknown> | undefined;
+        let exitRecorded: Promise<void> | undefined;
         let ownedHook: Awaited<ReturnType<NonNullable<Provider["startProcess"]>>> | undefined;
 
         const isStillOwned = async (): Promise<boolean> => {
@@ -1157,9 +1159,11 @@ export function makeProcesses(
             (result) => {
               early = result.exitCode ?? 137;
             },
-            () => {},
+            () => {
+              hookFailed = true;
+            },
           );
-          void exited
+          exitRecorded = exited
             .then(async (result) => {
               early = result.exitCode ?? 137;
 
@@ -1178,6 +1182,8 @@ export function makeProcesses(
               });
             })
             .catch(async () => {
+              hookFailed = true;
+
               if (!ownsController()) return;
 
               // Nothing awaits this chain. Record exit 1 if this launch still owns the process name.
@@ -1270,8 +1276,10 @@ export function makeProcesses(
               });
 
               // Only a race signal for start(); the chain below records a failed wait.
-              hookExit = exited.catch(() => {});
-              void exited
+              hookExit = exited.catch(() => {
+                hookFailed = true;
+              });
+              exitRecorded = exited
                 .then(async (result) => {
                   if (!ownsController()) return;
 
@@ -1283,6 +1291,8 @@ export function makeProcesses(
                   });
                 })
                 .catch(async () => {
+                  hookFailed = true;
+
                   if (!ownsController()) return;
 
                   // Nothing awaits this chain. Record exit 1 if this launch still owns the process name.
@@ -1346,26 +1356,38 @@ export function makeProcesses(
             abortCleaned = true;
 
             if (ownedHook) {
-              await ownedHook.stop({ graceMs: 1000 }).catch(() => {});
+              try {
+                await ownedHook.stop({ graceMs: 1000 });
+              } catch (stopError) {
+                // Stop could not confirm the provider process terminated; keep the process record intact
+                // so retries cannot launch a duplicate and callers see outcome_unknown.
+                throw new SandboxError(
+                  "Process start aborted, but stopping the launched process failed. Check process status or call stop() before retrying.",
+                  { code: "outcome_unknown", cause: redactor.error(stopError, provider.name, id) },
+                );
+              }
 
               if (native.get(options.name) === ownedHook) native.delete(options.name);
 
-              if (await isStillOwned()) {
-                if (!(await files.exists(`${dir}/exit`)))
-                  await files.write(`${dir}/exit`, "143").catch(() => {});
-                await provider.files
-                  .remove(id, `${dir}/redact.sed`, { recursive: false })
-                  .catch(() => {});
-                await provider.files
-                  .remove(id, `${dir}/redact.txt`, { recursive: false })
-                  .catch(() => {});
-              }
+              await withStreamLock(options.name, async () => {
+                if (await isStillOwned()) {
+                  if (!(await files.exists(`${dir}/exit`)))
+                    await files.write(`${dir}/exit`, "143").catch(() => {});
+                  await provider.files
+                    .remove(id, `${dir}/redact.sed`, { recursive: false })
+                    .catch(() => {});
+                  await provider.files
+                    .remove(id, `${dir}/redact.txt`, { recursive: false })
+                    .catch(() => {});
+                }
 
-              // Check in-memory generation synchronously with no await before mutating the handle.
-              if (ownsController()) {
-                controller?.state("exited");
-                controller?.ready(false);
-              }
+                // Check in-memory generation synchronously with no await before mutating the handle.
+                if (ownsController()) {
+                  controller?.state("exited");
+                  controller?.ready(false);
+                  activeGeneration.set(options.name, ++nextGeneration);
+                }
+              });
             } else {
               // Atomically verify launchId and stop under the guest record lock so a
               // replacement started after this launch exited can never be signalled.
@@ -1427,6 +1449,12 @@ export function makeProcesses(
           do {
             if (startSignal?.aborted) return await abortOwned();
 
+            if ((early !== undefined || hookFailed) && exitRecorded) {
+              const recOutcome = await raceStartAbort(exitRecorded);
+
+              if (recOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
+            }
+
             const pageOutcome = await raceStartAbort(
               handle.logs({ after: readyCursor, maxBytes: 1_048_576 }),
             );
@@ -1441,11 +1469,36 @@ export function makeProcesses(
             const exitedOutcome = await raceStartAbort(files.exists(`${dir}/exit`));
 
             if (exitedOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
-            exited = exitedOutcome;
+            exited = exitedOutcome || early !== undefined || hookFailed;
 
             if (exited && page.truncated) continue;
 
             if (exited) {
+              if (exitRecorded) {
+                const recOutcome = await raceStartAbort(exitRecorded);
+
+                if (recOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
+              }
+
+              // Drain any log bytes flushed by exitRecorded after the earlier page read.
+              let finalPage: { text: string; nextCursor: string; truncated: boolean };
+
+              do {
+                const drainOutcome = await raceStartAbort(
+                  handle.logs({ after: readyCursor, maxBytes: 1_048_576 }),
+                );
+
+                if (drainOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
+                finalPage = drainOutcome;
+                readyCursor = finalPage.nextCursor;
+
+                if (finalPage.text) {
+                  readyTail = Buffer.from(readyTail + finalPage.text)
+                    .subarray(-262_144)
+                    .toString();
+                }
+              } while (finalPage.truncated);
+
               const infoOutcome = await raceStartAbort(info(options.name));
 
               if (infoOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
@@ -1480,6 +1533,31 @@ export function makeProcesses(
                 );
 
                 if (previewOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
+
+                // Re-check native exit before publishing readiness so an immediate boot crash is
+                // never masked by a placeholder preview or an exit arriving during the port probe.
+                if (
+                  early === undefined &&
+                  !hookFailed &&
+                  hookExit &&
+                  provider.previewMode === "placeholder"
+                ) {
+                  const settleOutcome = await raceStartAbort(Promise.race([hookExit, delay(50)]));
+
+                  if (settleOutcome === "aborted" || startSignal?.aborted)
+                    return await abortOwned();
+                }
+
+                const lateExitOutcome = await raceStartAbort(files.exists(`${dir}/exit`));
+
+                if (lateExitOutcome === "aborted" || startSignal?.aborted)
+                  return await abortOwned();
+
+                if (early !== undefined || hookFailed || lateExitOutcome) {
+                  exited = true;
+                  continue;
+                }
+
                 const access = previewOutcome;
                 controller?.access(access.url);
                 controller?.ready(true);
@@ -1504,7 +1582,11 @@ export function makeProcesses(
             { code: "timeout" },
           );
         } catch (error) {
-          if (error instanceof SandboxError && error.code === "aborted") throw error;
+          if (
+            error instanceof SandboxError &&
+            (error.code === "aborted" || error.code === "outcome_unknown")
+          )
+            throw error;
 
           if (startSignal?.aborted) return await abortOwned();
           throw error;

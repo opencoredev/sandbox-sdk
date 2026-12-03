@@ -543,7 +543,6 @@ function scrubStringRecord(
   return out;
 }
 
-/** Run the `sandbox-sdk` CLI with injected I/O. Returns exit code (0 ok, 1/exitCode failure, 2 usage). */
 async function writeChunkWithBackpressure(
   write: (text: string) => boolean | void | Promise<boolean | void>,
   text: string,
@@ -631,6 +630,30 @@ function linkSignals(
   };
 }
 
+/** Flush final `--json` output without hanging on SIGTERM when stdout is full/blocked. */
+async function writeFinalJsonOutput(
+  write: (text: string) => boolean | void | Promise<boolean | void>,
+  text: string,
+  signal: AbortSignal | undefined,
+  alreadyAborted: boolean,
+): Promise<boolean> {
+  if (!alreadyAborted) return writeChunkWithBackpressure(write, text, signal);
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const grace = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), 100);
+    timer.unref?.();
+  });
+
+  try {
+    return await Promise.race([writeChunkWithBackpressure(write, text, undefined), grace]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+/** Run the `sandbox-sdk` CLI with injected I/O. Returns exit code (0 ok, 1/exitCode failure, 2 usage). */
 export async function runCli(argv: readonly string[], io: CliIo): Promise<number> {
   const redactor = new Redactor();
   const writeOut = (text: string) => writeChunkWithBackpressure(io.stdout, text, io.signal);
@@ -687,7 +710,11 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
       }
 
       case "doctor": {
-        const targetName = args.values.provider?.trim();
+        const rawProvider = args.values.provider;
+        const targetName = rawProvider?.trim();
+
+        if (rawProvider !== undefined && !targetName)
+          throw new UsageError("Option --provider requires a non-empty provider name.");
 
         if (targetName && !CLI_PROVIDER_MAP.has(targetName))
           throw new UsageError(
@@ -921,14 +948,17 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
 
             if (box.key !== undefined) payload.key = box.key;
 
-            await writeChunkWithBackpressure(
+            const wrote = await writeFinalJsonOutput(
               io.stdout,
               formatRedactedJson(payload, scrubWithHandle),
-              undefined,
+              io.signal,
+              abortedBySignal,
             );
+
+            if (!wrote && !io.signal?.aborted) brokenPipe = true;
           }
 
-          if (abortedBySignal) return 130;
+          if (abortedBySignal || io.signal?.aborted) return 130;
 
           if (brokenPipe) return 141;
 
@@ -1030,14 +1060,17 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
               },
             };
 
-            await writeChunkWithBackpressure(
+            const wrote = await writeFinalJsonOutput(
               io.stdout,
               formatRedactedJson(payload, scrubWithHandle),
-              undefined,
+              io.signal,
+              abortedBySignal,
             );
+
+            if (!wrote && !io.signal?.aborted) brokenPipe = true;
           }
 
-          if (abortedBySignal) return 130;
+          if (abortedBySignal || io.signal?.aborted) return 130;
 
           if (brokenPipe) return 141;
 

@@ -29,3 +29,9 @@ Durable process logs preserve UTF-8 code points across shell-reader blocks. The 
 Process log pages use bounded remote ranges under the rotation lock. `maxBytes` is an upper bound; a page may stop at 64 KiB even when a larger budget is requested. Follow `nextCursor` while `truncated` is true. Reads include bounded framing lookaround and never download the entire 10 MiB log. Memory providers may implement the optional `files.readRange` primitive.
 
 Readiness failures include the retained last 50 log lines, even when subsequent cursor pages are empty. The retained diagnostic tail is capped at 256 KiB for unusually long lines.
+
+## Observability (`onEvent`) and file helpers
+
+Client-level `onEvent` observers passed to `createSandbox` or `connectSandbox` receive redacted `SandboxEvent` records for create, commands, files, process starts, previews, pause/resume, snapshots, close, and destroy. While lazy secret recovery is pending on a reconnected handle, provider-supplied identifiers (`sandboxId`, `key`, `snapshotId`, and file `path`) are withheld from events and early-abort errors so unrecovered secrets cannot leak. Observer exceptions or rejected promises are ignored.
+
+`files.append` uses `dir_fd` + `O_NOFOLLOW` + atomic `O_APPEND` on POSIX guests and falls back to per-handle serialized read-modify-write on RPC-only providers (enforcing the 64 MiB combined-file guard so concurrent or oversized appends cannot exhaust host memory). `files.copy` and `files.move` reject stable symlinks and overlapping directory trees, roll back partially created or overwritten RPC destination trees on failure, and surface unconfirmed rollback or source-removal failures as non-retryable `outcome_unknown`.

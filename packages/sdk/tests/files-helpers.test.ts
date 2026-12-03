@@ -581,4 +581,75 @@ describe("files.append, files.copy, files.move, files.chmod", () => {
 
     expect(hiddenLeftovers).toEqual([]);
   });
+
+  test("rolls back newly created RPC destination directory on partial move failure so overwrite:false retry succeeds", async () => {
+    const base = memory();
+    let failSecondWrite = true;
+    let dstWrites = 0;
+
+    const flakyMoveProvider: Provider = {
+      ...base,
+      files: {
+        ...base.files,
+        write: async (id, path, data, opts) => {
+          if (path.startsWith("/workspace/moved-dir/")) {
+            dstWrites++;
+
+            if (failSecondWrite && dstWrites === 2) {
+              failSecondWrite = false;
+              throw new SandboxError("transient write failure", {
+                code: "unavailable",
+                retryable: true,
+              });
+            }
+          }
+
+          return base.files.write(id, path, data, opts);
+        },
+      },
+    };
+
+    await using box = await createSandbox(flakyMoveProvider);
+    await box.files.write({ "src-dir/a.txt": "alpha", "src-dir/b.txt": "beta" });
+
+    await expect(
+      box.files.move("src-dir", "moved-dir", { overwrite: false }),
+    ).rejects.toMatchObject({ code: "unavailable" });
+
+    // Partial destination was rolled back so retry with overwrite:false succeeds cleanly.
+    expect(await box.files.exists("moved-dir")).toBe(false);
+    await box.files.move("src-dir", "moved-dir", { overwrite: false });
+    expect(await box.files.read("moved-dir/a.txt")).toBe("alpha");
+    expect(await box.files.read("moved-dir/b.txt")).toBe("beta");
+    expect(await box.files.exists("src-dir")).toBe(false);
+
+    // If rolling back the newly created partial destination also fails, report non-retryable outcome_unknown.
+    const rollbackFailProvider: Provider = {
+      ...base,
+      files: {
+        ...base.files,
+        write: async (id, path, data, opts) => {
+          if (path === "/workspace/broken-dst/b.txt") {
+            throw new SandboxError("write failed", { code: "unavailable", retryable: true });
+          }
+
+          return base.files.write(id, path, data, opts);
+        },
+        remove: async (id, path, opts) => {
+          if (path === "/workspace/broken-dst") {
+            throw new SandboxError("rollback remove failed", { code: "unavailable" });
+          }
+
+          return base.files.remove(id, path, opts);
+        },
+      },
+    };
+
+    await using box2 = await createSandbox(rollbackFailProvider);
+    await box2.files.write({ "src2/a.txt": "1", "src2/b.txt": "2" });
+
+    await expect(box2.files.move("src2", "broken-dst", { overwrite: false })).rejects.toMatchObject(
+      { code: "outcome_unknown", retryable: false },
+    );
+  });
 });
