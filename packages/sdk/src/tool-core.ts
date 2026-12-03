@@ -937,9 +937,22 @@ export function createToolRuntime(
                   "Tool cancelled. The calling agent aborted execution. Retry only if still needed",
                 );
 
+              // Check whether an active process already owns this name so cancellation cannot stop an incumbent.
+              const incumbent = (await box.processes()).some(
+                (entry) =>
+                  entry.name === p.name &&
+                  (entry.status === "running" || entry.status === "starting"),
+              );
+
+              if (signal?.aborted)
+                invalid(
+                  "Tool cancelled. The calling agent aborted execution. Retry only if still needed",
+                );
+
               let proc;
 
               const onAbort = () => {
+                if (incumbent) return;
                 void box
                   .process(p.name)
                   .stop()
@@ -956,7 +969,11 @@ export function createToolRuntime(
                   readyTimeoutMs: timeoutMs,
                 });
               } catch (error) {
-                if (signal?.aborted) {
+                if (
+                  signal?.aborted &&
+                  !incumbent &&
+                  !(error instanceof SandboxError && error.code === "invalid_argument")
+                ) {
                   await box
                     .process(p.name)
                     .stop()
@@ -976,7 +993,7 @@ export function createToolRuntime(
                 signal?.removeEventListener("abort", onAbort);
               }
 
-              if (signal?.aborted) {
+              if (signal?.aborted && !incumbent) {
                 await proc.stop().catch(() => {});
                 invalid(
                   "Tool cancelled. The calling agent aborted execution. Retry only if still needed",

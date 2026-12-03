@@ -47,7 +47,11 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
         jsonrpc: "2.0",
         id: 1,
         method: "initialize",
-        params: { protocolVersion: "2025-06-18" },
+        params: {
+          protocolVersion: "2025-06-18",
+          capabilities: {},
+          clientInfo: { name: "test-client", version: "1.0.0" },
+        },
       }),
     );
 
@@ -175,7 +179,11 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
         jsonrpc: "2.0",
         id: 2,
         method: "initialize",
-        params: { protocolVersion: "2025-03-26" },
+        params: {
+          protocolVersion: "2025-03-26",
+          capabilities: {},
+          clientInfo: { name: "test-client", version: "1.0.0" },
+        },
       }),
     );
 
@@ -358,7 +366,11 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
           jsonrpc: "2.0",
           id: 5,
           method: "initialize",
-          params: { protocolVersion: "2024-11-05" },
+          params: {
+            protocolVersion: "2024-11-05",
+            capabilities: {},
+            clientInfo: { name: "test-client", version: "1.0.0" },
+          },
         }),
       );
 
@@ -413,7 +425,7 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     const emojiAt = emojiPing.indexOf("\uD83D");
 
     async function* batchStream() {
-      yield `${JSON.stringify({ jsonrpc: "2.0", id: "init", method: "initialize", params: { protocolVersion: "2025-03-26" } })}\n`;
+      yield `${JSON.stringify({ jsonrpc: "2.0", id: "init", method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "1.0.0" } } })}\n`;
       // Empty batch must return -32600 on stdio (#24).
       yield "[]\n";
       // Split surrogate pair right between high and low surrogate at exact byte limit (#25).
@@ -496,7 +508,7 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     const cancelServer = createSandboxMcpServer(box, { allow: ["run"] });
 
     async function* hangingStream() {
-      yield `${JSON.stringify({ jsonrpc: "2.0", id: "i", method: "initialize", params: { protocolVersion: "2025-03-26" } })}\n`;
+      yield `${JSON.stringify({ jsonrpc: "2.0", id: "i", method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test", version: "1.0.0" } } })}\n`;
       yield `${JSON.stringify([
         {
           jsonrpc: "2.0",
@@ -526,5 +538,182 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
 
     const batchReply = cancelOut.find((m) => Array.isArray(m));
     expect(batchReply).toEqual([{ jsonrpc: "2.0", id: "c-fast", result: {} }]);
+  });
+
+  test("enforces strict initialize validation, silent full-queue notifications, same-batch cancellation, nested batch rejection, bounded rejection backpressure, rejecting writer safety, abort under blocked writer, and incumbent process protection", async () => {
+    await using box = await createSandbox(memory());
+    const server = createSandboxMcpServer(box, { allow: ["run", "start_process", "stop_process"] });
+
+    // #18: initialize without required fields returns -32602 Invalid params.
+    const badInit1 = expectObject(
+      await server.handle({ jsonrpc: "2.0", id: 1, method: "initialize" }),
+    );
+
+    expect(expectObject(badInit1.error).code).toBe(jsonRpcErrorCodes.invalidParams);
+
+    const badInit2 = expectObject(
+      await server.handle({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "initialize",
+        params: { protocolVersion: "2025-06-18", capabilities: {} },
+      }),
+    );
+
+    expect(expectObject(badInit2.error).code).toBe(jsonRpcErrorCodes.invalidParams);
+
+    // #15: invalid client response objects (both result & error, or malformed error) get -32600.
+    const badResp = expectObject(
+      await server.handle({ jsonrpc: "2.0", id: 3, result: {}, error: { code: -1, message: "x" } }),
+    );
+
+    expect(expectObject(badResp.error).code).toBe(jsonRpcErrorCodes.invalidRequest);
+
+    // #14: Full queue must NOT send busy replies to notifications or valid client responses.
+    const busyOut: JsonValue[] = [];
+    const busyServer = createSandboxMcpServer(box, { allow: ["run"] });
+
+    async function* overloadStream() {
+      yield `${JSON.stringify({ jsonrpc: "2.0", id: "slow", method: "tools/call", params: { name: "run", arguments: { command: "sleep 0.15" } } })}\n`;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      // Notification & client response during full queue must produce ZERO replies.
+      yield `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`;
+      yield `${JSON.stringify({ jsonrpc: "2.0", id: 99, result: {} })}\n`;
+    }
+
+    await serveMcpStdio(busyServer, {
+      input: overloadStream(),
+      write: (line) => {
+        busyOut.push(JSON.parse(line));
+      },
+      maxInFlight: 1,
+      maxQueued: 0,
+    });
+
+    expect(busyOut).toHaveLength(1);
+    expect(isJsonObject(busyOut[0]) && busyOut[0].id === "slow").toBe(true);
+
+    // #15 & #16: Same-batch cancellation cancels earlier member before it runs; nested array gets -32600.
+    let ranCancelled = false;
+
+    const batchServer = createSandboxMcpServer(box, {
+      allow: ["run"],
+      beforeRun: (cmd) => {
+        if (cmd.includes("should-not-run")) ranCancelled = true;
+
+        return true;
+      },
+    });
+
+    const batchOut: JsonValue[] = [];
+
+    async function* marchBatchStream() {
+      yield `${JSON.stringify({ jsonrpc: "2.0", id: "init", method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t", version: "1" } } })}\n`;
+      yield `${JSON.stringify([
+        {
+          jsonrpc: "2.0",
+          id: "x1",
+          method: "tools/call",
+          params: { name: "run", arguments: { command: "echo should-not-run" } },
+        },
+        { jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "x1" } },
+        [{ jsonrpc: "2.0", id: "nested", method: "ping" }],
+        { jsonrpc: "2.0", id: "x2", method: "ping" },
+      ])}\n`;
+    }
+
+    await serveMcpStdio(batchServer, {
+      input: marchBatchStream(),
+      write: (line) => {
+        batchOut.push(JSON.parse(line));
+      },
+      maxInFlight: 2,
+      maxQueued: 4,
+    });
+
+    expect(ranCancelled).toBe(false);
+    const batchArr = expectObjectArray(batchOut.find((entry) => Array.isArray(entry)));
+    // x1 was cancelled in-frame, nested array returned -32600, x2 returned ping result.
+    expect(batchArr).toHaveLength(2);
+    expect(expectObject(batchArr[0]?.error).code).toBe(jsonRpcErrorCodes.invalidRequest);
+    expect(batchArr[1]).toEqual({ jsonrpc: "2.0", id: "x2", result: {} });
+
+    // #11 & #12: Stalled writer bounds queued rejection frames and abort exits promptly without hanging.
+    let writeCalls = 0;
+    let releaseWriter!: () => void;
+
+    const blockedWrite = new Promise<void>((resolve) => {
+      releaseWriter = resolve;
+    });
+
+    const stalledAbort = new AbortController();
+
+    async function* floodStream() {
+      for (let i = 0; i < 20; i++) yield "not-json\n";
+      await new Promise(() => {});
+    }
+
+    const servePromise = serveMcpStdio(createSandboxMcpServer(box), {
+      input: floodStream(),
+      write: async () => {
+        writeCalls++;
+        await blockedWrite;
+      },
+      maxInFlight: 1,
+      maxQueued: 1,
+      signal: stalledAbort.signal,
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    // Must not enqueue all 20 parse errors; bounded by maxInFlight + maxQueued (= 2).
+    expect(writeCalls).toBeLessThanOrEqual(2);
+    stalledAbort.abort();
+    // Must resolve promptly (~150ms grace) even while blockedWrite is still unresolved (#12).
+    await servePromise;
+    releaseWriter();
+
+    // #13: Rejecting async writer must NOT trigger unhandledRejection.
+    const unhandled: string[] = [];
+
+    const onUnhandled = () => {
+      unhandled.push("unhandled");
+    };
+
+    process.on("unhandledRejection", onUnhandled);
+
+    try {
+      async function* onePing() {
+        yield `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" })}\n`;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+
+      await serveMcpStdio(createSandboxMcpServer(box), {
+        input: onePing(),
+        write: async () => Promise.reject(new Error("broken pipe")),
+      });
+
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+
+    // #17: Cancelling a duplicate start_process must NOT stop an already-running incumbent process.
+    const incumbent = await box.start("sleep 5", { name: "keep-alive" });
+    const dupController = new AbortController();
+
+    const dupPromise = server.handle(
+      {
+        jsonrpc: "2.0",
+        id: 10,
+        method: "tools/call",
+        params: { name: "start_process", arguments: { name: "keep-alive", command: "sleep 5" } },
+      },
+      { signal: dupController.signal },
+    );
+
+    dupController.abort();
+    await dupPromise;
+    expect((await box.processes()).find((p) => p.name === "keep-alive")?.status).toBe("running");
+    await incumbent.stop();
   });
 });

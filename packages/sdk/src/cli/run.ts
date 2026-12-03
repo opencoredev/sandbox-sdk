@@ -489,7 +489,13 @@ function scrubJsonValue(value: JsonValue, scrub: (text: string) => string): Json
     const out: JsonObject = {};
 
     for (const [key, entry] of Object.entries(value)) {
-      if (entry !== undefined) out[key] = scrubJsonValue(entry, scrub);
+      if (entry !== undefined)
+        Object.defineProperty(out, key, {
+          value: scrubJsonValue(entry, scrub),
+          enumerable: true,
+          configurable: true,
+          writable: true,
+        });
     }
 
     return out;

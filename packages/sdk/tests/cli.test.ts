@@ -204,7 +204,11 @@ describe("sandbox-sdk CLI", () => {
         jsonrpc: "2.0",
         id: 1,
         method: "initialize",
-        params: { protocolVersion: "2025-06-18" },
+        params: {
+          protocolVersion: "2025-06-18",
+          capabilities: {},
+          clientInfo: { name: "cli-test", version: "1.0.0" },
+        },
       })}\n`;
       yield `${JSON.stringify({
         jsonrpc: "2.0",
@@ -354,6 +358,32 @@ describe("sandbox-sdk CLI", () => {
     const provHelp = makeIo();
     expect(await runCli(["providers", "--help"], provHelp.io)).toBe(0);
     expect(provHelp.getStdout()).toContain("--configured");
+
+    // #19: list --json preserves own `__proto__` string label.
+    const protoBox = await createSandbox(provider, {
+      labels: Object.defineProperty({}, "__proto__", {
+        value: "kept",
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      }),
+    });
+
+    const protoList = makeIo({ providers: { memory: () => provider } });
+    expect(await runCli(["list", "--provider", "memory", "--json"], protoList.io)).toBe(0);
+    expect(protoList.getStdout()).toContain('"__proto__": "kept"');
+    await protoBox.destroy();
+
+    // #20: Vercel doctor follows vercel/provider.ts precedence (VERCEL_TOKEN without team+project is unconfigured even if OIDC is set).
+    const vercelConflict = makeIo({
+      env: { VERCEL_OIDC_TOKEN: "oidc_tok", VERCEL_TOKEN: "explicit_tok" },
+      resolvePeer: (pkg) => pkg === "@vercel/sandbox",
+    });
+
+    expect(await runCli(["doctor", "--provider", "vercel", "--json"], vercelConflict.io)).toBe(1);
+    const vercelReport = JSON.parse(vercelConflict.getStdout());
+    expect(vercelReport.providers[0].usable).toBe(false);
+    expect(vercelReport.providers[0].configured).toBe(false);
   });
 
   test("built dist/cli.js mcp exits promptly on SIGTERM even while stdin stays open", async () => {
@@ -372,7 +402,7 @@ describe("sandbox-sdk CLI", () => {
     });
 
     child.stdin.write(
-      `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } })}\n`,
+      `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "cli-test", version: "1.0.0" } } })}\n`,
     );
 
     // Wait for initialize response before sending SIGTERM while keeping stdin open (#15).

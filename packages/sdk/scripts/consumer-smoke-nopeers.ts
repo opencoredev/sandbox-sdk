@@ -275,7 +275,7 @@ try {
   const mcpBox = await createSandbox(memory(), { secrets: { API_KEY: mcpSecret } });
   try {
     const mcpServer = createSandboxMcpServer(mcpBox, { allow: ["write_file", "read_file", "run"] });
-    const init = await mcpServer.handle({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } });
+    const init = await mcpServer.handle({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "smoke", version: "1.0.0" } } });
     assert.equal(init.result.protocolVersion, "2025-06-18");
     const listed = await mcpServer.handle({ jsonrpc: "2.0", id: 2, method: "tools/list" });
     assert.deepEqual(listed.result.tools.map(t => t.name), ["write_file", "read_file", "run"]);

@@ -10,6 +10,8 @@ export interface CliProviderSpec {
   readonly peer?: string;
   /** Alternative credential env var sets (any one satisfied group means configured). Empty = no credentials needed. */
   readonly credentialGroups: readonly (readonly string[])[];
+  /** Optional custom readiness check when provider auth has precedence rules across env vars. */
+  readonly isConfigured?: (env: CliEnv) => boolean;
   readonly optionalEnv?: readonly string[];
   readonly inProcess?: boolean;
   load(): Promise<Provider>;
@@ -33,6 +35,8 @@ export function isPeerResolvable(packageName: string): boolean {
 }
 
 export function isProviderConfigured(spec: CliProviderSpec, env: CliEnv): boolean {
+  if (spec.isConfigured) return spec.isConfigured(env);
+
   if (spec.credentialGroups.length === 0) return true;
 
   return spec.credentialGroups.some((group) =>
@@ -97,6 +101,11 @@ export const CLI_PROVIDERS: readonly CliProviderSpec[] = [
       ["VERCEL_OIDC_TOKEN"],
       ["VERCEL_TOKEN", "VERCEL_TEAM_ID", "VERCEL_PROJECT_ID"],
     ],
+    // Match vercel/provider.ts:resolveConfig() precedence: explicit VERCEL_TOKEN requires team + project IDs even if OIDC is also set.
+    isConfigured: (env) =>
+      env.VERCEL_TOKEN?.trim()
+        ? Boolean(env.VERCEL_TEAM_ID?.trim() && env.VERCEL_PROJECT_ID?.trim())
+        : Boolean(env.VERCEL_OIDC_TOKEN?.trim()),
     load: async () => (await import("../providers/vercel/index.js")).vercel(),
   },
   {
