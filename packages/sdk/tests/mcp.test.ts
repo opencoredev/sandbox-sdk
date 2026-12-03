@@ -1122,6 +1122,148 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     expect(out.filter((entry) => isString(entry.id) && entry.id.startsWith("p-"))).toHaveLength(17);
   });
 
+  test("handles same-chunk cancellation past write cap, oversized cancellation rejection, and split EOF cancellation under held writer", async () => {
+    await using box = await createSandbox(memory());
+
+    // 1) Same chunk carries 20 pings AND the cancellation (no subsequent chunk arrives while writer is held).
+    let releaseSameChunk!: () => void;
+
+    const sameChunkGate = new Promise<void>((resolve) => {
+      releaseSameChunk = resolve;
+    });
+
+    const sameChunkOut: JsonObject[] = [];
+
+    async function* sameChunkStream() {
+      yield `${JSON.stringify({ jsonrpc: "2.0", id: "slow-same", method: "tools/call", params: { name: "run", arguments: { command: "sleep 5" } } })}\n`;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      const burst = Array.from({ length: 20 }, (_, idx) =>
+        JSON.stringify({ jsonrpc: "2.0", id: `sc-${idx + 1}`, method: "ping" }),
+      );
+
+      burst.push(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "notifications/cancelled",
+          params: { requestId: "slow-same" },
+        }),
+      );
+
+      yield `${burst.join("\n")}\n`;
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      releaseSameChunk();
+    }
+
+    await serveMcpStdio(createSandboxMcpServer(box, { allow: ["run"] }), {
+      input: sameChunkStream(),
+      write: async (line) => {
+        await sameChunkGate;
+        sameChunkOut.push(expectObject(JSON.parse(line)));
+      },
+      maxInFlight: 1,
+      maxQueued: 0,
+    });
+
+    expect(sameChunkOut.some((entry) => entry.id === "slow-same")).toBe(false);
+    expect(
+      sameChunkOut.filter((entry) => isString(entry.id) && entry.id.startsWith("sc-")),
+    ).toHaveLength(20);
+
+    // 2) Oversized cancellation (> maxMessageBytes) arriving while writer is held must be rejected, not executed.
+    let releaseOver!: () => void;
+
+    const overGate = new Promise<void>((resolve) => {
+      releaseOver = resolve;
+    });
+
+    const overOut: JsonObject[] = [];
+
+    async function* oversizedCancelStream() {
+      yield `${JSON.stringify({ jsonrpc: "2.0", id: "keep-over", method: "tools/call", params: { name: "run", arguments: { command: "sleep 0.08 && echo kept" } } })}\n`;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+
+      const pings = Array.from({ length: 17 }, (_, idx) =>
+        JSON.stringify({ jsonrpc: "2.0", id: `ov-${idx + 1}`, method: "ping" }),
+      );
+
+      yield `${pings.join("\n")}\n`;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      yield `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "keep-over", reason: "x".repeat(400) } })}\n`;
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      releaseOver();
+    }
+
+    await serveMcpStdio(createSandboxMcpServer(box, { allow: ["run"] }), {
+      input: oversizedCancelStream(),
+      write: async (line) => {
+        await overGate;
+        overOut.push(expectObject(JSON.parse(line)));
+      },
+      maxInFlight: 1,
+      maxQueued: 0,
+      maxMessageBytes: 256,
+    });
+
+    expect(overOut.some((entry) => entry.id === "keep-over")).toBe(true);
+    expect(
+      overOut.some(
+        (entry) =>
+          isJsonObject(entry.error) &&
+          isString(entry.error.message) &&
+          entry.error.message.includes("maxMessageBytes"),
+      ),
+    ).toBe(true);
+
+    // 3) Split cancellation without trailing newline at EOF aborts live request while writer stays held.
+    let releaseSplit!: () => void;
+
+    const splitGate = new Promise<void>((resolve) => {
+      releaseSplit = resolve;
+    });
+
+    const splitOut: JsonObject[] = [];
+
+    async function* splitEofStream() {
+      yield `${JSON.stringify({ jsonrpc: "2.0", id: "slow-eof", method: "tools/call", params: { name: "run", arguments: { command: "sleep 5" } } })}\n`;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      const pings = Array.from({ length: 17 }, (_, idx) =>
+        JSON.stringify({ jsonrpc: "2.0", id: `se-${idx + 1}`, method: "ping" }),
+      );
+
+      yield `${pings.join("\n")}\n`;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+
+      const fullCancel = JSON.stringify({
+        jsonrpc: "2.0",
+        method: "notifications/cancelled",
+        params: { requestId: "slow-eof" },
+      });
+
+      yield fullCancel.slice(0, 28);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      // No trailing newline before EOF.
+      yield fullCancel.slice(28);
+      setTimeout(() => releaseSplit(), 40);
+    }
+
+    await serveMcpStdio(createSandboxMcpServer(box, { allow: ["run"] }), {
+      input: splitEofStream(),
+      write: async (line) => {
+        await splitGate;
+        splitOut.push(expectObject(JSON.parse(line)));
+      },
+      maxInFlight: 1,
+      maxQueued: 0,
+    });
+
+    expect(splitOut.some((entry) => entry.id === "slow-eof")).toBe(false);
+    expect(
+      splitOut.filter((entry) => isString(entry.id) && entry.id.startsWith("se-")),
+    ).toHaveLength(17);
+  });
+
   test("cancelled start stops its native process even when post-launch exit stat rejects with unavailable", async () => {
     const base = memory();
     let enteredExitStat!: () => void;

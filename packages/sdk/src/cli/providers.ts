@@ -27,15 +27,81 @@ const TOML_INT_RE =
 const TOML_FLOAT_RE =
   /^[+-]?(?:inf|nan|(?:0|[1-9](?:_?\d)*)(?:\.\d(?:_?\d)*(?:[eE][+-]?\d(?:_?\d)*)?|[eE][+-]?\d(?:_?\d)*))$/;
 
+const TOML_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+const TOML_TIME_RE = /^(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?$/;
+
 const TOML_DATETIME_RE =
-  /^(?:\d{4}-\d{2}-\d{2}(?:[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})?)?|\d{2}:\d{2}:\d{2}(?:\.\d+)?)$/;
+  /^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?:[Zz]|([+-])(\d{2}):(\d{2}))?$/;
+
+function isValidTomlDate(year: number, month: number, day: number): boolean {
+  if (month < 1 || month > 12 || day < 1) return false;
+  const maxDays = new Date(Date.UTC(year, month, 0)).getUTCDate();
+
+  return day <= maxDays;
+}
+
+function isValidTomlTime(hour: number, minute: number, second: number): boolean {
+  return hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59 && second >= 0 && second <= 60;
+}
+
+function isValidTomlDateTime(raw: string): boolean {
+  const dateMatch = TOML_DATE_RE.exec(raw);
+
+  if (dateMatch) {
+    return isValidTomlDate(Number(dateMatch[1]), Number(dateMatch[2]), Number(dateMatch[3]));
+  }
+
+  const timeMatch = TOML_TIME_RE.exec(raw);
+
+  if (timeMatch) {
+    return isValidTomlTime(
+      Number(timeMatch[1]),
+      Number(timeMatch[2]),
+      timeMatch[3] === undefined ? 0 : Number(timeMatch[3]),
+    );
+  }
+
+  const dtMatch = TOML_DATETIME_RE.exec(raw);
+
+  if (!dtMatch) return false;
+
+  if (!isValidTomlDate(Number(dtMatch[1]), Number(dtMatch[2]), Number(dtMatch[3]))) return false;
+
+  if (
+    !isValidTomlTime(
+      Number(dtMatch[4]),
+      Number(dtMatch[5]),
+      dtMatch[6] === undefined ? 0 : Number(dtMatch[6]),
+    )
+  )
+    return false;
+
+  if (dtMatch[7]) {
+    const offH = Number(dtMatch[8]);
+    const offM = Number(dtMatch[9]);
+
+    if (offH > 23 || offM > 59) return false;
+  }
+
+  return true;
+}
+
+function isForbiddenControlChar(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+
+  return code <= 0x08 || (code >= 0x0a && code <= 0x1f) || code === 0x7f;
+}
 
 class TomlParseError extends Error {}
 
 class MinimalTomlParser {
   private pos = 0;
+  private readonly sealedTables = new Set<TomlTable>();
 
-  constructor(private readonly input: string) {}
+  constructor(private readonly input: string) {
+    if (this.input.charCodeAt(0) === 0xfeff) this.pos = 1;
+  }
 
   private eof(): boolean {
     return this.pos >= this.input.length;
@@ -94,10 +160,12 @@ class MinimalTomlParser {
 
     if (ch === "r") return "\r";
 
+    if (ch === "e") return "\x1b";
+
     if (ch === '"' || ch === "\\") return ch;
 
-    if (ch === "u" || ch === "U") {
-      const len = ch === "u" ? 4 : 8;
+    if (ch === "x" || ch === "u" || ch === "U") {
+      const len = ch === "x" ? 2 : ch === "u" ? 4 : 8;
       const hex = this.input.slice(this.pos, this.pos + len);
 
       if (hex.length !== len || !/^[0-9a-fA-F]+$/.test(hex))
@@ -137,7 +205,7 @@ class MinimalTomlParser {
           return out;
         }
 
-        const ch = this.input[this.pos++];
+        const ch = this.input[this.pos++] ?? "";
 
         if (ch === "\\") {
           const saved = this.pos;
@@ -160,6 +228,8 @@ class MinimalTomlParser {
           this.pos = saved;
           out += this.parseEscape();
         } else {
+          if (ch !== "\n" && ch !== "\r" && isForbiddenControlChar(ch))
+            throw new TomlParseError("Control char in string");
           out += ch;
         }
       }
@@ -171,11 +241,12 @@ class MinimalTomlParser {
     let out = "";
 
     while (!this.eof()) {
-      const ch = this.input[this.pos++];
+      const ch = this.input[this.pos++] ?? "";
 
       if (ch === '"') return out;
 
-      if (ch === "\n" || ch === "\r") throw new TomlParseError("Newline in basic string");
+      if (ch === "\n" || ch === "\r" || isForbiddenControlChar(ch))
+        throw new TomlParseError("Invalid char in basic string");
 
       if (ch === "\\") out += this.parseEscape();
       else out += ch;
@@ -206,7 +277,11 @@ class MinimalTomlParser {
           return out;
         }
 
-        out += this.input[this.pos++];
+        const ch = this.input[this.pos++] ?? "";
+
+        if (ch !== "\n" && ch !== "\r" && isForbiddenControlChar(ch))
+          throw new TomlParseError("Control char in literal string");
+        out += ch;
       }
 
       throw new TomlParseError("Unterminated multiline literal string");
@@ -216,11 +291,12 @@ class MinimalTomlParser {
     let out = "";
 
     while (!this.eof()) {
-      const ch = this.input[this.pos++];
+      const ch = this.input[this.pos++] ?? "";
 
       if (ch === "'") return out;
 
-      if (ch === "\n" || ch === "\r") throw new TomlParseError("Newline in literal string");
+      if (ch === "\n" || ch === "\r" || isForbiddenControlChar(ch))
+        throw new TomlParseError("Invalid char in literal string");
       out += ch;
     }
 
@@ -294,7 +370,7 @@ class MinimalTomlParser {
 
     if (TOML_FLOAT_RE.test(raw)) return Number(raw.replaceAll("_", ""));
 
-    if (TOML_DATETIME_RE.test(raw)) return raw;
+    if (isValidTomlDateTime(raw)) return raw;
 
     throw new TomlParseError(`Invalid TOML value: ${raw}`);
   }
@@ -333,10 +409,11 @@ class MinimalTomlParser {
   private parseInlineTable(): TomlTable {
     this.pos++;
     const table: TomlTable = new Map();
-    this.skipInlineWs();
+    this.skipWsAndComments();
 
     if (this.peek() === "}") {
       this.pos++;
+      this.sealedTables.add(table);
 
       return table;
     }
@@ -349,16 +426,25 @@ class MinimalTomlParser {
       this.pos++;
       const value = this.parseValue();
       this.assignKey(table, keyPath, value);
-      this.skipInlineWs();
+      this.skipWsAndComments();
 
       if (this.peek() === ",") {
         this.pos++;
-        this.skipInlineWs();
+        this.skipWsAndComments();
+
+        if (this.peek() === "}") {
+          this.pos++;
+          this.sealedTables.add(table);
+
+          return table;
+        }
+
         continue;
       }
 
       if (this.peek() === "}") {
         this.pos++;
+        this.sealedTables.add(table);
 
         return table;
       }
@@ -371,6 +457,7 @@ class MinimalTomlParser {
     let node = target;
 
     for (let i = 0; i < path.length - 1; i++) {
+      if (this.sealedTables.has(node)) throw new TomlParseError("Cannot modify inline table");
       const segment = path[i] ?? "";
       const existing = node.get(segment);
 
@@ -379,12 +466,14 @@ class MinimalTomlParser {
         node.set(segment, next);
         node = next;
       } else if (existing instanceof Map) {
+        if (this.sealedTables.has(existing)) throw new TomlParseError("Cannot modify inline table");
         node = existing;
       } else {
         throw new TomlParseError("Key collision with scalar");
       }
     }
 
+    if (this.sealedTables.has(node)) throw new TomlParseError("Cannot modify inline table");
     const leaf = path[path.length - 1] ?? "";
 
     if (node.has(leaf)) throw new TomlParseError(`Duplicate key: ${leaf}`);
@@ -421,6 +510,7 @@ class MinimalTomlParser {
         let node = root;
 
         for (let i = 0; i < path.length - 1; i++) {
+          if (this.sealedTables.has(node)) throw new TomlParseError("Cannot extend inline table");
           const segment = path[i] ?? "";
           let existing = node.get(segment);
 
@@ -435,11 +525,12 @@ class MinimalTomlParser {
             existing = last;
           }
 
-          if (!(existing instanceof Map))
+          if (!(existing instanceof Map) || this.sealedTables.has(existing))
             throw new TomlParseError("Table path collides with value");
           node = existing;
         }
 
+        if (this.sealedTables.has(node)) throw new TomlParseError("Cannot extend inline table");
         const leaf = path[path.length - 1] ?? "";
 
         if (isArrayTable) {
@@ -462,7 +553,11 @@ class MinimalTomlParser {
             node.set(leaf, next);
             explicitTables.add(next);
             current = next;
-          } else if (existing instanceof Map && !explicitTables.has(existing)) {
+          } else if (
+            existing instanceof Map &&
+            !explicitTables.has(existing) &&
+            !this.sealedTables.has(existing)
+          ) {
             explicitTables.add(existing);
             current = existing;
           } else {
@@ -507,23 +602,24 @@ function readModalProfiles(configPath: string): Map<string, ModalProfileEntry> {
     if (!(section instanceof Map)) continue;
 
     const entry: ModalProfileEntry = {};
-    const active = section.get("active");
+    entry.active = Boolean(section.get("active"));
 
-    if (active === true) entry.active = true;
-    else if (active === false) entry.active = false;
-
-    const strField = (key: string): string | undefined => {
+    const credField = (key: string): string | undefined => {
       const value = section.get(key);
 
-      return isString(value) ? value : undefined;
+      if (!value) return undefined;
+
+      return isString(value) ? value : String(value);
     };
 
-    entry.token_id = strField("token_id");
-    entry.token_secret = strField("token_secret");
-    entry.oauth_refresh_token = strField("oauth_refresh_token");
-    entry.oauth_client_id = strField("oauth_client_id");
-    entry.oauth_client_secret = strField("oauth_client_secret");
-    entry.oauth_jwt_key = strField("oauth_jwt_key");
+    const rawJwt = section.get("oauth_jwt_key");
+
+    entry.token_id = credField("token_id");
+    entry.token_secret = credField("token_secret");
+    entry.oauth_refresh_token = credField("oauth_refresh_token");
+    entry.oauth_client_id = credField("oauth_client_id");
+    entry.oauth_client_secret = credField("oauth_client_secret");
+    entry.oauth_jwt_key = isString(rawJwt) ? rawJwt : rawJwt ? "__invalid_non_string__" : undefined;
     profiles.set(name, entry);
   }
 

@@ -497,12 +497,25 @@ export async function serveMcpStdio(
     }
   };
 
-  const waitForWriteCapacity = (limit: number): Promise<void> => {
-    if (pendingWrites < limit) return Promise.resolve();
+  const waitForWriteCapacity = (limit: number) => {
+    if (pendingWrites < limit) return { promise: Promise.resolve(), cancel: () => {} };
 
-    return new Promise<void>((resolve) => {
-      writeWaiters.push({ limit, resolve });
+    let waiter: { limit: number; resolve: () => void } | undefined;
+
+    const promise = new Promise<void>((resolve) => {
+      waiter = { limit, resolve };
+      writeWaiters.push(waiter);
     });
+
+    const cancel = () => {
+      if (!waiter) return;
+      const idx = writeWaiters.indexOf(waiter);
+
+      if (idx >= 0) writeWaiters.splice(idx, 1);
+      waiter = undefined;
+    };
+
+    return { promise, cancel };
   };
 
   const send = (message: JsonValue): Promise<void> => {
@@ -738,11 +751,14 @@ export async function serveMcpStdio(
     enqueueSingle(parsed);
   }
 
+  type PendingFrame = { kind: "line"; line: string; bytes: number } | { kind: "oversized" };
+
   const iterator = input[Symbol.asyncIterator]();
+  const pendingFrames: PendingFrame[] = [];
   let nextChunkPromise: Promise<IteratorResult<Uint8Array | string>> | undefined;
   let inputDone = false;
-  let deferredInput = "";
-  let deferredBytes = 0;
+  let eofFlushed = false;
+  let pendingFrameBytes = 0;
 
   const pullNextChunk = (): Promise<IteratorResult<Uint8Array | string>> => {
     if (!nextChunkPromise) {
@@ -758,107 +774,131 @@ export async function serveMcpStdio(
     return nextChunkPromise;
   };
 
-  function extractCancellationsFromDeferred(): void {
-    let cursor = 0;
-    let kept = "";
+  function cancellationTargetKey(message: JsonValue): string | undefined {
+    const params = isJsonObject(message) ? message.params : undefined;
 
-    while (cursor < deferredInput.length) {
-      const nl = deferredInput.indexOf("\n", cursor);
+    if (!isJsonObject(params)) return undefined;
 
-      if (nl === -1) {
-        kept += deferredInput.slice(cursor);
-        break;
+    if (params.reason !== undefined && !isString(params.reason)) return undefined;
+
+    if (!isRequestId(params.requestId)) return undefined;
+
+    return JSON.stringify(params.requestId);
+  }
+
+  function cancelPendingFrames(message: JsonValue): void {
+    const targetKey = cancellationTargetKey(message);
+
+    if (targetKey === undefined) return;
+
+    for (let i = 0; i < pendingFrames.length;) {
+      const frame = pendingFrames[i];
+
+      if (!frame || frame.kind !== "line") {
+        i++;
+        continue;
       }
 
-      const line = deferredInput.slice(cursor, nl);
+      const parsed = parseJsonLine(frame.line.replace(/\r$/, ""));
 
-      if (isCancellationLine(line)) {
-        dispatchLine(line);
-      } else {
-        // On 2025-03-26, a batch frame can carry a cancellation alongside requests;
-        // apply its cancellations immediately while keeping the batch for normal dispatch.
-        if (checkBatchAllowed?.() && line.includes("notifications/cancelled")) {
-          const parsed = parseJsonLine(line.replace(/\r$/, "").trim());
+      if (
+        isJsonObject(parsed) &&
+        isRequestId(parsed.id) &&
+        JSON.stringify(parsed.id) === targetKey
+      ) {
+        pendingFrames.splice(i, 1);
+        pendingFrameBytes = Math.max(0, pendingFrameBytes - frame.bytes);
+        continue;
+      }
 
-          if (Array.isArray(parsed)) {
-            for (const entry of parsed) {
-              if (isCancellation(entry)) applyCancellation(entry);
-            }
+      if (Array.isArray(parsed) && checkBatchAllowed?.()) {
+        const remaining = parsed.filter(
+          (entry) =>
+            !(
+              isJsonObject(entry) &&
+              isRequestId(entry.id) &&
+              JSON.stringify(entry.id) === targetKey
+            ),
+        );
+
+        if (remaining.length !== parsed.length) {
+          pendingFrameBytes = Math.max(0, pendingFrameBytes - frame.bytes);
+
+          if (remaining.length === 0) {
+            pendingFrames.splice(i, 1);
+            continue;
           }
-        }
 
-        kept += `${line}\n`;
+          const updated = JSON.stringify(remaining);
+          const updatedBytes = Buffer.byteLength(updated);
+          pendingFrames[i] = { kind: "line", line: updated, bytes: updatedBytes };
+          pendingFrameBytes += updatedBytes;
+        }
       }
 
-      cursor = nl + 1;
+      i++;
     }
-
-    deferredInput = kept;
-    deferredBytes = Buffer.byteLength(deferredInput);
   }
 
-  async function pauseForWriteCapacity(): Promise<boolean> {
-    while (!signal?.aborted) {
-      const limit = inFlight.size === 0 ? maxPendingWrites : maxInFlightWrites;
+  function enqueueValidatedLine(line: string): void {
+    const trimmed = line.replace(/\r$/, "");
 
-      if (pendingWrites < limit) return true;
+    if (!trimmed.trim()) return;
 
-      if (inFlight.size === 0 || inputDone || deferredBytes >= maxBytes) {
-        const waited = await raceAbort(waitForWriteCapacity(limit), signal);
-
-        if (waited === "aborted" || signal?.aborted) return false;
-        continue;
-      }
-
-      // While a request is in flight and outbound writes are backed up, keep pulling
-      // incoming chunks (up to maxBytes deferred) so notifications/cancelled still arrives
-      // immediately even when the writer is held.
-      const capReady = waitForWriteCapacity(limit).then(() => "capacity" as const);
-      const chunkReady = pullNextChunk().then((step) => ({ kind: "chunk" as const, step }));
-      const raced = await raceAbort(Promise.race([capReady, chunkReady]), signal);
-
-      if (raced === "aborted" || signal?.aborted) return false;
-
-      if (raced === "capacity") continue;
-
-      if (raced.step.done) {
-        const tail = decoder.decode();
-
-        if (tail) deferredInput += tail;
-        extractCancellationsFromDeferred();
-
-        // Handle a final cancellation frame arriving at EOF without a trailing newline.
-        if (deferredInput && isCancellationLine(deferredInput)) {
-          dispatchLine(deferredInput);
-          deferredInput = "";
-          deferredBytes = 0;
-        }
-
-        continue;
-      }
-
-      const chunk = raced.step.value;
-      const text = isString(chunk) ? chunk : decoder.decode(chunk, { stream: true });
-
-      if (text) {
-        deferredInput += text;
-        extractCancellationsFromDeferred();
-      }
-    }
-
-    return false;
-  }
-
-  function isCancellationLine(line: string): boolean {
-    const trimmed = line.replace(/\r$/, "").trim();
-
-    if (!trimmed || !trimmed.includes("notifications/cancelled")) return false;
     const parsed = parseJsonLine(trimmed);
 
-    return parsed !== undefined && isCancellation(parsed);
+    // Apply standalone cancellations immediately in stream order, even while outbound writes are backed up.
+    if (parsed !== undefined && isCancellation(parsed)) {
+      applyCancellation(parsed);
+      cancelPendingFrames(parsed);
+
+      return;
+    }
+
+    // On 2025-03-26, apply cancellations embedded in a batch frame immediately while keeping any remaining members.
+    if (Array.isArray(parsed) && parsed.length > 0 && checkBatchAllowed?.()) {
+      let hasCancellation = false;
+      const cancelledKeys = new Set<string>();
+
+      for (const entry of parsed) {
+        if (isCancellation(entry)) {
+          hasCancellation = true;
+          applyCancellation(entry);
+          cancelPendingFrames(entry);
+          const key = cancellationTargetKey(entry);
+
+          if (key !== undefined) cancelledKeys.add(key);
+        }
+      }
+
+      if (hasCancellation) {
+        const nonCancel = parsed.filter(
+          (entry) =>
+            !isCancellation(entry) &&
+            !(
+              isJsonObject(entry) &&
+              isRequestId(entry.id) &&
+              cancelledKeys.has(JSON.stringify(entry.id))
+            ),
+        );
+
+        if (nonCancel.length === 0) return;
+
+        const rewritten = JSON.stringify(nonCancel);
+        const bytes = Buffer.byteLength(rewritten);
+        pendingFrames.push({ kind: "line", line: rewritten, bytes });
+        pendingFrameBytes += bytes;
+
+        return;
+      }
+    }
+
+    const bytes = Buffer.byteLength(line);
+    pendingFrames.push({ kind: "line", line, bytes });
+    pendingFrameBytes += bytes;
   }
 
-  async function consumeSegment(text: string): Promise<void> {
+  function consumeSegment(text: string): void {
     let cursor = 0;
 
     while (cursor < text.length) {
@@ -883,16 +923,7 @@ export async function serveMcpStdio(
           discarding = true;
           buffered = "";
           bufferedBytes = 0;
-
-          if (!(await pauseForWriteCapacity())) return;
-
-          void send(
-            jsonRpcError(
-              null,
-              jsonRpcErrorCodes.invalidRequest,
-              `Message exceeds maxMessageBytes (${maxBytes})`,
-            ),
-          );
+          pendingFrames.push({ kind: "oversized" });
 
           return;
         }
@@ -909,32 +940,19 @@ export async function serveMcpStdio(
       if (bufferedBytes + partBytes > maxBytes) {
         buffered = "";
         bufferedBytes = 0;
-
-        if (!(await pauseForWriteCapacity())) return;
-
-        void send(
-          jsonRpcError(
-            null,
-            jsonRpcErrorCodes.invalidRequest,
-            `Message exceeds maxMessageBytes (${maxBytes})`,
-          ),
-        );
+        pendingFrames.push({ kind: "oversized" });
       } else {
         const line = buffered + part;
         buffered = "";
         bufferedBytes = 0;
-
-        // Always process standalone cancellations immediately even when outbound writes are backed up.
-        if (!isCancellationLine(line) && !(await pauseForWriteCapacity())) return;
-
-        dispatchLine(line);
+        enqueueValidatedLine(line);
       }
 
       cursor = newline + 1;
     }
   }
 
-  async function feedText(chunk: string, flushSurrogate = false): Promise<void> {
+  function feedText(chunk: string, flushSurrogate = false): void {
     const combined = pendingHighSurrogate + chunk;
     pendingHighSurrogate = "";
 
@@ -944,12 +962,53 @@ export async function serveMcpStdio(
       pendingHighSurrogate = combined.slice(-1);
       const prefix = combined.slice(0, -1);
 
-      if (prefix) await consumeSegment(prefix);
+      if (prefix) consumeSegment(prefix);
 
       return;
     }
 
-    await consumeSegment(combined);
+    consumeSegment(combined);
+  }
+
+  function flushInputEof(): void {
+    if (eofFlushed || signal?.aborted) return;
+    eofFlushed = true;
+
+    const finalTail = decoder.decode();
+
+    if (finalTail || pendingHighSurrogate) feedText(finalTail, true);
+
+    if (!discarding && buffered) {
+      const tailLine = buffered;
+      buffered = "";
+      bufferedBytes = 0;
+      enqueueValidatedLine(tailLine);
+    }
+  }
+
+  function drainPendingFrames(): void {
+    while (pendingFrames.length > 0 && !signal?.aborted) {
+      const limit = inFlight.size === 0 ? maxPendingWrites : maxInFlightWrites;
+
+      if (pendingWrites >= limit) return;
+
+      const frame = pendingFrames.shift();
+
+      if (!frame) return;
+
+      if (frame.kind === "oversized") {
+        void send(
+          jsonRpcError(
+            null,
+            jsonRpcErrorCodes.invalidRequest,
+            `Message exceeds maxMessageBytes (${maxBytes})`,
+          ),
+        );
+      } else {
+        pendingFrameBytes = Math.max(0, pendingFrameBytes - frame.bytes);
+        dispatchLine(frame.line);
+      }
+    }
   }
 
   const abortAll = () => {
@@ -958,6 +1017,8 @@ export async function serveMcpStdio(
     }
 
     queue.length = 0;
+    pendingFrames.length = 0;
+    pendingFrameBytes = 0;
     releaseInputStream(input);
 
     while (writeWaiters.length > 0) writeWaiters.shift()?.resolve();
@@ -973,31 +1034,74 @@ export async function serveMcpStdio(
   signal?.addEventListener("abort", onSignalAbort, { once: true });
 
   try {
-    while (true) {
-      if (deferredInput.length > 0) {
-        const pending = deferredInput;
-        deferredInput = "";
-        deferredBytes = 0;
-        await feedText(pending);
+    while (!signal?.aborted) {
+      drainPendingFrames();
 
-        if (signal?.aborted) {
-          void iterator.return?.().catch(() => {});
-          break;
+      if (signal?.aborted) break;
+
+      if (pendingFrames.length === 0 && inputDone) break;
+
+      if (pendingFrames.length > 0) {
+        const limit = inFlight.size === 0 ? maxPendingWrites : maxInFlightWrites;
+
+        if (pendingWrites < limit) continue;
+
+        const cap = waitForWriteCapacity(limit);
+
+        try {
+          if (inFlight.size === 0 || inputDone || pendingFrameBytes >= maxBytes) {
+            const waited = await raceAbort(cap.promise, signal);
+
+            if (waited === "aborted" || signal?.aborted) {
+              void iterator.return?.().catch(() => {});
+              break;
+            }
+          } else {
+            // While a request is in flight and outbound writes are backed up, keep pulling
+            // chunks through the single ordered framer so cancellations fire immediately.
+            const raced = await raceAbort(
+              Promise.race([
+                cap.promise.then(() => "capacity" as const),
+                pullNextChunk().then((step) => ({ kind: "chunk" as const, step })),
+              ]),
+              signal,
+            );
+
+            if (raced === "aborted" || signal?.aborted) {
+              void iterator.return?.().catch(() => {});
+              break;
+            }
+
+            if (raced !== "capacity") {
+              if (raced.step.done) {
+                flushInputEof();
+              } else {
+                const chunk = raced.step.value;
+                const text = isString(chunk) ? chunk : decoder.decode(chunk, { stream: true });
+                feedText(text);
+              }
+            }
+          }
+        } finally {
+          cap.cancel();
         }
 
         continue;
       }
 
-      if (inputDone) break;
-
-      // Only pause before reading when nothing is in flight to cancel; while requests are in flight,
-      // keep reading incoming chunks so cancellations arrive immediately even with a held writer.
+      // No buffered frames waiting: only pause before reading when nothing is in flight to cancel.
       if (inFlight.size === 0 && pendingWrites >= maxPendingWrites) {
-        const waited = await raceAbort(waitForWriteCapacity(maxPendingWrites), signal);
+        const cap = waitForWriteCapacity(maxPendingWrites);
 
-        if (waited === "aborted" || signal?.aborted) {
-          void iterator.return?.().catch(() => {});
-          break;
+        try {
+          const waited = await raceAbort(cap.promise, signal);
+
+          if (waited === "aborted" || signal?.aborted) {
+            void iterator.return?.().catch(() => {});
+            break;
+          }
+        } finally {
+          cap.cancel();
         }
       }
 
@@ -1008,30 +1112,19 @@ export async function serveMcpStdio(
         break;
       }
 
-      if (step.done) break;
+      if (step.done) {
+        flushInputEof();
+        continue;
+      }
+
       const chunk = step.value;
       const text = isString(chunk) ? chunk : decoder.decode(chunk, { stream: true });
-      await feedText(text);
-
-      if (signal?.aborted) {
-        void iterator.return?.().catch(() => {});
-        break;
-      }
+      feedText(text);
     }
   } finally {
     if (!signal?.aborted) {
-      if (deferredInput.length > 0) {
-        const pending = deferredInput;
-        deferredInput = "";
-        deferredBytes = 0;
-        await feedText(pending);
-      }
-
-      const finalTail = decoder.decode();
-
-      if (!signal?.aborted && (finalTail || pendingHighSurrogate)) await feedText(finalTail, true);
-
-      if (!signal?.aborted && !discarding && buffered) dispatchLine(buffered);
+      flushInputEof();
+      drainPendingFrames();
     }
 
     const drainAll = async () => {
