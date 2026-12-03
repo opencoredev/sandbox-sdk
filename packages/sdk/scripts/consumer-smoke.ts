@@ -108,12 +108,13 @@ const subpaths = Object.entries(pkg.exports).flatMap(([subpath, target]) =>
   isConditionalExport(target) ? [{ subpath, types: target.types, js: target.default }] : [],
 );
 
-const missingTargets = subpaths
-  .flatMap((entry) => [entry.types, entry.js])
-  .filter((target) => !tarFiles.has(target.replace(/^\.\//, "")));
+const missingTargets = [
+  ...subpaths.flatMap((entry) => [entry.types, entry.js]),
+  ...Object.values(pkg.bin ?? {}),
+].filter((target) => !tarFiles.has(target.replace(/^\.\//, "")));
 
 check(
-  "every exports target ships in the tarball",
+  "every exports and bin target ships in the tarball",
   missingTargets.length === 0,
   missingTargets.join(", "),
 );
@@ -249,6 +250,19 @@ for (const row of rows) {
   );
 }
 
+const mcpRow = rows.find((row) => row.subpath === "./mcp");
+
+check(
+  "./mcp has zero eager, lazy, and type peer dependencies",
+  mcpRow !== undefined &&
+    mcpRow.runtime.eager.length === 0 &&
+    mcpRow.runtime.lazy.length === 0 &&
+    mcpRow.typePeers.length === 0,
+  mcpRow
+    ? `eager=[${mcpRow.runtime.eager.join(",")}] lazy=[${mcpRow.runtime.lazy.join(",")}] types=[${mcpRow.typePeers.join(",")}]`
+    : "missing ./mcp export",
+);
+
 // Step 3a: runtime import of every subpath. A missing eager peer must fail by naming the peer;
 // a missing lazy peer must load, then fail on first use with the SDK's install hint.
 for (const row of rows) {
@@ -335,6 +349,23 @@ writeFileSync(
 const run = sh("node", ["index.mjs"], { cwd: consumerDir, timeoutMs: 60_000 });
 
 check("node index.mjs (memory provider switch)", run.ok, run.output.trim());
+
+// Step 3b+: CLI bin shim from the installed tarball.
+const cliBin = join(consumerDir, "node_modules/.bin/sandbox-sdk");
+const cliVer = sh(cliBin, ["--version"], { cwd: consumerDir, timeoutMs: 30_000 });
+
+check("CLI bin --version", cliVer.ok && cliVer.output.trim() === pkg.version, cliVer.output.trim());
+
+const cliRun = sh(cliBin, ["run", "--provider", "memory", "echo cli-tarball-ok"], {
+  cwd: consumerDir,
+  timeoutMs: 30_000,
+});
+
+check(
+  "CLI bin run --provider memory",
+  cliRun.ok && cliRun.output.trim() === "cli-tarball-ok",
+  cliRun.output.trim(),
+);
 
 // Step 3c: type checks. Subpaths whose type peers are installed must be clean in every mode.
 const reexport = (list: Row[]) =>

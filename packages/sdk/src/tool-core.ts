@@ -255,6 +255,14 @@ export const defaultToolNames: readonly ToolName[] = [
   "stop_process",
 ];
 
+export const allToolNames: readonly ToolName[] = [
+  ...defaultToolNames,
+  "search",
+  "list_files",
+  "changes",
+  "preview",
+];
+
 const processNamePattern = /^[a-zA-Z0-9_-]{1,128}$/;
 
 class ToolInputValidationError extends Error {

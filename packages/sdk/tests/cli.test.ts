@@ -1,0 +1,257 @@
+import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
+import { describe, expect, test } from "vitest";
+import { z } from "zod";
+import { createSandbox } from "../src/index.js";
+import { memory } from "../src/memory.js";
+import { runCli, type CliIo } from "../src/cli/run.js";
+
+function makeIo(overrides: Partial<CliIo> = {}) {
+  let stdout = "";
+  let stderr = "";
+
+  const io: CliIo = {
+    env: {},
+    stdout: (text) => {
+      stdout += text;
+    },
+    stderr: (text) => {
+      stderr += text;
+    },
+    checkTar: async () => true,
+    checkDocker: async () => false,
+    resolvePeer: () => false,
+    ...overrides,
+  };
+
+  return { io, getStdout: () => stdout, getStderr: () => stderr };
+}
+
+const providersOutputSchema = z.object({
+  providers: z.array(
+    z.object({
+      name: z.string(),
+      status: z.string(),
+      configured: z.boolean(),
+    }),
+  ),
+});
+
+const doctorOutputSchema = z.object({
+  runtime: z.object({ ok: z.boolean() }),
+  tar: z.object({ available: z.boolean() }),
+  docker: z.object({ reachable: z.boolean() }),
+  providers: z.array(
+    z.object({
+      name: z.string(),
+      usable: z.boolean(),
+      peerInstalled: z.boolean(),
+    }),
+  ),
+});
+
+const runOutputSchema = z.object({
+  sandboxId: z.string(),
+  kept: z.boolean(),
+  result: z.object({ ok: z.boolean(), stdout: z.string() }),
+});
+
+const listOutputSchema = z.object({
+  sandboxes: z.array(z.object({ id: z.string() })),
+});
+
+const rpcLineSchema = z.object({ jsonrpc: z.string() });
+
+describe("sandbox-sdk CLI", () => {
+  test("prints help and version cleanly", async () => {
+    const help = makeIo();
+    expect(await runCli(["--help"], help.io)).toBe(0);
+    expect(help.getStdout()).toContain("Usage: sandbox-sdk");
+    expect(help.getStdout()).toContain("--secret-env");
+
+    const ver = makeIo();
+    expect(await runCli(["--version", "--json"], ver.io)).toBe(0);
+    expect(JSON.parse(ver.getStdout())).toMatchObject({ version: expect.any(String) });
+  });
+
+  test("lists providers and filters configured ones without leaking values", async () => {
+    const secret = "e2b_secret_do_not_print_987654";
+    const all = makeIo({ env: { E2B_API_KEY: secret } });
+    expect(await runCli(["providers", "--json"], all.io)).toBe(0);
+    expect(all.getStdout()).not.toContain(secret);
+
+    const parsed = providersOutputSchema.parse(JSON.parse(all.getStdout()));
+
+    expect(parsed.providers.length).toBe(24);
+    expect(parsed.providers.find((p) => p.name === "e2b")?.status).toBe("ready");
+    expect(parsed.providers.find((p) => p.name === "daytona")?.status).toBe("unconfigured");
+
+    const onlyConfigured = makeIo({ env: { E2B_API_KEY: secret } });
+    expect(await runCli(["providers", "--configured", "--json"], onlyConfigured.io)).toBe(0);
+    const filtered = providersOutputSchema.parse(JSON.parse(onlyConfigured.getStdout()));
+    expect(filtered.providers.some((p) => p.name === "e2b")).toBe(true);
+    expect(filtered.providers.some((p) => p.name === "daytona")).toBe(false);
+  });
+
+  test("doctor reports runtime, tar, Docker, peer resolution, and provider readiness", async () => {
+    const { io, getStdout } = makeIo({
+      env: { VERCEL_OIDC_TOKEN: "oidc_tok_secret_value" },
+      resolvePeer: (pkg) => pkg === "@vercel/sandbox",
+      checkDocker: async () => false,
+    });
+
+    expect(await runCli(["doctor", "--json"], io)).toBe(0);
+    expect(getStdout()).not.toContain("oidc_tok_secret_value");
+
+    const report = doctorOutputSchema.parse(JSON.parse(getStdout()));
+
+    expect(report.runtime.ok).toBe(true);
+    expect(report.tar.available).toBe(true);
+    expect(report.docker.reachable).toBe(false);
+    expect(report.providers.find((p) => p.name === "vercel")?.usable).toBe(true);
+    expect(report.providers.find((p) => p.name === "local")?.usable).toBe(false);
+    expect(report.providers.find((p) => p.name === "memory")?.usable).toBe(true);
+  });
+
+  test("run, exec, and list execute commands with --secret-env redaction and safe multi-arg quoting", async () => {
+    const provider = memory();
+    const secret = "ghp_cli_secret_value_1234567890";
+
+    // Rejects raw --secret flag with exit 2.
+    const rawSecret = makeIo({ providers: { memory: () => provider } });
+
+    expect(
+      await runCli(["run", "--provider", "memory", "--secret", "A=1", "echo hi"], rawSecret.io),
+    ).toBe(2);
+    expect(rawSecret.getStderr()).toContain("--secret-env");
+
+    // Rejects missing --secret-env variable with exit 2.
+    const missingSecret = makeIo({ providers: { memory: () => provider } });
+
+    expect(
+      await runCli(
+        ["run", "--provider", "memory", "--secret-env", "MISSING_TOK", "echo hi"],
+        missingSecret.io,
+      ),
+    ).toBe(2);
+
+    // Run with --secret-env and --keep, verify secret redacted in JSON and sandbox stays listed.
+    const runOut = makeIo({
+      env: { MY_TOKEN: secret },
+      providers: { memory: () => provider },
+    });
+
+    expect(
+      await runCli(
+        [
+          "run",
+          "--provider",
+          "memory",
+          "--keep",
+          "--secret-env",
+          "MY_TOKEN",
+          "--json",
+          "--",
+          "echo",
+          `hello ${secret}`,
+        ],
+        runOut.io,
+      ),
+    ).toBe(0);
+
+    expect(runOut.getStdout()).not.toContain(secret);
+    const runJson = runOutputSchema.parse(JSON.parse(runOut.getStdout()));
+
+    expect(runJson.kept).toBe(true);
+    expect(runJson.result.ok).toBe(true);
+    expect(runJson.result.stdout).toBe("hello [REDACTED]\n");
+
+    // List finds the kept sandbox.
+    const listOut = makeIo({ providers: { memory: () => provider } });
+    expect(await runCli(["list", "--provider", "memory", "--json"], listOut.io)).toBe(0);
+    const listed = listOutputSchema.parse(JSON.parse(listOut.getStdout()));
+    expect(listed.sandboxes.map((s) => s.id)).toContain(runJson.sandboxId);
+
+    // Exec attaches to existing sandbox, runs command, and leaves it running.
+    const execOut = makeIo({ providers: { memory: () => provider } });
+
+    expect(
+      await runCli(
+        ["exec", "--provider", "memory", runJson.sandboxId, "--", "echo", "from exec"],
+        execOut.io,
+      ),
+    ).toBe(0);
+    expect(execOut.getStdout()).toBe("from exec\n");
+
+    // Non-zero exit code propagates accurately.
+    const failOut = makeIo({ providers: { memory: () => provider } });
+    expect(await runCli(["run", "--provider", "memory", "exit 9"], failOut.io)).toBe(9);
+
+    // Cleanup kept sandbox.
+    const box = await createSandbox(provider, { key: "cleanup-check" });
+    await box.destroy();
+    await provider.destroy(runJson.sandboxId);
+  });
+
+  test("mcp subcommand keeps stdout strictly JSON-RPC and cleans up ephemeral sandbox", async () => {
+    const provider = memory();
+    const secret = "sk_mcp_cli_secret_987654321";
+
+    async function* input() {
+      yield `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "2025-06-18" },
+      })}\n`;
+      yield `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "run", arguments: { command: `echo ${secret}` } },
+      })}\n`;
+    }
+
+    const { io, getStdout, getStderr } = makeIo({
+      env: { API_SECRET: secret },
+      stdin: input(),
+      providers: { memory: () => provider },
+    });
+
+    expect(
+      await runCli(
+        ["mcp", "--provider", "memory", "--secret-env", "API_SECRET", "--allow", "run"],
+        io,
+      ),
+    ).toBe(0);
+
+    expect(getStderr()).toBe("");
+    const lines = getStdout().trim().split("\n");
+    expect(lines).toHaveLength(2);
+
+    // Every stdout line must be valid JSON-RPC and never contain the secret.
+    for (const line of lines) {
+      expect(line).not.toContain(secret);
+      const parsed = rpcLineSchema.parse(JSON.parse(line));
+      expect(parsed.jsonrpc).toBe("2.0");
+    }
+
+    // Ephemeral sandbox was destroyed after stdin closed.
+    expect(await provider.list({})).toHaveLength(0);
+  });
+
+  test("built dist/cli.js executes end-to-end as a Node subprocess when built", () => {
+    const cliPath = resolve(import.meta.dirname, "../dist/cli.js");
+
+    if (!existsSync(cliPath)) return;
+
+    const run = spawnSync("node", [cliPath, "run", "--provider", "memory", "echo cli-subprocess"], {
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe("cli-subprocess\n");
+  });
+});

@@ -30,6 +30,9 @@
     "url": "git+https://github.com/opencoredev/sandbox-sdk.git",
     "directory": "packages/sdk"
   },
+  "bin": {
+    "sandbox-sdk": "./dist/cli.js"
+  },
   "files": [
     "dist",
     "README.md",
