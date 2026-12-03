@@ -529,6 +529,21 @@ describe("sandbox-sdk CLI", () => {
 
       expect(await runCli(["doctor", "--provider", "modal", "--json"], staticArrModal.io)).toBe(1);
 
+      // Reopening a dotted-key table or extending an explicit subtable via dotted key is invalid TOML.
+      writeFileSync(
+        join(fakeHome, ".modal.toml"),
+        'a.b = 1\n[a]\nc = 2\n[default]\nactive = true\ntoken_id = "ak-1"\ntoken_secret = "as-1"\n',
+      );
+
+      const dottedReopenModal = makeIo({
+        env: { HOME: fakeHome },
+        resolvePeer: (pkg) => pkg === "modal",
+      });
+
+      expect(await runCli(["doctor", "--provider", "modal", "--json"], dottedReopenModal.io)).toBe(
+        1,
+      );
+
       // Numeric profile keys follow JS Object.entries order ([1] selected before [2]).
       writeFileSync(
         join(fakeHome, ".modal.toml"),

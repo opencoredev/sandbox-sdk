@@ -97,6 +97,7 @@ class TomlParseError extends Error {}
 
 class MinimalTomlParser {
   private pos = 0;
+  private readonly explicitTables = new Set<TomlTable>();
   private readonly sealedTables = new Set<TomlTable>();
   private readonly dottedTables = new Set<TomlTable>();
   private readonly staticArrays = new Set<TomlValue[]>();
@@ -470,7 +471,8 @@ class MinimalTomlParser {
         node.set(segment, next);
         node = next;
       } else if (existing instanceof Map) {
-        if (this.sealedTables.has(existing)) throw new TomlParseError("Cannot modify inline table");
+        if (this.sealedTables.has(existing) || this.explicitTables.has(existing))
+          throw new TomlParseError("Cannot modify sealed or explicit table via dotted key");
         node = existing;
       } else {
         throw new TomlParseError("Key collision with scalar");
@@ -486,7 +488,6 @@ class MinimalTomlParser {
 
   parse(): TomlTable {
     const root: TomlTable = new Map();
-    const explicitTables = new Set<TomlTable>();
     let current = root;
 
     while (true) {
@@ -556,15 +557,15 @@ class MinimalTomlParser {
           if (existing === undefined) {
             const next: TomlTable = new Map();
             node.set(leaf, next);
-            explicitTables.add(next);
+            this.explicitTables.add(next);
             current = next;
           } else if (
             existing instanceof Map &&
-            !explicitTables.has(existing) &&
+            !this.explicitTables.has(existing) &&
             !this.sealedTables.has(existing) &&
             !this.dottedTables.has(existing)
           ) {
-            explicitTables.add(existing);
+            this.explicitTables.add(existing);
             current = existing;
           } else {
             throw new TomlParseError(`Duplicate table: ${leaf}`);

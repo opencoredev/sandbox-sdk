@@ -1073,7 +1073,9 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     releasePreview();
     await first;
 
-    // The replacement process MUST still be running.
+    // The replacement process AND its in-memory handle state MUST still be running & ready.
+    expect(replacement.status).toBe("running");
+    expect(replacement.ready).toBe(true);
     const running = (await box.processes()).find((entry) => entry.name === "gen-svc");
     expect(running?.status).toBe("running");
     await replacement.stop();
