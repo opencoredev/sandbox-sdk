@@ -516,7 +516,9 @@ export async function serveMcpStdio(
     }
   }
 
-  const decoder = new TextDecoder();
+  const fatalDecoder = new TextDecoder("utf-8", { fatal: true });
+  const previewDecoder = new TextDecoder();
+  const utf8Encoder = new TextEncoder();
   // Map each active request ID to a Set of controllers so ID collisions never erase a live request.
   const controllers = new Map<string, Set<AbortController>>();
   const queue: QueuedWork[] = [];
@@ -524,7 +526,7 @@ export async function serveMcpStdio(
   const checkBatchAllowed = serverBatchPolicy.get(server);
   const singleHandler = serverSingleHandler.get(server);
 
-  let buffered = "";
+  let bufferedChunks: Uint8Array[] = [];
   let bufferedBytes = 0;
   let pendingHighSurrogate = "";
   let discarding = false;
@@ -806,7 +808,8 @@ export async function serveMcpStdio(
 
   type PendingFrame =
     | { kind: "line"; line: string; bytes: number; backpressured: boolean }
-    | { kind: "oversized"; backpressured: boolean };
+    | { kind: "oversized"; id: string | number | null; backpressured: boolean }
+    | { kind: "malformed_utf8"; backpressured: boolean };
 
   const iterator = input[Symbol.asyncIterator]();
   const pendingFrames: PendingFrame[] = [];
@@ -823,7 +826,7 @@ export async function serveMcpStdio(
   let pullingUnderBackpressure = false;
 
   const frameCharge = (frame: PendingFrame): number =>
-    frame.kind === "oversized" ? oversizedFrameCharge : frame.bytes;
+    frame.kind === "line" ? frame.bytes : oversizedFrameCharge;
 
   const pendingFrameCount = (): number => pendingFrames.length - pendingHead;
 
@@ -1057,58 +1060,304 @@ export async function serveMcpStdio(
     });
   }
 
-  function consumeSegment(text: string): void {
+  function concatFrameBytes(chunks: readonly Uint8Array[], extra?: Uint8Array): Uint8Array {
+    let total = extra ? extra.length : 0;
+
+    for (const chunk of chunks) total += chunk.length;
+
+    if (chunks.length === 0) return extra ?? new Uint8Array(0);
+
+    if (chunks.length === 1 && !extra) return chunks[0] ?? new Uint8Array(0);
+
+    const out = new Uint8Array(total);
+    let offset = 0;
+
+    for (const chunk of chunks) {
+      out.set(chunk, offset);
+      offset += chunk.length;
+    }
+
+    if (extra) out.set(extra, offset);
+
+    return out;
+  }
+
+  /**
+   * Best-effort extraction of a top-level JSON-RPC `id` (string or finite number) from the first
+   * 4 KiB of an oversized frame so clients can correlate the `-32600` error without timing out.
+   */
+  function extractOversizedRequestId(
+    chunks: readonly Uint8Array[],
+    extra?: Uint8Array,
+  ): string | number | null {
+    const cap = 4096;
+    const prefix = new Uint8Array(cap);
+    let filled = 0;
+
+    for (const chunk of chunks) {
+      if (filled >= cap) break;
+      const take = Math.min(chunk.length, cap - filled);
+      prefix.set(chunk.subarray(0, take), filled);
+      filled += take;
+    }
+
+    if (extra && filled < cap) {
+      const take = Math.min(extra.length, cap - filled);
+      prefix.set(extra.subarray(0, take), filled);
+      filled += take;
+    }
+
+    const text = previewDecoder.decode(prefix.subarray(0, filled));
+    let i = 0;
+
+    const skipWs = () => {
+      while (i < text.length && (text[i] === " " || text[i] === "\t" || text[i] === "\r")) i++;
+    };
+
+    const readJsonString = (): string | undefined => {
+      if (text[i] !== '"') return undefined;
+      const start = i++;
+
+      while (i < text.length) {
+        const ch = text[i++];
+
+        if (ch === "\\") {
+          if (i >= text.length) return undefined;
+          i++;
+          continue;
+        }
+
+        if (ch === '"') {
+          try {
+            const parsed: unknown = JSON.parse(text.slice(start, i));
+
+            return isString(parsed) ? parsed : undefined;
+          } catch {
+            return undefined;
+          }
+        }
+      }
+
+      return undefined;
+    };
+
+    skipWs();
+
+    if (text[i] !== "{") return null;
+    i++;
+
+    let depth = 1;
+    let expectingKey = true;
+
+    while (i < text.length && depth >= 1) {
+      skipWs();
+
+      if (i >= text.length) return null;
+      const ch = text[i];
+
+      if (depth === 1 && expectingKey) {
+        if (ch === "}") return null;
+
+        if (ch !== '"') return null;
+        const key = readJsonString();
+
+        if (key === undefined) return null;
+        skipWs();
+
+        if (text[i] !== ":") return null;
+        i++;
+        skipWs();
+
+        if (key === "id") {
+          const valChar = text[i];
+
+          if (valChar === '"') {
+            const idStr = readJsonString();
+
+            return idStr ?? null;
+          }
+
+          if (valChar !== undefined && (valChar === "-" || (valChar >= "0" && valChar <= "9"))) {
+            const numStart = i;
+
+            while (
+              i < text.length &&
+              text[i] !== "," &&
+              text[i] !== "}" &&
+              text[i] !== " " &&
+              text[i] !== "\t" &&
+              text[i] !== "\r"
+            )
+              i++;
+
+            if (i >= text.length) return null;
+
+            try {
+              const parsed: unknown = JSON.parse(text.slice(numStart, i));
+
+              return isNumber(parsed) && Number.isFinite(parsed) ? parsed : null;
+            } catch {
+              return null;
+            }
+          }
+
+          return null;
+        }
+
+        expectingKey = false;
+        continue;
+      }
+
+      if (ch === '"') {
+        if (readJsonString() === undefined) return null;
+        continue;
+      }
+
+      if (ch === "{" || ch === "[") {
+        depth++;
+        i++;
+        continue;
+      }
+
+      if (ch === "}" || ch === "]") {
+        depth--;
+        i++;
+        continue;
+      }
+
+      if (ch === "," && depth === 1) {
+        expectingKey = true;
+        i++;
+        continue;
+      }
+
+      i++;
+    }
+
+    return null;
+  }
+
+  function decodeAndEnqueueFrame(frameBytes: Uint8Array): void {
+    let line: string;
+
+    try {
+      line = fatalDecoder.decode(frameBytes);
+    } catch {
+      pushPendingFrame({ kind: "malformed_utf8", backpressured: pullingUnderBackpressure });
+
+      return;
+    }
+
+    enqueueValidatedLine(line);
+  }
+
+  function consumeBytes(bytes: Uint8Array): void {
     let cursor = 0;
 
-    while (cursor < text.length) {
+    while (cursor < bytes.length) {
       if (signal?.aborted) return;
 
-      const newline = text.indexOf("\n", cursor);
+      const newline = bytes.indexOf(0x0a, cursor);
 
       if (discarding) {
         if (newline === -1) return;
         discarding = false;
-        buffered = "";
+        bufferedChunks = [];
         bufferedBytes = 0;
         cursor = newline + 1;
         continue;
       }
 
       if (newline === -1) {
-        const tail = text.slice(cursor);
-        const tailBytes = Buffer.byteLength(tail);
+        const tail = cursor === 0 ? bytes : bytes.subarray(cursor);
 
-        if (bufferedBytes + tailBytes > maxBytes) {
+        if (bufferedBytes + tail.length > maxBytes) {
+          const id = extractOversizedRequestId(bufferedChunks, tail);
           discarding = true;
-          buffered = "";
+          bufferedChunks = [];
           bufferedBytes = 0;
-          pushPendingFrame({ kind: "oversized", backpressured: pullingUnderBackpressure });
+          pushPendingFrame({ kind: "oversized", id, backpressured: pullingUnderBackpressure });
 
           return;
         }
 
-        buffered += tail;
-        bufferedBytes += tailBytes;
+        bufferedChunks.push(tail);
+        bufferedBytes += tail.length;
 
         return;
       }
 
-      const part = text.slice(cursor, newline);
-      const partBytes = Buffer.byteLength(part);
+      const part = bytes.subarray(cursor, newline);
 
-      if (bufferedBytes + partBytes > maxBytes) {
-        buffered = "";
+      if (bufferedBytes + part.length > maxBytes) {
+        const id = extractOversizedRequestId(bufferedChunks, part);
+        bufferedChunks = [];
         bufferedBytes = 0;
-        pushPendingFrame({ kind: "oversized", backpressured: pullingUnderBackpressure });
+        pushPendingFrame({ kind: "oversized", id, backpressured: pullingUnderBackpressure });
       } else {
-        const line = buffered + part;
-        buffered = "";
+        const frameBytes = concatFrameBytes(bufferedChunks, part);
+        bufferedChunks = [];
         bufferedBytes = 0;
-        enqueueValidatedLine(line);
+        decodeAndEnqueueFrame(frameBytes);
       }
 
       cursor = newline + 1;
     }
+  }
+
+  function encodeStringPreservingInvalidSurrogates(text: string): Uint8Array {
+    let hasLoneSurrogate = false;
+
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+
+      if (code >= 0xd800 && code <= 0xdbff) {
+        const next = text.charCodeAt(i + 1);
+
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          i++;
+          continue;
+        }
+
+        hasLoneSurrogate = true;
+        break;
+      }
+
+      if (code >= 0xdc00 && code <= 0xdfff) {
+        hasLoneSurrogate = true;
+        break;
+      }
+    }
+
+    if (!hasLoneSurrogate) return utf8Encoder.encode(text);
+
+    const parts: Uint8Array[] = [];
+    let start = 0;
+
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+
+      if (code >= 0xd800 && code <= 0xdbff) {
+        const next = text.charCodeAt(i + 1);
+
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          i++;
+          continue;
+        }
+
+        if (i > start) parts.push(utf8Encoder.encode(text.slice(start, i)));
+        parts.push(new Uint8Array([0xff]));
+        start = i + 1;
+      } else if (code >= 0xdc00 && code <= 0xdfff) {
+        if (i > start) parts.push(utf8Encoder.encode(text.slice(start, i)));
+        parts.push(new Uint8Array([0xff]));
+        start = i + 1;
+      }
+    }
+
+    if (start < text.length) parts.push(utf8Encoder.encode(text.slice(start)));
+
+    return concatFrameBytes(parts);
   }
 
   function feedText(chunk: string, flushSurrogate = false): void {
@@ -1121,27 +1370,33 @@ export async function serveMcpStdio(
       pendingHighSurrogate = combined.slice(-1);
       const prefix = combined.slice(0, -1);
 
-      if (prefix) consumeSegment(prefix);
+      if (prefix) consumeBytes(encodeStringPreservingInvalidSurrogates(prefix));
 
       return;
     }
 
-    consumeSegment(combined);
+    consumeBytes(encodeStringPreservingInvalidSurrogates(combined));
+  }
+
+  function feedChunk(chunk: Uint8Array | string): void {
+    if (isString(chunk)) feedText(chunk);
+    else {
+      if (pendingHighSurrogate) feedText("", true);
+      consumeBytes(chunk);
+    }
   }
 
   function flushInputEof(): void {
     if (eofFlushed || signal?.aborted) return;
     eofFlushed = true;
 
-    const finalTail = decoder.decode();
+    if (pendingHighSurrogate) feedText("", true);
 
-    if (finalTail || pendingHighSurrogate) feedText(finalTail, true);
-
-    if (!discarding && buffered) {
-      const tailLine = buffered;
-      buffered = "";
+    if (!discarding && bufferedBytes > 0) {
+      const tailBytes = concatFrameBytes(bufferedChunks);
+      bufferedChunks = [];
       bufferedBytes = 0;
-      enqueueValidatedLine(tailLine);
+      decodeAndEnqueueFrame(tailBytes);
     }
   }
 
@@ -1158,11 +1413,13 @@ export async function serveMcpStdio(
       if (frame.kind === "oversized") {
         void send(
           jsonRpcError(
-            null,
+            frame.id,
             jsonRpcErrorCodes.invalidRequest,
             `Message exceeds maxMessageBytes (${maxBytes})`,
           ),
         );
+      } else if (frame.kind === "malformed_utf8") {
+        void send(jsonRpcError(null, jsonRpcErrorCodes.parseError, "Parse error"));
       } else {
         dispatchLine(frame.line);
       }
@@ -1206,9 +1463,7 @@ export async function serveMcpStdio(
         if (readyStep.done) {
           flushInputEof();
         } else {
-          const chunk = readyStep.value;
-          const text = isString(chunk) ? chunk : decoder.decode(chunk, { stream: true });
-          feedText(text);
+          feedChunk(readyStep.value);
         }
       }
 
@@ -1260,9 +1515,7 @@ export async function serveMcpStdio(
                   if (step.done) {
                     flushInputEof();
                   } else {
-                    const chunk = step.value;
-                    const text = isString(chunk) ? chunk : decoder.decode(chunk, { stream: true });
-                    feedText(text);
+                    feedChunk(step.value);
                   }
                 } finally {
                   pullingUnderBackpressure = false;
@@ -1310,9 +1563,7 @@ export async function serveMcpStdio(
           continue;
         }
 
-        const chunk = step.value;
-        const text = isString(chunk) ? chunk : decoder.decode(chunk, { stream: true });
-        feedText(text);
+        feedChunk(step.value);
       } finally {
         pullingUnderBackpressure = false;
       }

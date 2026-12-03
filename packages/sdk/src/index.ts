@@ -18,7 +18,15 @@ import type {
 } from "./types.js";
 import { SandboxError, Redactor, invalid, isNotFound } from "./errors.js";
 import { observeAcquire } from "./events.js";
-import { forgetKey, forgetSandbox, knownKey, rememberKey, withKeyLock } from "./keys.js";
+import {
+  forgetKey,
+  forgetSandbox,
+  knownKey,
+  rememberKey,
+  trackCleanup,
+  untilAborted,
+  withKeyLock,
+} from "./keys.js";
 
 export { SandboxError } from "./errors.js";
 
@@ -166,33 +174,6 @@ function validate(provider: Provider, options: CreateOptions) {
       invalid("Timeouts must be positive milliseconds");
 }
 
-/** Waits for a lookup, or rejects `aborted` as soon as `signal` fires. Only for calls that change nothing. */
-async function untilAborted<T>(
-  work: Promise<T>,
-  signal: AbortSignal | undefined,
-  message = "Creation aborted. The signal was cancelled during the key lookup. Retry with a fresh signal.",
-): Promise<T> {
-  if (!signal) return work;
-  let abort = () => {};
-
-  const cancellation = new Promise<never>((_, reject) => {
-    abort = () => {
-      void work.catch(() => {});
-      reject(new SandboxError(message, { code: "aborted" }));
-    };
-
-    signal.addEventListener("abort", abort, { once: true });
-
-    if (signal.aborted) abort();
-  });
-
-  try {
-    return await Promise.race([work, cancellation]);
-  } finally {
-    signal.removeEventListener("abort", abort);
-  }
-}
-
 export function createSandbox<P extends Provider>(
   provider: P,
   options?: CreateOptions,
@@ -218,11 +199,14 @@ export async function createSandbox(
       let info: SandboxInfo | undefined;
 
       if (options.key) {
-        const stored = (await options.locator?.get(options.key)) ?? knownKey(provider, options.key);
+        const stored =
+          (options.locator
+            ? await untilAborted(options.locator.get(options.key), options.signal)
+            : undefined) ?? knownKey(provider, options.key);
 
         if (stored) {
           try {
-            info = await provider.connect(stored);
+            info = await untilAborted(provider.connect(stored), options.signal);
           } catch (error) {
             if (!(error instanceof SandboxError) || error.code !== "not_found") throw error;
             forgetKey(provider, options.key);
@@ -308,7 +292,7 @@ export async function createSandbox(
 
           const arrival = pending.then(async (value) => {
             if (signal.aborted) {
-              if (created) await provider.destroy(value.id);
+              if (created) await provider.destroy(value.id).catch(() => {});
               throw new SandboxError(
                 "Creation aborted. Late sandbox destroyed. Retry with a fresh signal.",
                 { code: "aborted" },
@@ -317,6 +301,8 @@ export async function createSandbox(
 
             return value;
           });
+
+          trackCleanup(arrival);
 
           try {
             info = await Promise.race([arrival, cancellation]);
@@ -342,11 +328,34 @@ export async function createSandbox(
         rememberKey(provider, options.key, info.id);
       }
 
+      if (options.signal?.aborted) {
+        if (owned) {
+          if (options.key) {
+            await options.locator?.delete?.(options.key).catch(() => {});
+            forgetKey(provider, options.key);
+          }
+
+          forgetSandbox(provider, owned.id);
+          await provider.destroy(owned.id).catch(() => {});
+          owned = undefined;
+        }
+
+        throw new SandboxError(
+          "Creation aborted. Sandbox arrived after cancellation and was destroyed. Retry with a fresh signal.",
+          { code: "aborted" },
+        );
+      }
+
       const { makeHandle } = await import("./handle.js");
 
       return await makeHandle(provider, info, created, options, redactor);
     } catch (error) {
       if (owned) {
+        if (options.key) {
+          await options.locator?.delete?.(options.key).catch(() => {});
+          forgetKey(provider, options.key);
+        }
+
         forgetSandbox(provider, owned.id);
         // Creation already failed; that error is the one to report.
         await provider.destroy(owned.id).catch(() => {});

@@ -165,6 +165,61 @@ export function makeProcesses(
   let nextGeneration = 0;
   const streamOpQueues = new Map<string, Promise<void>>();
 
+  type NativeHook = Awaited<ReturnType<NonNullable<Provider["startProcess"]>>>;
+
+  interface InFlightLaunch {
+    launchId: string;
+    stopRequested: boolean;
+    stopGraceMs: number;
+    hookPromise: Promise<NativeHook | undefined>;
+    resolveHook: (hook: NativeHook | undefined) => void;
+    stopPromise?: Promise<void>;
+  }
+
+  const inFlightLaunches = new Map<string, InFlightLaunch>();
+
+  const beginFlight = (name: string, launchId: string): InFlightLaunch => {
+    let resolveHook!: (hook: NativeHook | undefined) => void;
+
+    const hookPromise = new Promise<NativeHook | undefined>((resolve) => {
+      resolveHook = resolve;
+    });
+
+    const flight: InFlightLaunch = {
+      launchId,
+      stopRequested: false,
+      stopGraceMs: 1000,
+      hookPromise,
+      resolveHook,
+    };
+
+    inFlightLaunches.set(name, flight);
+
+    return flight;
+  };
+
+  const finishFlight = (name: string, flight: InFlightLaunch, hook: NativeHook | undefined) => {
+    if (inFlightLaunches.get(name) === flight) inFlightLaunches.delete(name);
+    flight.resolveHook(hook);
+  };
+
+  const stopFlightHook = (
+    name: string,
+    flight: InFlightLaunch,
+    hook: NativeHook,
+  ): Promise<void> => {
+    if (!flight.stopPromise) {
+      flight.stopPromise = (async () => {
+        await hook.stop({ graceMs: flight.stopGraceMs });
+
+        if (native.get(name) === hook) native.delete(name);
+        activeGeneration.set(name, ++nextGeneration);
+      })();
+    }
+
+    return flight.stopPromise;
+  };
+
   const withStreamLock = <T>(name: string, fn: () => Promise<T>): Promise<T> => {
     const prev = streamOpQueues.get(name) ?? Promise.resolve();
     const next = prev.then(fn, fn);
@@ -617,19 +672,64 @@ export function makeProcesses(
           let current = await info(name);
 
           // pid 0 with no exit: a start is between setup and launch. Give its launcher a moment to
-          // record the pid so the kill below reaches it; a launcher that runs later sees the exit.
+          // record the pid or deliver its native hook so stop() reaches it; if a native launch is
+          // still in flight when the wait expires, arm stopRequested and report outcome_unknown.
+          let stoppedHook = false;
+
           for (
             let waited = 0;
             current.exitCode === null && current.pid === 0 && !native.get(name) && waited < 2000;
-            waited += 100
           ) {
+            const flight = inFlightLaunches.get(name);
+
+            if (flight) {
+              flight.stopRequested = true;
+              flight.stopGraceMs = options.graceMs ?? 1000;
+              const remaining = Math.max(0, 2000 - waited);
+
+              const arrived = await Promise.race([
+                flight.hookPromise.then((hook) => ({ done: true as const, hook })),
+                delay(remaining).then(() => ({ done: false as const, hook: undefined })),
+              ]);
+
+              if (!arrived.done) {
+                throw new SandboxError(
+                  `Process stop outcome unknown for ${name}. Launch is still in flight; termination will run when it arrives. Check status or call stop() again.`,
+                  { code: "outcome_unknown" },
+                );
+              }
+
+              if (arrived.hook) {
+                await stopFlightHook(name, flight, arrived.hook);
+                stoppedHook = true;
+                break;
+              }
+
+              // Launch failed or aborted before starting a provider process.
+              try {
+                current = await info(name);
+              } catch (error) {
+                if (error instanceof SandboxError && error.code === "file_not_found") {
+                  status = "exited";
+                  ready = false;
+
+                  return;
+                }
+
+                throw error;
+              }
+
+              break;
+            }
+
             await delay(100);
+            waited += 100;
             current = await info(name);
           }
 
           status = current.status;
 
-          if (current.exitCode !== null) {
+          if (!stoppedHook && current.exitCode !== null) {
             await provider.files
               .remove(id, `${dir}/redact.sed`, { recursive: false })
               .catch(() => {});
@@ -641,19 +741,32 @@ export function makeProcesses(
             return;
           }
 
-          const hook = native.get(name);
+          if (!stoppedHook) {
+            const flight = inFlightLaunches.get(name);
 
-          if (hook) {
-            await hook.stop({ graceMs: options.graceMs ?? 1000 });
+            if (flight && current.pid === 0 && !native.get(name)) {
+              flight.stopRequested = true;
+              flight.stopGraceMs = options.graceMs ?? 1000;
+              throw new SandboxError(
+                `Process stop outcome unknown for ${name}. Launch is still in flight; termination will run when it arrives. Check status or call stop() again.`,
+                { code: "outcome_unknown" },
+              );
+            }
 
-            if (native.get(name) === hook) native.delete(name);
-            activeGeneration.set(name, ++nextGeneration);
-          }
-          // pid 0: no launcher recorded a process, so there is no group to signal.
-          else if (current.pid > 0) {
-            await exec(`kill -TERM -${current.pid} 2>/dev/null || true`);
-            await delay(options.graceMs ?? 1000);
-            await exec(`kill -KILL -${current.pid} 2>/dev/null || true`);
+            const hook = native.get(name);
+
+            if (hook) {
+              await hook.stop({ graceMs: options.graceMs ?? 1000 });
+
+              if (native.get(name) === hook) native.delete(name);
+              activeGeneration.set(name, ++nextGeneration);
+            }
+            // pid 0: no launcher recorded a process, so there is no group to signal.
+            else if (current.pid > 0) {
+              await exec(`kill -TERM -${current.pid} 2>/dev/null || true`);
+              await delay(options.graceMs ?? 1000);
+              await exec(`kill -KILL -${current.pid} 2>/dev/null || true`);
+            }
           }
 
           await withStreamLock(name, async () => {
@@ -1122,6 +1235,7 @@ export function makeProcesses(
           });
 
           let hook: Awaited<ReturnType<NonNullable<Provider["startProcess"]>>>;
+          const flight = beginFlight(options.name, launchId);
 
           try {
             hook = await provider.startProcess(id, {
@@ -1133,6 +1247,8 @@ export function makeProcesses(
               },
             });
           } catch (error) {
+            finishFlight(options.name, flight, undefined);
+
             if (ownsController()) controller?.state("failed");
 
             if (await isStillOwned()) {
@@ -1148,6 +1264,32 @@ export function makeProcesses(
 
           ownedHook = hook;
           native.set(options.name, hook);
+          finishFlight(options.name, flight, hook);
+
+          if (flight.stopRequested) {
+            try {
+              await stopFlightHook(options.name, flight, hook);
+            } catch (stopError) {
+              throw new SandboxError(
+                "Process stop was requested during launch, and stopping the arrived process failed. Check process status or call stop() before retrying.",
+                { code: "outcome_unknown", cause: redactor.error(stopError, provider.name, id) },
+              );
+            }
+
+            await withStreamLock(options.name, async () => {
+              if (await isStillOwned()) {
+                if (!(await files.exists(`${dir}/exit`)))
+                  await files.write(`${dir}/exit`, "143").catch(() => {});
+              }
+
+              if (ownsController()) {
+                controller?.state("exited");
+                controller?.ready(false);
+              }
+            });
+
+            throw new SandboxError("Process start aborted by stop().", { code: "aborted" });
+          }
 
           try {
             await files.write(`${dir}/pid`, String(hook.pid));
@@ -1241,6 +1383,8 @@ export function makeProcesses(
 
           // Set while the launch call is in flight, whose lost reply may hide a running supervisor.
           let launching = false;
+          let stoppedByFlight = false;
+          let activeFlight: InFlightLaunch | undefined;
 
           try {
             const sed = redactionSedScript(guestSecrets);
@@ -1269,16 +1413,66 @@ export function makeProcesses(
             launching = true;
 
             if (provider.startProcess) {
-              const hook = await provider.startProcess(id, {
-                command: wrapper,
-                cwd: "/workspace",
-                env: { ...env, ...options.env, ...defaults },
-                onChunk() {},
-              });
+              const flight = beginFlight(options.name, launchId);
+              activeFlight = flight;
+
+              let hook: NativeHook;
+
+              try {
+                hook = await provider.startProcess(id, {
+                  command: wrapper,
+                  cwd: "/workspace",
+                  env: { ...env, ...options.env, ...defaults },
+                  onChunk() {},
+                });
+              } catch (launchError) {
+                finishFlight(options.name, flight, undefined);
+                activeFlight = undefined;
+                throw launchError;
+              }
 
               launching = false;
               ownedHook = hook;
               native.set(options.name, hook);
+              finishFlight(options.name, flight, hook);
+              activeFlight = undefined;
+
+              if (flight.stopRequested) {
+                stoppedByFlight = true;
+
+                try {
+                  await stopFlightHook(options.name, flight, hook);
+                } catch (stopError) {
+                  throw new SandboxError(
+                    "Process stop was requested during launch, and stopping the arrived process failed. Check process status or call stop() before retrying.",
+                    {
+                      code: "outcome_unknown",
+                      cause: redactor.error(stopError, provider.name, id),
+                    },
+                  );
+                }
+
+                await withStreamLock(options.name, async () => {
+                  if (await isStillOwned()) {
+                    if (!(await files.exists(`${dir}/exit`)))
+                      await files.write(`${dir}/exit`, "143").catch(() => {});
+                    await provider.files.remove(id, sedPath, { recursive: false }).catch(() => {});
+
+                    if (secretsPath) {
+                      await provider.files
+                        .remove(id, secretsPath, { recursive: false })
+                        .catch(() => {});
+                    }
+                  }
+
+                  if (ownsController()) {
+                    controller?.state("exited");
+                    controller?.ready(false);
+                  }
+                });
+
+                throw new SandboxError("Process start aborted by stop().", { code: "aborted" });
+              }
 
               try {
                 await files.write(`${dir}/pid`, String(hook.pid));
@@ -1362,6 +1556,10 @@ export function makeProcesses(
               if (/^\d+$/.test(wire.trim())) early = Number(wire.trim());
             }
           } catch (error) {
+            if (activeFlight) finishFlight(options.name, activeFlight, undefined);
+
+            if (stoppedByFlight) throw error;
+
             // The supervisor or native hook may still be running, so keep its records and stop
             // handle intact: a retry reports it as running and box.process(name).stop() still works.
             if (
@@ -1489,6 +1687,9 @@ export function makeProcesses(
               await raceStartAbort(Promise.race([hookExit, delay(100)]));
 
             if (startSignal?.aborted) return await abortOwned();
+
+            if (!ownsController())
+              throw new SandboxError("Process start aborted by stop().", { code: "aborted" });
             const code = launched ? early : 1;
             controller?.state(code === undefined ? "running" : code === 0 ? "exited" : "failed");
             controller?.ready(code === undefined || code === 0);
@@ -1496,7 +1697,7 @@ export function makeProcesses(
             return;
           }
 
-          if (launched) controller?.state("running");
+          if (launched && ownsController()) controller?.state("running");
           const end = Date.now() + (options.readyTimeoutMs ?? 60_000);
           let readyCursor: string | undefined;
           let readyTail = "";

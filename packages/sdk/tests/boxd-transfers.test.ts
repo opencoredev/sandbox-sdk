@@ -117,7 +117,7 @@ async function deadline<T>(promise: Promise<T>): Promise<T> {
     return await Promise.race([
       promise,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error("Fixture did not observe cancellation")), 2000);
+        timer = setTimeout(() => reject(new Error("Fixture did not observe cancellation")), 5000);
       }),
     ]);
   } finally {

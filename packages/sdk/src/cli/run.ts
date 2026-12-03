@@ -3,6 +3,7 @@ import { createConnection } from "node:net";
 import { promisify } from "node:util";
 import { connectSandbox, createSandbox, listSandboxes, SandboxError } from "../index.js";
 import { Redactor, scrubCredentials } from "../errors.js";
+import { waitPendingCleanups } from "../keys.js";
 import { createSandboxMcpServer, serveMcpStdio } from "../mcp.js";
 import type { Provider } from "../provider.js";
 import { streamDroppedBytes } from "../run.js";
@@ -186,7 +187,7 @@ const COMMAND_HELP: Record<Command, string> = {
   providers: `Usage: sandbox-sdk providers [--configured] [--json]\n\nList built-in providers, optional peer packages, credential env vars, and readiness.\n`,
   list: `Usage: sandbox-sdk list --provider <name> [--label KEY=VALUE]... [--json]\n\nList sandboxes created by Sandbox SDK on the selected provider.\n`,
   run: `Usage: sandbox-sdk run --provider <name> [options] [--] <command...>\n\nOptions:\n  --key <key>            Reuse or create a keyed sandbox (leaves it running)\n  --keep                 Close instead of destroying the sandbox on exit\n  --cwd <dir>            Working directory inside the sandbox\n  --timeout-ms <ms>      Command timeout in milliseconds\n  --env KEY=VALUE        Environment variable (repeatable)\n  --secret-env NAME      Inject host env NAME as a redacted secret (repeatable)\n  --network all|none     Network policy\n  --size small|medium|large  Machine size preset\n  --json                 Print machine-readable JSON\n`,
-  exec: `Usage: sandbox-sdk exec --provider <name> [options] <sandbox-id> [--] <command...>\n\nOptions:\n  --cwd <dir>            Working directory inside the sandbox\n  --timeout-ms <ms>      Command timeout in milliseconds\n  --env KEY=VALUE        Command environment variable (repeatable)\n  --secret-env NAME      Additional host env NAME to redact (repeatable)\n  --json                 Print machine-readable JSON\n`,
+  exec: `Usage: sandbox-sdk exec --provider <name> [options] <sandbox-id> [--] <command...>\n\nOptions:\n  --cwd <dir>            Working directory inside the sandbox\n  --timeout-ms <ms>      Command timeout in milliseconds\n  --env KEY=VALUE        Command environment variable (repeatable)\n  --secret-env NAME      Inject host env NAME into command and redact it (repeatable)\n  --json                 Print machine-readable JSON\n`,
   mcp: `Usage: sandbox-sdk mcp --provider <name> [options]\n\nServe Sandbox SDK tools over MCP stdio (stdout carries JSON-RPC frames only).\n\nOptions:\n  --key <key>            Reuse or create a keyed sandbox\n  --id <sandbox-id>      Connect to an existing sandbox\n  --secret-env NAME      Inject host env NAME as a redacted secret (repeatable)\n  --root <dir>           File tool root directory (default: /workspace)\n  --allow <t1,t2>        Allowed tool names (comma-separated)\n  --deny <t1,t2>         Denied tool names (comma-separated)\n  --timeout-ms <ms>      Default tool run timeout in milliseconds\n`,
 };
 
@@ -1200,5 +1201,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
     await writeErr(`Error: ${scrubCredentials(redactor.text(message))}\n`);
 
     return 1;
+  } finally {
+    await waitPendingCleanups();
   }
 }

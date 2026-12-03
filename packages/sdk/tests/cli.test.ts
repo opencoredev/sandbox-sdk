@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer as createHttpServer } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -8,6 +9,7 @@ import { describe, expect, test } from "vitest";
 import { z } from "zod";
 import { createSandbox } from "../src/index.js";
 import { memory } from "../src/memory.js";
+import { isString } from "../src/shared/narrow.js";
 import { isPeerResolvable } from "../src/cli/providers.js";
 import { runCli, type CliIo } from "../src/cli/run.js";
 
@@ -583,6 +585,33 @@ describe("sandbox-sdk CLI", () => {
       expect(await runCli(["doctor", "--provider", "modal", "--json"], numericOrderModal.io)).toBe(
         1,
       );
+
+      // Strict TOML inline whitespace rejects trailing NBSP (\u00A0), and year 0000 is a leap year.
+      writeFileSync(
+        join(fakeHome, ".modal.toml"),
+        '[default]\nactive = true\ntoken_id = "ak-1"\ntoken_secret = "as-1"\nextra = true\u00A0\n',
+      );
+
+      const nbspModal = makeIo({
+        env: { HOME: fakeHome },
+        resolvePeer: (pkg) => pkg === "modal",
+      });
+
+      expect(await runCli(["doctor", "--provider", "modal", "--json"], nbspModal.io)).toBe(1);
+
+      writeFileSync(
+        join(fakeHome, ".modal.toml"),
+        '[default]\nactive = true\ntoken_id = "ak-1"\ntoken_secret = "as-1"\nextra = 0000-02-29\n',
+      );
+
+      const yearZeroLeapModal = makeIo({
+        env: { HOME: fakeHome },
+        resolvePeer: (pkg) => pkg === "modal",
+      });
+
+      expect(await runCli(["doctor", "--provider", "modal", "--json"], yearZeroLeapModal.io)).toBe(
+        0,
+      );
     } finally {
       rmSync(fakeHome, { recursive: true, force: true });
     }
@@ -1146,5 +1175,86 @@ describe("sandbox-sdk CLI", () => {
 
     expect(await runCli(["run", "--provider", "memory", "echo boom"], syncAbortIo.io)).toBe(130);
     expect(syncAbortDestroys).toBe(1);
+  });
+
+  test("CLI SIGTERM during pending cloud create awaits late sandbox destroy before exiting 130", async () => {
+    const cliDist = resolve("dist/cli.js");
+
+    if (!existsSync(cliDist)) return;
+
+    let postArrived!: () => void;
+
+    const postReceived = new Promise<void>((resolvePost) => {
+      postArrived = resolvePost;
+    });
+
+    const requests: string[] = [];
+
+    const server = createHttpServer((req, res) => {
+      const key = `${req.method ?? "GET"} ${req.url ?? "/"}`;
+      requests.push(key);
+
+      if (req.method === "POST" && req.url === "/v2/sandboxes") {
+        postArrived();
+        setTimeout(() => {
+          res.writeHead(201, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              sandboxID: "sbx_late_cleanup",
+              clientID: "c1",
+              envdVersion: "0.2.0",
+              envdAccessToken: "tok",
+              domain: "e2b.test",
+            }),
+          );
+        }, 250);
+
+        return;
+      }
+
+      if (req.method === "DELETE" && req.url === "/sandboxes/sbx_late_cleanup") {
+        res.writeHead(204);
+        res.end();
+
+        return;
+      }
+
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolveListen) => {
+      server.listen(0, "127.0.0.1", () => resolveListen());
+    });
+
+    const address = server.address();
+
+    if (!address || isString(address)) throw new Error("Missing loopback port");
+
+    try {
+      const child = spawn(process.execPath, [cliDist, "mcp", "--provider", "e2b"], {
+        env: {
+          ...process.env,
+          E2B_API_KEY: "test-e2b-key",
+          E2B_API_URL: `http://127.0.0.1:${address.port}`,
+        },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+
+      const exitCode = new Promise<number | null>((resolveExit) => {
+        child.once("exit", (code) => resolveExit(code));
+      });
+
+      await postReceived;
+      child.kill("SIGTERM");
+
+      expect(await exitCode).toBe(130);
+      expect(requests).toContain("POST /v2/sandboxes");
+      expect(requests).toContain("DELETE /sandboxes/sbx_late_cleanup");
+    } finally {
+      await new Promise<void>((resolveClose) => {
+        server.close(() => resolveClose());
+      });
+    }
   });
 });

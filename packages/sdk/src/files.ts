@@ -1091,6 +1091,44 @@ export function makeFiles(
   const maxRpcBufferBytes = 64 * 1024 * 1024;
 
   /** Read and validate an entire source directory tree into memory (bounded to 64 MiB) before mutating any destination. */
+  async function readBoundedRpc(
+    path: string,
+    label: string,
+    opLabel: string,
+    knownSize: number | undefined,
+    limit = maxRpcBufferBytes,
+  ): Promise<Uint8Array> {
+    if (knownSize !== undefined && knownSize > limit) {
+      throw new SandboxError(
+        `${opLabel} exceeds the 64 MiB RPC fallback limit at ${label}. Use a provider with shell file operations or split the transfer.`,
+        { code: "unsupported" },
+      );
+    }
+
+    const readRange = fs.readRange;
+
+    if (!readRange) {
+      throw new SandboxError(
+        `${opLabel} on an RPC-only provider requires bounded range reads (files.readRange) to enforce the 64 MiB limit at ${label}.`,
+        { code: "unsupported" },
+      );
+    }
+
+    const bytes = await readRange(id, path, { offset: 0, length: limit + 1 });
+
+    if (bytes.length > limit) {
+      throw new SandboxError(
+        `${opLabel} exceeds the 64 MiB RPC fallback limit at ${label}. Use a provider with shell file operations or split the transfer.`,
+        { code: "unsupported" },
+      );
+    }
+
+    return bytes;
+  }
+
+  /**
+   * Stage an RPC directory tree in memory before mutating destination, enforcing the 64 MiB bound.
+   */
   async function stageTreeRpc(src: string, dest: string): Promise<StagedTreeEntry[]> {
     const staged: StagedTreeEntry[] = [];
     let totalBytes = 0;
@@ -1106,25 +1144,15 @@ export function makeFiles(
           staged.push({ kind: "dir", dest: nextDest, mode: entry.mode });
           await collect(entry.path, nextDest);
         } else {
-          if (entry.size > maxRpcBufferBytes || totalBytes + entry.size > maxRpcBufferBytes) {
-            throw new SandboxError(
-              `Directory operation exceeds the 64 MiB RPC fallback limit at ${entry.path}. Use a provider with shell file operations or split the directory.`,
-              { code: "unsupported" },
-            );
-          }
-
           const remaining = maxRpcBufferBytes - totalBytes;
 
-          const bytes = fs.readRange
-            ? await fs.readRange(id, entry.path, { offset: 0, length: remaining + 1 })
-            : await fs.read(id, entry.path);
-
-          if (bytes.length > remaining) {
-            throw new SandboxError(
-              `Directory operation exceeds the 64 MiB RPC fallback limit at ${entry.path}. Use a provider with shell file operations or split the directory.`,
-              { code: "unsupported" },
-            );
-          }
+          const bytes = await readBoundedRpc(
+            entry.path,
+            entry.path,
+            "Directory operation",
+            entry.size,
+            remaining,
+          );
 
           totalBytes += bytes.length;
           staged.push({ kind: "file", dest: nextDest, bytes, mode: entry.mode });
@@ -1138,7 +1166,8 @@ export function makeFiles(
   }
 
   /**
-   * Write a single file on the RPC fallback without exposing private source bytes at default permissions
+   * Write a single file on the RPC fallback without exposing private source bytes at default permissions,
+   * widening an existing private target before replacing its contents, failing on read-only modes (e.g. 0400),
    * or leaving overwritten destination bytes corrupted on error.
    */
   async function writeFileRpc(
@@ -1149,13 +1178,23 @@ export function makeFiles(
     srcMode: number | undefined,
     destStat: FileInfo | undefined,
   ) {
-    const backup = destStat ? await fs.read(id, dest) : undefined;
+    const backup = destStat
+      ? await readBoundedRpc(dest, targetLabel, opLabel, destStat.size)
+      : undefined;
+
     const writeOptions = srcMode !== undefined ? { mode: srcMode } : undefined;
     let mutated = false;
 
     const rollback = async () => {
       if (destStat && backup !== undefined) {
         const restoreOpts = destStat.mode !== undefined ? { mode: destStat.mode } : undefined;
+
+        if (!fs.writeSupportsMode && (destStat.mode !== undefined || srcMode !== undefined)) {
+          const restorePreMode = ((destStat.mode ?? 0o600) & (srcMode ?? 0o600) & 0o777) | 0o200;
+
+          await applyMode([dest], restorePreMode);
+        }
+
         await fs.write(id, dest, backup, restoreOpts);
 
         if (destStat.mode !== undefined && !fs.writeSupportsMode)
@@ -1169,15 +1208,19 @@ export function makeFiles(
       if (!fs.writeCreatesParents) await fs.mkdir(id, posix.dirname(dest));
 
       if (srcMode !== undefined && !fs.writeSupportsMode) {
-        // Lock permissions on an empty placeholder (or existing target) BEFORE writing private bytes
-        // so a failed chmod never leaves private source contents readable under broader permissions.
+        // Use a writable mode that never widens an existing private target (e.g. 0600 -> 0644)
+        // and never exposes new private bytes (e.g. 0644 -> 0600 or 0400) before overwrite finishes.
+        const preMode = destStat
+          ? ((destStat.mode ?? 0o600) & srcMode & 0o777) | 0o200
+          : (srcMode & 0o777) | 0o200;
+
         if (!destStat) {
           mutated = true;
           await fs.write(id, dest, new Uint8Array(0));
         }
 
         mutated = true;
-        await applyMode([dest], srcMode);
+        await applyMode([dest], preMode);
         await fs.write(id, dest, bytes, writeOptions);
         await applyMode([dest], srcMode);
       } else {
@@ -1209,24 +1252,38 @@ export function makeFiles(
     rootMode: number | undefined,
     entries: readonly StagedTreeEntry[],
   ) {
-    // Create directories writable first, populate all files, then apply directory modes bottom-up
-    // so read-only source directories (e.g. 0555) copy cleanly.
+    // Lock private directories writable right after mkdir, write each file via a mode-locked
+    // empty placeholder on !writeSupportsMode providers, then apply exact directory modes bottom-up
+    // so read-only source directories (e.g. 0555/0500) and files (e.g. 0400) copy safely.
     const dirModes: { path: string; mode: number }[] = [];
     await fs.mkdir(id, dest);
 
-    if (rootMode !== undefined) dirModes.push({ path: dest, mode: rootMode });
+    if (rootMode !== undefined) {
+      await applyMode([dest], (rootMode & 0o777) | 0o700);
+      dirModes.push({ path: dest, mode: rootMode });
+    }
 
     for (const item of entries) {
       if (item.kind === "dir") {
         await fs.mkdir(id, item.dest);
 
-        if (item.mode !== undefined) dirModes.push({ path: item.dest, mode: item.mode });
+        if (item.mode !== undefined) {
+          await applyMode([item.dest], (item.mode & 0o777) | 0o700);
+          dirModes.push({ path: item.dest, mode: item.mode });
+        }
       } else {
         const writeOptions = item.mode !== undefined ? { mode: item.mode } : undefined;
-        await fs.write(id, item.dest, item.bytes ?? new Uint8Array(0), writeOptions);
+        const payload = item.bytes ?? new Uint8Array(0);
 
-        if (item.mode !== undefined && !fs.writeSupportsMode)
+        if (item.mode !== undefined && !fs.writeSupportsMode) {
+          const preMode = (item.mode & 0o777) | 0o200;
+          await fs.write(id, item.dest, new Uint8Array(0));
+          await applyMode([item.dest], preMode);
+          await fs.write(id, item.dest, payload, writeOptions);
           await applyMode([item.dest], item.mode);
+        } else {
+          await fs.write(id, item.dest, payload, writeOptions);
+        }
       }
     }
 
@@ -1673,6 +1730,23 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
 
             if (!fs.writeCreatesParents) await fs.mkdir(id, parent);
 
+            if (mode !== undefined && !fs.writeSupportsMode) {
+              // Lock permissions before writing appended bytes so private data is never exposed at
+              // default permissions and read-only target modes (e.g. 0400) stay owner-writable.
+              const preMode = existing
+                ? ((existing.mode ?? 0o600) & mode & 0o777) | 0o200
+                : (mode & 0o777) | 0o200;
+
+              if (!existing) await fs.write(id, dest, new Uint8Array(0));
+
+              try {
+                await applyMode([dest], preMode);
+              } catch (error) {
+                if (!existing) await fs.remove(id, dest, { recursive: false }).catch(() => {});
+                throw error;
+              }
+            }
+
             try {
               await fs.write(id, dest, combined, options);
             } catch (error) {
@@ -1803,7 +1877,7 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
             return;
           }
 
-          const bytes = await fs.read(id, src);
+          const bytes = await readBoundedRpc(src, source, "File copy", srcStat.size);
           await writeFileRpc(dest, target, "File copy", bytes, srcStat.mode, destStat);
         }),
       ),
@@ -1903,7 +1977,7 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
             const staged = await stageTreeRpc(src, dest);
             await replaceDirTreeRpc(dest, target, "File move", srcStat.mode, staged, destStat);
           } else {
-            const bytes = await fs.read(id, src);
+            const bytes = await readBoundedRpc(src, source, "File move", srcStat.size);
             await writeFileRpc(dest, target, "File move", bytes, srcStat.mode, destStat);
           }
 

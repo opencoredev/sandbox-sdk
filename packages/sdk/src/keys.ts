@@ -1,3 +1,4 @@
+import { SandboxError } from "./errors.js";
 import type { Provider } from "./provider.js";
 import type { CreateOptions } from "./types.js";
 
@@ -39,6 +40,73 @@ export function forgetSandbox(provider: Provider, id: string) {
   for (const [key, value] of keys) if (value === id) keys.delete(key);
 }
 
+/** Waits for a read-only lookup or queue slot, or rejects `aborted` as soon as `signal` fires. */
+export async function untilAborted<T>(
+  work: Promise<T>,
+  signal: AbortSignal | undefined,
+  message = "Creation aborted. The signal was cancelled during the key lookup. Retry with a fresh signal.",
+): Promise<T> {
+  if (!signal) return work;
+  let abort = () => {};
+
+  const cancellation = new Promise<never>((_, reject) => {
+    abort = () => {
+      void work.catch(() => {});
+      reject(new SandboxError(message, { code: "aborted" }));
+    };
+
+    signal.addEventListener("abort", abort, { once: true });
+
+    if (signal.aborted) abort();
+  });
+
+  try {
+    return await Promise.race([work, cancellation]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
+}
+
+declare global {
+  var __sandboxSdkPendingCleanups: Set<Promise<unknown>> | undefined;
+}
+
+function pendingCleanups(): Set<Promise<unknown>> {
+  let set = globalThis.__sandboxSdkPendingCleanups;
+
+  if (!set) {
+    set = new Set<Promise<unknown>>();
+    globalThis.__sandboxSdkPendingCleanups = set;
+  }
+
+  return set;
+}
+
+export function trackCleanup(work: Promise<unknown>) {
+  const set = pendingCleanups();
+  const settled = work.catch(() => {}).finally(() => set.delete(settled));
+  set.add(settled);
+}
+
+export async function waitPendingCleanups(timeoutMs = 10_000) {
+  const set = pendingCleanups();
+
+  if (set.size === 0) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  try {
+    await Promise.race([
+      Promise.allSettled(set),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 // Serializes same-key callers in this JS realm, including locator read/create/write and the
 // locator delete on destroy. Cross-host exactness requires the provider's unique native key
 // (see provider keyMode) or the locator's lock, taken here exactly when creation needs it.
@@ -47,9 +115,15 @@ const queues = new WeakMap<Provider, Map<string, Promise<unknown>>>();
 export async function withKeyLock<T>(
   provider: Provider,
   key: string,
-  options: Pick<CreateOptions, "keyMode" | "locator">,
+  options: Pick<CreateOptions, "keyMode" | "locator" | "signal">,
   action: () => Promise<T>,
 ): Promise<T> {
+  if (options.signal?.aborted)
+    throw new SandboxError(
+      "Creation aborted. Signal was already aborted. Retry with a fresh signal.",
+      { code: "aborted" },
+    );
+
   let queue = queues.get(provider);
 
   if (!queue) {
@@ -58,23 +132,34 @@ export async function withKeyLock<T>(
   }
 
   const previous = queue.get(key) ?? Promise.resolve();
-  const locator = options.locator;
+  let releaseSlot!: () => void;
 
-  // The previous call's failure belongs to its own caller; this one only waits its turn.
-  const task = previous
-    .catch(() => {})
-    .then(() =>
-      options.keyMode === "exact" && provider.keyMode === "best-effort" && locator?.withLock
-        ? locator.withLock(key, action)
-        : action(),
-    );
+  const myTurnDone = new Promise<void>((resolve) => {
+    releaseSlot = resolve;
+  });
 
-  queue.set(key, task);
+  // Chain after `previous` so an aborted waiter never lets a later caller bypass an active holder.
+  const tail = previous.catch(() => {}).then(() => myTurnDone);
+  queue.set(key, tail);
 
   try {
-    return await task;
+    await untilAborted(
+      previous.catch(() => {}),
+      options.signal,
+      "Creation aborted while waiting for another keyed sandbox call. Retry with a fresh signal.",
+    );
+
+    const locator = options.locator;
+
+    return await (options.keyMode === "exact" &&
+    provider.keyMode === "best-effort" &&
+    locator?.withLock
+      ? locator.withLock(key, action)
+      : action());
   } finally {
-    if (queue.get(key) === task) queue.delete(key);
+    releaseSlot();
+
+    if (queue.get(key) === tail) queue.delete(key);
   }
 }
 

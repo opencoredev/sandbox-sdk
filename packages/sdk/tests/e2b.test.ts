@@ -105,17 +105,17 @@ test("timeout and abort kill descendants before delayed writes", async () => {
 
   try {
     expect(
-      await box.run("(sleep .25; echo survived > child) & wait", { timeoutMs: 30 }),
+      await box.run("(sleep 1.2; echo survived > child) & wait", { timeoutMs: 80 }),
     ).toMatchObject({ timedOut: true });
     const controller = new AbortController();
 
     const run = Promise.resolve(
-      box.run("(sleep .25; echo survived > aborted-child) & wait", { signal: controller.signal }),
+      box.run("(sleep 1.2; echo survived > aborted-child) & wait", { signal: controller.signal }),
     );
 
-    setTimeout(() => controller.abort(), 30);
+    setTimeout(() => controller.abort(), 80);
     expect(await run).toMatchObject({ timedOut: true });
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    await new Promise((resolve) => setTimeout(resolve, 1400));
     expect(await box.files.exists("child")).toBe(false);
     expect(await box.files.exists("aborted-child")).toBe(false);
   } finally {

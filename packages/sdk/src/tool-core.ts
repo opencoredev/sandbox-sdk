@@ -280,7 +280,7 @@ function expectObject(value: JsonValue, allowedKeys: readonly string[]): JsonObj
   if (!isJsonObject(value)) rejectInvalid("Input must be an object");
 
   for (const key of Object.keys(value)) {
-    if (!allowedKeys.includes(key)) rejectInvalid(`Unknown field "${key}"`);
+    if (!allowedKeys.includes(key)) rejectInvalid("Unknown parameter provided");
   }
 
   return value;
@@ -1126,7 +1126,7 @@ export function createToolRuntime(
           if (error instanceof ToolInputValidationError)
             return result(
               false,
-              "Invalid tool input. Parameters do not match the tool schema. Check the required fields and types, then retry.",
+              `Invalid tool input: ${error.message}. Check the required fields and types, then retry.`,
             );
 
           return result(

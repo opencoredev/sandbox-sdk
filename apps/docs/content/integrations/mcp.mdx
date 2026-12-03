@@ -39,7 +39,11 @@ await using box = await createSandbox(local(), {
 const server = createSandboxMcpServer(box, {
   root: "/workspace/app",
   allow: ["run", "read_file", "write_file", "edit_file", "search", "list_files"],
-  beforeRun: (command) => !command.includes("rm -rf /"),
+  // Audit hook only (not a security boundary).
+  beforeRun: (command) => {
+    console.error(`[mcp] run: ${command}`);
+    return true;
+  },
 });
 
 await serveMcpStdio(server);

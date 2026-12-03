@@ -2359,4 +2359,134 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     expect(logCalls).toBeGreaterThan(0);
     expect(logCalls).toBeLessThanOrEqual(16);
   });
+
+  test("rejects malformed UTF-8 frames without executing, echoes top-level id on oversized frames, names schema fields safely, and blocks delayed native startProcess after stop()", async () => {
+    // 1. Raw 0xFF byte inside write_file frame returns -32700 without executing write_file and resumes on next newline.
+    await using box = await createSandbox(memory());
+    const server = createSandboxMcpServer(box);
+    await initServer(server);
+
+    const out: JsonObject[] = [];
+    const encoder = new TextEncoder();
+
+    const badFrame = Buffer.concat([
+      encoder.encode(
+        '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"write_file","arguments":{"path":"bad.txt","content":"a',
+      ),
+      Buffer.from([0xff]),
+      encoder.encode('b"}}}\n'),
+    ]);
+
+    const goodFrame = encoder.encode(
+      `${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" })}\n`,
+    );
+
+    const oversizedWithId = encoder.encode(
+      `{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"run","arguments":{"command":"${"x".repeat(400)}"}}}\n`,
+    );
+
+    const oversizedNestedId = encoder.encode(
+      `{"jsonrpc":"2.0","method":"tools/call","params":{"id":99,"pad":"${"x".repeat(400)}"}}\n`,
+    );
+
+    async function* rawFrames() {
+      yield badFrame;
+      yield goodFrame;
+      yield oversizedWithId;
+      yield oversizedNestedId;
+    }
+
+    await serveMcpStdio(server, {
+      input: rawFrames(),
+      maxMessageBytes: 256,
+      write: (line) => {
+        out.push(expectObject(JSON.parse(line)));
+      },
+    });
+
+    expect(await box.files.exists("bad.txt")).toBe(false);
+    expect(out[0]).toMatchObject({ id: null, error: { code: -32700 } });
+    expect(out[1]).toMatchObject({ id: 2, result: {} });
+    expect(out[2]).toMatchObject({ id: 42, error: { code: -32600 } });
+    expect(out[3]).toMatchObject({ id: null, error: { code: -32600 } });
+
+    // 2. Schema validation errors name the schema field but never echo unknown caller keys.
+    const missingNameResp = await server.handle({
+      jsonrpc: "2.0",
+      id: 10,
+      method: "tools/call",
+      params: { name: "start_process", arguments: { command: "sleep 1" } },
+    });
+
+    const missingText = String(
+      expectObjectArray(expectObject(expectObject(missingNameResp).result).content)[0]?.text,
+    );
+
+    expect(missingText).toContain('"name"');
+
+    const unknownKeyResp = await server.handle({
+      jsonrpc: "2.0",
+      id: 11,
+      method: "tools/call",
+      params: {
+        name: "run",
+        arguments: { command: "echo hi", SECRET_CALLER_KEY_DO_NOT_ECHO: "val" },
+      },
+    });
+
+    const unknownText = String(
+      expectObjectArray(expectObject(expectObject(unknownKeyResp).result).content)[0]?.text,
+    );
+
+    expect(unknownText).toContain("Unknown parameter provided");
+    expect(unknownText).not.toContain("SECRET_CALLER_KEY_DO_NOT_ECHO");
+
+    // 3. Held native startProcess racing stop({ graceMs: 0 }): stop throws outcome_unknown instead of falsely
+    // writing exit 143, and when startProcess later resolves, the hook is stopped and start() rejects aborted.
+    const base = memory();
+    let releaseStart!: () => void;
+
+    const startGate = new Promise<void>((resolveGate) => {
+      releaseStart = resolveGate;
+    });
+
+    let hookStopped = false;
+    let startInvoked!: () => void;
+
+    const startEntered = new Promise<void>((resolveEntered) => {
+      startInvoked = resolveEntered;
+    });
+
+    const delayedNative: Provider = {
+      ...base,
+      processMode: "stream",
+      startProcess: async () => {
+        startInvoked();
+        await startGate;
+
+        return {
+          pid: 5555,
+          wait: () => new Promise(() => {}),
+          stop: async () => {
+            hookStopped = true;
+          },
+        };
+      },
+    };
+
+    await using raceBox = await createSandbox(delayedNative);
+    const pendingStart = raceBox.start("sleep 60", { name: "delayed-svc" });
+    await startEntered;
+
+    await expect(raceBox.process("delayed-svc").stop({ graceMs: 0 })).rejects.toMatchObject({
+      code: "outcome_unknown",
+    });
+
+    releaseStart();
+    await expect(pendingStart).rejects.toMatchObject({ code: "aborted" });
+    expect(hookStopped).toBe(true);
+    const infoAfter = (await raceBox.processes()).find((entry) => entry.name === "delayed-svc");
+    expect(infoAfter?.status).toBe("failed");
+    expect(infoAfter?.exitCode).toBe(143);
+  });
 });

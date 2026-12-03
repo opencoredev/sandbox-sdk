@@ -382,7 +382,7 @@ describe("files.append, files.copy, files.move, files.chmod", () => {
     expect(await box.files.read("dst/old.txt")).toBe("keep-me");
     expect(await box.files.read("src/new.txt")).toBe("fresh");
 
-    // #2: Retryable chmod failure after RPC append throws non-retryable outcome_unknown so withRetry never appends twice.
+    // #2: Pre-write chmod failure never writes private bytes; post-write chmod failure after RPC append throws non-retryable outcome_unknown so withRetry never appends twice.
     const base2 = memory();
     let chmodCalls = 0;
 
@@ -394,7 +394,11 @@ describe("files.append, files.copy, files.move, files.chmod", () => {
         chmod: async (id, path, mode) => {
           chmodCalls++;
 
-          if (chmodCalls === 1) throw new SandboxError("transient chmod", { code: "unavailable" });
+          if (chmodCalls === 1)
+            throw new SandboxError("transient pre-chmod", { code: "unavailable" });
+
+          if (chmodCalls === 3)
+            throw new SandboxError("transient post-chmod", { code: "unavailable" });
 
           return base2.files.chmod?.(id, path, mode);
         },
@@ -403,6 +407,13 @@ describe("files.append, files.copy, files.move, files.chmod", () => {
 
     await using box2 = await createSandbox(flakyChmod);
 
+    // Pre-write chmod failure removes the empty placeholder without exposing private bytes.
+    await expect(box2.files.append("never.log", "SECRET", { mode: 0o600 })).rejects.toMatchObject({
+      code: "unavailable",
+    });
+    expect(await box2.files.exists("never.log")).toBe(false);
+
+    // Post-write chmod failure (call #2 pre-locks 0600, write commits "A", call #3 post-chmod fails) throws non-retryable outcome_unknown.
     await expect(
       withRetry(() => box2.files.append("once.log", "A", { mode: 0o600 }), {
         attempts: 3,
@@ -797,5 +808,169 @@ describe("files.append, files.copy, files.move, files.chmod", () => {
       code: "unavailable",
     });
     expect(await box2.files.read("existing-dst.txt")).toBe("original");
+  });
+
+  test("RPC helpers handle 0400 read-only files, never widen 0600 targets before overwrite, lock dir/append pre-write modes, and enforce 64 MiB single-file cap", async () => {
+    // 1. 0400 read-only copy/overwrite/rollback on !writeSupportsMode where writing to a read-only file throws EACCES.
+    const base = memory();
+    const trace: { op: string; path: string; mode?: number; len?: number }[] = [];
+    let failNextDataWrite = false;
+
+    const strictModes: Provider = {
+      ...base,
+      files: {
+        ...base.files,
+        writeSupportsMode: false,
+        write: async (id, path, data) => {
+          const cur = await base.files.stat(id, path).catch(() => undefined);
+
+          if (cur?.mode !== undefined && (cur.mode & 0o200) === 0)
+            throw new SandboxError(`EACCES writing read-only file ${path}`, { code: "auth" });
+
+          const effectiveMode = cur?.mode ?? 0o644;
+          trace.push({ op: "write", path, mode: effectiveMode, len: data.length });
+
+          if (failNextDataWrite && data.length > 0 && path === "/workspace/existing-ro.txt") {
+            failNextDataWrite = false;
+            throw new SandboxError("transient write failure", { code: "unavailable" });
+          }
+
+          // Preserve existing mode (ignore opts.mode since writeSupportsMode is false).
+          await base.files.write(id, path, data);
+
+          if (cur?.mode !== undefined) await base.files.chmod?.(id, path, cur.mode);
+          else await base.files.chmod?.(id, path, 0o644);
+        },
+        chmod: async (id, path, mode) => {
+          trace.push({ op: "chmod", path, mode });
+          await base.files.chmod?.(id, path, mode);
+        },
+      },
+    };
+
+    await using box = await createSandbox(strictModes);
+    await box.files.write("ro-src.txt", "ro-secret");
+    await box.files.chmod("ro-src.txt", 0o400);
+
+    // Copy 0400 to fresh file succeeds and ends at 0400 without exposing bytes at 0644.
+    trace.length = 0;
+    await box.files.copy("ro-src.txt", "ro-fresh.txt");
+    expect(await box.files.read("ro-fresh.txt")).toBe("ro-secret");
+    expect((await box.files.stat("ro-fresh.txt")).mode).toBe(0o400);
+    expect(
+      trace.some(
+        (ev) =>
+          ev.op === "write" &&
+          ev.path === "/workspace/ro-fresh.txt" &&
+          (ev.len ?? 0) > 0 &&
+          ((ev.mode ?? 0) & 0o077) !== 0,
+      ),
+    ).toBe(false);
+
+    // Copy 0400 over existing 0644 file with injected write failure rolls back cleanly to 0644 + original bytes.
+    await box.files.write("existing-ro.txt", "orig-public");
+    failNextDataWrite = true;
+
+    await expect(box.files.copy("ro-src.txt", "existing-ro.txt")).rejects.toMatchObject({
+      code: "unavailable",
+    });
+    expect(await box.files.read("existing-ro.txt")).toBe("orig-public");
+    expect((await box.files.stat("existing-ro.txt")).mode).toBe(0o644);
+
+    // Overwriting an existing 0600 file with a 0644 source NEVER widens to 0644 while old private bytes remain.
+    await box.files.write("priv-target.txt", "old-private-data");
+    await box.files.chmod("priv-target.txt", 0o600);
+    await box.files.write("pub-src.txt", "new-public-data");
+    trace.length = 0;
+
+    await box.files.copy("pub-src.txt", "priv-target.txt");
+    const privOps = trace.filter((ev) => ev.path === "/workspace/priv-target.txt");
+    const firstWriteIdx = privOps.findIndex((ev) => ev.op === "write");
+    const widenIdx = privOps.findIndex((ev) => ev.op === "chmod" && ((ev.mode ?? 0) & 0o077) !== 0);
+    expect(firstWriteIdx).toBeGreaterThanOrEqual(0);
+    expect(widenIdx).toBeGreaterThan(firstWriteIdx);
+    expect(await box.files.read("priv-target.txt")).toBe("new-public-data");
+    expect((await box.files.stat("priv-target.txt")).mode).toBe(0o644);
+
+    // Recursive copy of a 0700 dir + 0600 file locks both dir and file before writing private bytes.
+    await box.files.write("privdir/key.pem", "private-key-bytes");
+    await box.files.chmod("privdir", 0o700);
+    await box.files.chmod("privdir/key.pem", 0o600);
+    trace.length = 0;
+
+    await box.files.copy("privdir", "privdir-copy", { recursive: true });
+    expect(
+      trace.some(
+        (ev) =>
+          ev.op === "write" &&
+          ev.path === "/workspace/privdir-copy/key.pem" &&
+          (ev.len ?? 0) > 0 &&
+          ((ev.mode ?? 0) & 0o077) !== 0,
+      ),
+    ).toBe(false);
+    expect((await box.files.stat("privdir-copy")).mode).toBe(0o700);
+    expect((await box.files.stat("privdir-copy/key.pem")).mode).toBe(0o600);
+
+    // RPC new-file append with mode 0600 locks empty placeholder before writing private bytes.
+    trace.length = 0;
+    await box.files.append("priv-append.log", "secret-line\n", { mode: 0o600 });
+    expect(
+      trace.some(
+        (ev) =>
+          ev.op === "write" &&
+          ev.path === "/workspace/priv-append.log" &&
+          (ev.len ?? 0) > 0 &&
+          ((ev.mode ?? 0) & 0o077) !== 0,
+      ),
+    ).toBe(false);
+    expect((await box.files.stat("priv-append.log")).mode).toBe(0o600);
+
+    // 2. Single-file RPC copy/move enforce 64 MiB cap before reading and require bounded readRange.
+    let readCalled = false;
+
+    const hugeFileProvider: Provider = {
+      ...base,
+      files: {
+        ...base.files,
+        stat: async (id, path) => {
+          const st = await base.files.stat(id, path);
+
+          if (path === "/workspace/huge.bin") return { ...st, size: 64 * 1024 * 1024 + 1 };
+
+          return st;
+        },
+        read: async (id, path) => {
+          if (path === "/workspace/huge.bin") readCalled = true;
+
+          return base.files.read(id, path);
+        },
+      },
+    };
+
+    await using hugeBox = await createSandbox(hugeFileProvider);
+    await hugeBox.files.write("huge.bin", "x");
+
+    await expect(hugeBox.files.copy("huge.bin", "huge-copy.bin")).rejects.toMatchObject({
+      code: "unsupported",
+    });
+    await expect(hugeBox.files.move("huge.bin", "huge-move.bin")).rejects.toMatchObject({
+      code: "unsupported",
+    });
+    expect(readCalled).toBe(false);
+
+    // RPC provider without readRange refuses single-file copy instead of invoking unbounded fs.read.
+    const noRangeProvider: Provider = {
+      ...base,
+      files: {
+        ...base.files,
+        readRange: undefined,
+      },
+    };
+
+    await using noRangeBox = await createSandbox(noRangeProvider);
+    await noRangeBox.files.write("small.txt", "hi");
+    await expect(noRangeBox.files.copy("small.txt", "small2.txt")).rejects.toMatchObject({
+      code: "unsupported",
+    });
   });
 });

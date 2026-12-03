@@ -36,7 +36,8 @@ const TOML_DATETIME_RE =
 
 function isValidTomlDate(year: number, month: number, day: number): boolean {
   if (month < 1 || month > 12 || day < 1) return false;
-  const maxDays = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  const isLeap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const maxDays = [31, isLeap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1] ?? 0;
 
   return day <= maxDays;
 }
@@ -408,7 +409,7 @@ class MinimalTomlParser {
       this.pos++;
     }
 
-    const raw = this.input.slice(start, this.pos).trim();
+    const raw = this.input.slice(start, this.pos).replace(/^[ \t]+|[ \t]+$/g, "");
 
     if (raw === "true") return true;
 

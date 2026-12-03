@@ -1174,3 +1174,113 @@ test("chunkRedactor holds preceding redacted segments across adjacent-marker sec
     expect(streamed.join("")).not.toContain("TED][RED");
   }
 });
+
+test("keyed createSandbox aborts during locator.get, cached connect, key-lock wait, and cleans up after locator.set", async () => {
+  // 1. Hung locator.get aborts promptly.
+  const base1 = memory();
+  const ac1 = new AbortController();
+
+  const p1 = createSandbox(base1, {
+    key: "k-get",
+    signal: ac1.signal,
+    locator: {
+      get: () => new Promise(() => {}),
+      set: async () => {},
+    },
+  });
+
+  setTimeout(() => ac1.abort(), 20);
+  await expect(p1).rejects.toMatchObject({ code: "aborted" });
+
+  // 2. Hung cached provider.connect aborts promptly.
+  const base2 = memory();
+
+  const hungConnect: Provider = {
+    ...base2,
+    connect: () => new Promise(() => {}),
+  };
+
+  const ac2 = new AbortController();
+
+  const p2 = createSandbox(hungConnect, {
+    key: "k-conn",
+    signal: ac2.signal,
+    locator: {
+      get: async () => "sbx_cached",
+      set: async () => {},
+    },
+  });
+
+  setTimeout(() => ac2.abort(), 20);
+  await expect(p2).rejects.toMatchObject({ code: "aborted" });
+
+  // 3. Second caller waiting on same-key lock aborts promptly without waiting for holder.
+  const base3 = memory();
+  let releaseHolder!: () => void;
+
+  const holderGate = new Promise<void>((resolveGate) => {
+    releaseHolder = resolveGate;
+  });
+
+  const holderProvider: Provider = {
+    ...base3,
+    create: async (input) => {
+      await holderGate;
+
+      return base3.create(input);
+    },
+  };
+
+  const first = createSandbox(holderProvider, { key: "k-lock" });
+  await pause(15);
+  const ac3 = new AbortController();
+  const second = createSandbox(holderProvider, { key: "k-lock", signal: ac3.signal });
+  setTimeout(() => ac3.abort(), 20);
+  await expect(second).rejects.toMatchObject({ code: "aborted" });
+  releaseHolder();
+  const box3 = await first;
+  await box3.destroy();
+
+  // 4. Aborting during locator.set destroys the newly created sandbox and deletes the locator entry.
+  const base4 = memory();
+  const stored = new Map<string, string>();
+  let deletedKey: string | undefined;
+  let releaseSet!: () => void;
+
+  const setGate = new Promise<void>((resolveSet) => {
+    releaseSet = resolveSet;
+  });
+
+  let setStarted!: () => void;
+
+  const setEntered = new Promise<void>((resolveEntered) => {
+    setStarted = resolveEntered;
+  });
+
+  const ac4 = new AbortController();
+
+  const p4 = createSandbox(base4, {
+    key: "k-set",
+    signal: ac4.signal,
+    locator: {
+      get: async (key) => stored.get(key),
+      set: async (key, id) => {
+        stored.set(key, id);
+        setStarted();
+        await setGate;
+      },
+      delete: async (key) => {
+        deletedKey = key;
+        stored.delete(key);
+      },
+    },
+  });
+
+  await setEntered;
+  ac4.abort();
+  releaseSet();
+  await expect(p4).rejects.toMatchObject({ code: "aborted" });
+  expect(deletedKey).toBe("k-set");
+  expect(stored.size).toBe(0);
+  expect(await base4.list({})).toEqual([]);
+});
