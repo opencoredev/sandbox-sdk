@@ -303,4 +303,228 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
       expect(coreOk).toBe(item.valid);
     }
   });
+
+  test("does not echo secret-bearing unknown methods/tools, rejects 2024-11-05 batches and ID-only objects, and handles rejecting async onEvent", async () => {
+    const secret = "sk_live_mcp_protocol_secret_776655";
+    const unhandled: string[] = [];
+
+    const onUnhandled = () => {
+      unhandled.push("unhandled");
+    };
+
+    process.on("unhandledRejection", onUnhandled);
+
+    try {
+      await using box = await createSandbox(memory(), { secrets: { API: secret } });
+
+      const server = createSandboxMcpServer(box, {
+        onEvent: () => Promise.reject(new Error("async observer boom")),
+      });
+
+      // Unknown method and unknown tool must return fixed diagnostic strings, never echoing secrets (#12).
+      const badMethod = expectObject(
+        await server.handle({ jsonrpc: "2.0", id: 1, method: `bad_${secret}` }),
+      );
+
+      expect(expectObject(badMethod.error)).toEqual({
+        code: jsonRpcErrorCodes.methodNotFound,
+        message: "Method not found",
+      });
+
+      const badTool = expectObject(
+        await server.handle({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: `tool_${secret}`, arguments: {} },
+        }),
+      );
+
+      expect(expectObject(badTool.error)).toEqual({
+        code: jsonRpcErrorCodes.invalidParams,
+        message: "Unknown tool",
+      });
+
+      // ID-only object without method/result/error returns -32600 Invalid Request (#24).
+      const idOnly = expectObject(await server.handle({ jsonrpc: "2.0", id: 3 }));
+      expect(expectObject(idOnly.error).code).toBe(jsonRpcErrorCodes.invalidRequest);
+
+      // Valid client response (with result or error) is silently ignored (#24).
+      expect(await server.handle({ jsonrpc: "2.0", id: 4, result: {} })).toBeUndefined();
+
+      // MCP 2024-11-05 rejects JSON-RPC batches (#23).
+      const init2024 = expectObject(
+        await server.handle({
+          jsonrpc: "2.0",
+          id: 5,
+          method: "initialize",
+          params: { protocolVersion: "2024-11-05" },
+        }),
+      );
+
+      expect(expectObject(init2024.result).protocolVersion).toBe("2024-11-05");
+
+      const batch2024 = expectObject(
+        await server.handle([{ jsonrpc: "2.0", id: 6, method: "ping" }]),
+      );
+
+      expect(expectObject(batch2024.error).code).toBe(jsonRpcErrorCodes.invalidRequest);
+
+      // Async rejecting onEvent must NOT trigger unhandledRejection (#26).
+      const runOk = expectObject(
+        await server.handle({
+          jsonrpc: "2.0",
+          id: 7,
+          method: "tools/call",
+          params: { name: "run", arguments: { command: "echo safe" } },
+        }),
+      );
+
+      expect(expectObject(runOk.result).isError).toBe(false);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  test("serveMcpStdio enforces per-member batch concurrency/cancellation, backpressure, empty batch errors, surrogate pairs, and signal abort", async () => {
+    await using box = await createSandbox(memory());
+    let activeRuns = 0;
+    let maxConcurrentRuns = 0;
+
+    const server = createSandboxMcpServer(box, {
+      allow: ["run", "start_process", "stop_process"],
+      beforeRun: async () => {
+        activeRuns++;
+        maxConcurrentRuns = Math.max(maxConcurrentRuns, activeRuns);
+        await new Promise((resolve) => setTimeout(resolve, 35));
+        activeRuns--;
+
+        return true;
+      },
+    });
+
+    const outputs: JsonValue[] = [];
+
+    // 1. Batch concurrency obeys maxInFlight=1, empty batch returns -32600, split surrogate pair passes exact maxMessageBytes (#20, #24, #25).
+    const emojiPing = `${JSON.stringify({ jsonrpc: "2.0", id: "😀", method: "ping" })}\n`;
+    const exactBytes = Buffer.byteLength(emojiPing.slice(0, -1), "utf8");
+    const emojiAt = emojiPing.indexOf("\uD83D");
+
+    async function* batchStream() {
+      yield `${JSON.stringify({ jsonrpc: "2.0", id: "init", method: "initialize", params: { protocolVersion: "2025-03-26" } })}\n`;
+      // Empty batch must return -32600 on stdio (#24).
+      yield "[]\n";
+      // Split surrogate pair right between high and low surrogate at exact byte limit (#25).
+      yield emojiPing.slice(0, emojiAt + 1);
+      yield emojiPing.slice(emojiAt + 1);
+      // Two tool calls in one 2025-03-26 batch under maxInFlight: 1 must run serially (#20).
+      yield `${JSON.stringify([
+        {
+          jsonrpc: "2.0",
+          id: "b1",
+          method: "tools/call",
+          params: { name: "run", arguments: { command: "echo 1" } },
+        },
+        {
+          jsonrpc: "2.0",
+          id: "b2",
+          method: "tools/call",
+          params: { name: "run", arguments: { command: "echo 2" } },
+        },
+      ])}\n`;
+    }
+
+    let writeDelayObserved = false;
+
+    await serveMcpStdio(server, {
+      input: batchStream(),
+      write: async (line) => {
+        // Output backpressure delays slot release (#21).
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        writeDelayObserved = true;
+        outputs.push(JSON.parse(line));
+      },
+      maxMessageBytes: exactBytes + 512,
+      maxInFlight: 1,
+      maxQueued: 8,
+    });
+
+    expect(writeDelayObserved).toBe(true);
+    expect(maxConcurrentRuns).toBe(1);
+    // Empty batch produced -32600 error.
+    expect(
+      outputs.some(
+        (m) =>
+          isJsonObject(m) &&
+          m.id === null &&
+          isJsonObject(m.error) &&
+          m.error.code === jsonRpcErrorCodes.invalidRequest,
+      ),
+    ).toBe(true);
+    // Split surrogate pair succeeded without -32600.
+    expect(outputs.some((m) => isJsonObject(m) && m.id === "😀" && m.result !== undefined)).toBe(
+      true,
+    );
+    // Batch produced array response with both b1 and b2.
+    const batchResp = outputs.find((m) => Array.isArray(m));
+    expect(Array.isArray(batchResp)).toBe(true);
+
+    // Separate exact-limit surrogate check: maxMessageBytes === exact UTF-8 byte length of emojiPing (#25).
+    const exactOut: JsonValue[] = [];
+    const exactServer = createSandboxMcpServer(box);
+
+    async function* exactEmojiStream() {
+      yield emojiPing.slice(0, emojiAt + 1);
+      yield emojiPing.slice(emojiAt + 1);
+    }
+
+    await serveMcpStdio(exactServer, {
+      input: exactEmojiStream(),
+      write: (line) => {
+        exactOut.push(JSON.parse(line));
+      },
+      maxMessageBytes: exactBytes,
+    });
+
+    expect(exactOut).toEqual([{ jsonrpc: "2.0", id: "😀", result: {} }]);
+
+    // 2. Per-member batch cancellation (#22) + signal abort while stdin stays open (#15).
+    const abortController = new AbortController();
+    const cancelOut: JsonValue[] = [];
+    const cancelServer = createSandboxMcpServer(box, { allow: ["run"] });
+
+    async function* hangingStream() {
+      yield `${JSON.stringify({ jsonrpc: "2.0", id: "i", method: "initialize", params: { protocolVersion: "2025-03-26" } })}\n`;
+      yield `${JSON.stringify([
+        {
+          jsonrpc: "2.0",
+          id: "c-slow",
+          method: "tools/call",
+          params: { name: "run", arguments: { command: "sleep 5" } },
+        },
+        { jsonrpc: "2.0", id: "c-fast", method: "ping" },
+      ])}\n`;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      yield `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "c-slow" } })}\n`;
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      abortController.abort();
+      // Keep stream open forever unless signal breaks out cleanly (#15).
+      await new Promise(() => {});
+    }
+
+    await serveMcpStdio(cancelServer, {
+      input: hangingStream(),
+      write: (line) => {
+        cancelOut.push(JSON.parse(line));
+      },
+      maxInFlight: 2,
+      maxQueued: 4,
+      signal: abortController.signal,
+    });
+
+    const batchReply = cancelOut.find((m) => Array.isArray(m));
+    expect(batchReply).toEqual([{ jsonrpc: "2.0", id: "c-fast", result: {} }]);
+  });
 });

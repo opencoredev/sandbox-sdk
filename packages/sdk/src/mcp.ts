@@ -1,7 +1,7 @@
 import { invalid } from "./errors.js";
 import type { JsonObject, JsonValue } from "./shared/json.js";
 import { isJsonObject } from "./shared/json.js";
-import { isBoolean, isNumber, isObject, isString } from "./shared/narrow.js";
+import { isBoolean, isFunction, isNumber, isObject, isString } from "./shared/narrow.js";
 import {
   createToolRuntime,
   type SandboxToolsOptions,
@@ -17,7 +17,7 @@ import { version as sdkVersion } from "./version.js";
 
 export type { SandboxToolsOptions, ToolAnnotations, ToolEvent, ToolLimits, ToolName, ToolResult };
 
-/** Supported MCP protocol revisions, newest first. Batching is rejected on `2025-06-18`. */
+/** Supported MCP protocol revisions, newest first. Only `2025-03-26` supports JSON-RPC batching. */
 export const supportedProtocolVersions = ["2025-06-18", "2025-03-26", "2024-11-05"] as const;
 
 export type McpProtocolVersion = (typeof supportedProtocolVersions)[number];
@@ -50,7 +50,7 @@ export type McpResponse = JsonObject | JsonObject[];
 
 export interface SandboxMcpServer {
   /**
-   * Handle one parsed JSON-RPC 2.0 message (or batch on protocol versions prior to `2025-06-18`).
+   * Handle one parsed JSON-RPC 2.0 message (or a `2025-03-26` batch).
    * Returns `undefined` for notifications and client responses.
    */
   handle(message: JsonValue, context?: McpRequestContext): Promise<McpResponse | undefined>;
@@ -59,18 +59,25 @@ export interface SandboxMcpServer {
 export interface McpStdioOptions {
   /** Input stream, e.g. `process.stdin`. Defaults to `process.stdin`. */
   readonly input?: AsyncIterable<Uint8Array | string>;
-  /** Writes one newline-terminated JSON-RPC message. Defaults to `process.stdout.write`. */
-  readonly write?: (line: string) => void;
-  /** Largest accepted JSON-RPC line in bytes. Default: 1 MiB. */
+  /**
+   * Writes one newline-terminated JSON-RPC message.
+   * May return a Promise to apply output backpressure. Defaults to a drain-aware `process.stdout` writer.
+   */
+  readonly write?: (line: string) => boolean | void | Promise<boolean | void>;
+  /** Largest accepted JSON-RPC line in UTF-8 bytes. Default: 1 MiB. */
   readonly maxMessageBytes?: number;
-  /** Maximum concurrent requests in flight. Default: 16. */
+  /** Maximum concurrent requests in flight (counted per individual request, including batch members). Default: 16. */
   readonly maxInFlight?: number;
   /** Maximum queued requests before answering with `-32000` Server busy. Default: 256. */
   readonly maxQueued?: number;
+  /** Abort signal to stop reading stdio, cancel in-flight requests, and return promptly. */
+  readonly signal?: AbortSignal;
 }
 
 const defaultInstructions =
   "Sandbox SDK tools run inside an isolated sandbox. Secrets registered with the sandbox are redacted from output and errors. Tool root scopes file paths and cwd, while shell commands retain the sandbox's own privileges; rely on sandbox isolation and network policy as the security boundary.";
+
+const serverBatchPolicy = new WeakMap<SandboxMcpServer, () => boolean>();
 
 function isSupportedProtocolVersion(value: string): value is McpProtocolVersion {
   return supportedProtocolVersions.some((version) => version === value);
@@ -199,8 +206,8 @@ export function createSandboxMcpServer(
 
         const entry = byName.get(toolName);
 
-        if (!entry)
-          return { code: jsonRpcErrorCodes.invalidParams, message: `Unknown tool "${toolName}"` };
+        // Return a fixed diagnostic string so untrusted tool names never bypass handle redaction.
+        if (!entry) return { code: jsonRpcErrorCodes.invalidParams, message: "Unknown tool" };
 
         if (rawArgs !== undefined && !isJsonObject(rawArgs))
           return {
@@ -219,7 +226,8 @@ export function createSandboxMcpServer(
       }
 
       default:
-        return { code: jsonRpcErrorCodes.methodNotFound, message: `Method not found: ${method}` };
+        // Fixed diagnostic string avoids echoing potentially sensitive or unredacted method names.
+        return { code: jsonRpcErrorCodes.methodNotFound, message: "Method not found" };
     }
   }
 
@@ -233,8 +241,16 @@ export function createSandboxMcpServer(
     const id = message.id;
     const method = message.method;
 
-    // Client response to a server request (we emit none).
-    if (method === undefined && id !== undefined) return undefined;
+    // A client response to a server request must carry `result` or `error` without `method`.
+    if (method === undefined && id !== undefined) {
+      if ("result" in message || "error" in message) return undefined;
+
+      return jsonRpcError(
+        isRequestId(id) ? id : null,
+        jsonRpcErrorCodes.invalidRequest,
+        "Invalid Request",
+      );
+    }
 
     if (!isString(method))
       return jsonRpcError(
@@ -265,15 +281,15 @@ export function createSandboxMcpServer(
     }
   }
 
-  return {
+  const server: SandboxMcpServer = {
     async handle(message, context = {}) {
       if (Array.isArray(message)) {
-        // MCP 2025-06-18 removed JSON-RPC batching.
-        if (negotiatedVersion === "2025-06-18")
+        // Among the advertised revisions, only MCP 2025-03-26 supports JSON-RPC batching.
+        if (negotiatedVersion !== "2025-03-26")
           return jsonRpcError(
             null,
             jsonRpcErrorCodes.invalidRequest,
-            "JSON-RPC batching is not supported in MCP protocol version 2025-06-18",
+            `JSON-RPC batching is not supported in MCP protocol version ${negotiatedVersion}`,
           );
 
         if (message.length === 0)
@@ -289,6 +305,10 @@ export function createSandboxMcpServer(
       return handleSingle(message, context);
     },
   };
+
+  serverBatchPolicy.set(server, () => negotiatedVersion === "2025-03-26");
+
+  return server;
 }
 
 interface TrackedRequest {
@@ -299,34 +319,77 @@ interface TrackedRequest {
 
 interface QueuedWork {
   readonly item: TrackedRequest;
-  readonly settle: (response: McpResponse | undefined) => void;
+  readonly settle: (response: McpResponse | undefined) => Promise<void> | void;
+}
+
+async function writeStdoutWithBackpressure(line: string): Promise<void> {
+  if (process.stdout.destroyed || process.stdout.writableEnded) return;
+
+  if (!process.stdout.write(line)) {
+    await new Promise<void>((resolve) => {
+      const done = () => {
+        process.stdout.removeListener("drain", done);
+        process.stdout.removeListener("error", done);
+        process.stdout.removeListener("close", done);
+        resolve();
+      };
+
+      process.stdout.once("drain", done);
+      process.stdout.once("error", done);
+      process.stdout.once("close", done);
+    });
+  }
+}
+
+function isPausable(value: unknown): value is { pause(): void } {
+  return isObject(value) && "pause" in value && isFunction(value.pause);
+}
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
 }
 
 /**
  * Serve a {@link SandboxMcpServer} over newline-delimited JSON-RPC on stdio.
  * Enforces `maxMessageBytes` before buffering unbounded frames, handles
- * `notifications/cancelled` even when the queue is full, and bounds concurrency.
+ * `notifications/cancelled` even when the queue is full, counts concurrency and queue
+ * limits per individual request (including batch members), applies output backpressure,
+ * and stops promptly when `options.signal` aborts.
  */
 export async function serveMcpStdio(
   server: SandboxMcpServer,
   options: McpStdioOptions = {},
 ): Promise<void> {
   const input = options.input ?? process.stdin;
-  const write = options.write ?? ((line: string) => process.stdout.write(line));
+  const write = options.write ?? writeStdoutWithBackpressure;
   const maxBytes = positiveIntOption(options.maxMessageBytes, 1024 * 1024, 1, "maxMessageBytes");
   const maxInFlight = positiveIntOption(options.maxInFlight, 16, 1, "maxInFlight");
   const maxQueued = positiveIntOption(options.maxQueued, 256, 0, "maxQueued");
+  const signal = options.signal;
 
   const decoder = new TextDecoder();
   const controllers = new Map<string, AbortController>();
   const queue: QueuedWork[] = [];
   const inFlight = new Set<Promise<void>>();
+  const checkBatchAllowed = serverBatchPolicy.get(server);
 
   let buffered = "";
   let bufferedBytes = 0;
+  let pendingHighSurrogate = "";
   let discarding = false;
+  let writeChain: Promise<void> = Promise.resolve();
 
-  const send = (message: JsonValue) => write(`${JSON.stringify(message)}\n`);
+  const send = (message: JsonValue): Promise<void> => {
+    const serialized = `${JSON.stringify(message)}\n`;
+
+    const next = writeChain.then(async () => {
+      await Promise.resolve(write(serialized));
+    });
+
+    writeChain = next.catch(() => {});
+
+    return next;
+  };
 
   function isCancellation(message: JsonValue): boolean {
     return isJsonObject(message) && message.method === "notifications/cancelled";
@@ -353,11 +416,11 @@ export async function serveMcpStdio(
 
   async function execute(item: TrackedRequest): Promise<McpResponse | undefined> {
     try {
-      if (item.controller.signal.aborted) return undefined;
+      if (item.controller.signal.aborted || signal?.aborted) return undefined;
 
       const response = await server.handle(item.message, { signal: item.controller.signal });
 
-      return item.controller.signal.aborted ? undefined : response;
+      return item.controller.signal.aborted || signal?.aborted ? undefined : response;
     } finally {
       if (item.key !== undefined && controllers.get(item.key) === item.controller)
         controllers.delete(item.key);
@@ -370,6 +433,7 @@ export async function serveMcpStdio(
 
       if (!work) return;
 
+      // Hold the in-flight slot until both execution and backpressure-aware output finish.
       const task = execute(work.item)
         .then(
           (response) => work.settle(response),
@@ -384,6 +448,26 @@ export async function serveMcpStdio(
     }
   }
 
+  function enqueueSingle(message: JsonValue): void {
+    if (inFlight.size + queue.length >= maxInFlight + maxQueued) {
+      const id = isJsonObject(message) && isRequestId(message.id) ? message.id : null;
+      void send(jsonRpcError(id, jsonRpcErrorCodes.serverBusy, "Server busy"));
+
+      return;
+    }
+
+    const item = track(message);
+
+    queue.push({
+      item,
+      async settle(response) {
+        if (response !== undefined) await send(response);
+      },
+    });
+
+    pump();
+  }
+
   function dispatchLine(line: string): void {
     const trimmed = line.replace(/\r$/, "");
 
@@ -391,7 +475,7 @@ export async function serveMcpStdio(
     const parsed = parseJsonLine(trimmed);
 
     if (parsed === undefined) {
-      send(jsonRpcError(null, jsonRpcErrorCodes.parseError, "Parse error"));
+      void send(jsonRpcError(null, jsonRpcErrorCodes.parseError, "Parse error"));
 
       return;
     }
@@ -404,8 +488,16 @@ export async function serveMcpStdio(
     }
 
     if (Array.isArray(parsed)) {
-      // Handle single-item or batch cancellations inline before queuing.
-      const nonCancel = parsed.filter((entry) => {
+      // Empty batches and batches on revisions other than 2025-03-26 go straight to protocol rejection.
+      if (parsed.length === 0 || (checkBatchAllowed && !checkBatchAllowed())) {
+        enqueueSingle(parsed);
+
+        return;
+      }
+
+      // On 2025-03-26, apply cancellation notifications inline and schedule each member individually
+      // so maxInFlight, maxQueued, and per-member cancellation all apply accurately.
+      const members = parsed.filter((entry) => {
         if (isCancellation(entry)) {
           applyCancellation(entry);
 
@@ -415,26 +507,56 @@ export async function serveMcpStdio(
         return true;
       });
 
-      if (nonCancel.length === 0) return;
-    }
+      if (members.length === 0) return;
 
-    if (inFlight.size >= maxInFlight && queue.length >= maxQueued) {
-      const id = isJsonObject(parsed) && isRequestId(parsed.id) ? parsed.id : null;
-      send(jsonRpcError(id, jsonRpcErrorCodes.serverBusy, "Server busy"));
+      if (inFlight.size + queue.length + members.length > maxInFlight + maxQueued) {
+        const busyErrors = members.flatMap((entry) =>
+          isJsonObject(entry) && isString(entry.method) && entry.id === undefined
+            ? []
+            : [
+                jsonRpcError(
+                  isJsonObject(entry) && isRequestId(entry.id) ? entry.id : null,
+                  jsonRpcErrorCodes.serverBusy,
+                  "Server busy",
+                ),
+              ],
+        );
+
+        if (busyErrors.length > 0) void send(busyErrors);
+
+        return;
+      }
+
+      const collected: (JsonObject | undefined)[] = Array.from({ length: members.length });
+      let remaining = members.length;
+
+      for (let index = 0; index < members.length; index++) {
+        const entry = members[index];
+
+        if (entry === undefined) continue;
+        const item = track(entry);
+
+        queue.push({
+          item,
+          async settle(response) {
+            collected[index] = response && !Array.isArray(response) ? response : undefined;
+            remaining--;
+
+            if (remaining === 0) {
+              const out = collected.filter((value): value is JsonObject => value !== undefined);
+
+              if (out.length > 0) await send(out);
+            }
+          },
+        });
+      }
+
+      pump();
 
       return;
     }
 
-    const item = track(parsed);
-
-    queue.push({
-      item,
-      settle(response) {
-        if (response !== undefined) send(response);
-      },
-    });
-
-    pump();
+    enqueueSingle(parsed);
   }
 
   function consumeSegment(text: string): void {
@@ -460,7 +582,7 @@ export async function serveMcpStdio(
           discarding = true;
           buffered = "";
           bufferedBytes = 0;
-          send(
+          void send(
             jsonRpcError(
               null,
               jsonRpcErrorCodes.invalidRequest,
@@ -483,7 +605,7 @@ export async function serveMcpStdio(
       if (bufferedBytes + partBytes > maxBytes) {
         buffered = "";
         bufferedBytes = 0;
-        send(
+        void send(
           jsonRpcError(
             null,
             jsonRpcErrorCodes.invalidRequest,
@@ -501,18 +623,83 @@ export async function serveMcpStdio(
     }
   }
 
-  for await (const chunk of input) {
-    const text = isString(chunk) ? chunk : decoder.decode(chunk, { stream: true });
-    consumeSegment(text);
+  function feedText(chunk: string, flushSurrogate = false): void {
+    const combined = pendingHighSurrogate + chunk;
+    pendingHighSurrogate = "";
+
+    if (!combined) return;
+
+    if (!flushSurrogate && isHighSurrogate(combined.charCodeAt(combined.length - 1))) {
+      pendingHighSurrogate = combined.slice(-1);
+      const prefix = combined.slice(0, -1);
+
+      if (prefix) consumeSegment(prefix);
+
+      return;
+    }
+
+    consumeSegment(combined);
   }
 
-  const finalTail = decoder.decode();
+  const abortAll = () => {
+    for (const controller of controllers.values()) controller.abort();
+    queue.length = 0;
 
-  if (finalTail) consumeSegment(finalTail);
+    if (isPausable(input)) input.pause();
+  };
 
-  if (!discarding && buffered) dispatchLine(buffered);
+  if (signal?.aborted) {
+    abortAll();
 
-  while (inFlight.size > 0 || queue.length > 0) {
-    await Promise.all(inFlight);
+    return;
+  }
+
+  let onSignalAbort: (() => void) | undefined;
+
+  const abortSignal = signal
+    ? new Promise<"aborted">((resolve) => {
+        onSignalAbort = () => {
+          abortAll();
+          resolve("aborted");
+        };
+
+        signal.addEventListener("abort", onSignalAbort, { once: true });
+      })
+    : undefined;
+
+  const iterator = input[Symbol.asyncIterator]();
+
+  try {
+    while (true) {
+      const step = abortSignal
+        ? await Promise.race([iterator.next(), abortSignal])
+        : await iterator.next();
+
+      if (step === "aborted" || signal?.aborted) {
+        void iterator.return?.().catch(() => {});
+        break;
+      }
+
+      if (step.done) break;
+      const chunk = step.value;
+      const text = isString(chunk) ? chunk : decoder.decode(chunk, { stream: true });
+      feedText(text);
+    }
+  } finally {
+    if (signal && onSignalAbort) signal.removeEventListener("abort", onSignalAbort);
+
+    if (!signal?.aborted) {
+      const finalTail = decoder.decode();
+
+      if (finalTail || pendingHighSurrogate) feedText(finalTail, true);
+
+      if (!discarding && buffered) dispatchLine(buffered);
+    }
+
+    while (inFlight.size > 0 || queue.length > 0) {
+      await Promise.all(inFlight);
+    }
+
+    await writeChain;
   }
 }

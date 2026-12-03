@@ -929,21 +929,57 @@ export function createToolRuntime(
 
             case "start_process": {
               const p = parsed.input;
+              const cmd = await commandOf(p.command);
+              const cwd = await safePath(p.cwd);
+
+              if (signal?.aborted)
+                invalid(
+                  "Tool cancelled. The calling agent aborted execution. Retry only if still needed",
+                );
+
               let proc;
 
+              const onAbort = () => {
+                void box
+                  .process(p.name)
+                  .stop()
+                  .catch(() => {});
+              };
+
+              signal?.addEventListener("abort", onAbort, { once: true });
+
               try {
-                proc = await box.start(await commandOf(p.command), {
+                proc = await box.start(cmd, {
                   name: p.name,
-                  cwd: await safePath(p.cwd),
+                  cwd,
                   ready: p.port ? { port: p.port } : undefined,
                   readyTimeoutMs: timeoutMs,
                 });
               } catch (error) {
+                if (signal?.aborted) {
+                  await box
+                    .process(p.name)
+                    .stop()
+                    .catch(() => {});
+                  invalid(
+                    "Tool cancelled. The calling agent aborted execution. Retry only if still needed",
+                  );
+                }
+
                 if (!(error instanceof SandboxError && error.code === "timeout")) throw error;
 
                 return result(
                   false,
                   `name=${p.name} ready=false cursor=0\n${error.message}\nUse process_logs to inspect startup or stop_process to terminate it.`,
+                );
+              } finally {
+                signal?.removeEventListener("abort", onAbort);
+              }
+
+              if (signal?.aborted) {
+                await proc.stop().catch(() => {});
+                invalid(
+                  "Tool cancelled. The calling agent aborted execution. Retry only if still needed",
                 );
               }
 
