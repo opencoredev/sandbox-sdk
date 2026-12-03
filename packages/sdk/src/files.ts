@@ -469,6 +469,8 @@ try:
   try:
    fst=os.fstat(fd)
    if not stat.S_ISREG(fst.st_mode):sys.exit(5)
+   if mode is not None and ((stat.S_IMODE(fst.st_mode)&~mode)&0o777):
+    os.fchmod(fd,(stat.S_IMODE(fst.st_mode)&mode&0o777)|0o200)
    mutated=True
    v=memoryview(data)
    while v:v=v[os.write(fd,v):]

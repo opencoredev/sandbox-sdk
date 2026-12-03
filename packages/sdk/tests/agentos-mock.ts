@@ -6,6 +6,7 @@ import {
   lstatSync,
   openSync,
   promises as fs,
+  readdirSync,
   readSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -89,8 +90,10 @@ export class MockAgentOs {
 
         return {
           lstatSync: (path: string) => lstatSync(this.mapped(path)),
+          readdirSync: (path: string) => readdirSync(this.mapped(path)),
           chmodSync: (path: string, mode: number) => chmodSync(this.mapped(path), mode),
-          openSync: (path: string, flags: string) => openSync(this.mapped(path), flags),
+          openSync: (path: string, flags: string, mode?: number) =>
+            openSync(this.mapped(path), flags, mode),
           fstatSync: (fd: number) => fstatSync(fd),
           readSync: (fd: number, buf: Uint8Array, offset: number, length: number, pos: number) =>
             readSync(fd, buf, offset, length, pos),

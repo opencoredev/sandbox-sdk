@@ -876,10 +876,16 @@ export async function makeHandle<N>(
         const locator = options.locator;
 
         // Under the creation lock, so a replacement created meanwhile keeps its entry.
+        // Never inherit create-time `options.signal`: an expired creation timeout must not block destroy().
         if (key && locator?.delete)
-          await withKeyLock(provider, key, options, async () => {
-            if ((await locator.get(key)) === info.id) await locator.delete?.(key);
-          });
+          await withKeyLock(
+            provider,
+            key,
+            { keyMode: options.keyMode, locator: options.locator },
+            async () => {
+              if ((await locator.get(key)) === info.id) await locator.delete?.(key);
+            },
+          );
         emit({ ...baseEvent(started, "ok"), type: "sandbox.destroy" });
       } catch (error) {
         const mapped = redactor.error(error, provider.name, info.id);

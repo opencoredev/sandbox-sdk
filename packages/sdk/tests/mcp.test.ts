@@ -2196,9 +2196,10 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     const shProcs = await shBox.processes();
     expect(shProcs.find((p) => p.name === "shell-abort-fail")?.status).toBe("running");
 
-    // Clean up via the unwrapped shell provider so no background sleep lingers.
+    // Clean up only the exact recorded process group so concurrent test runs are untouched.
     const stopRes = await sh.exec(shBox.id, {
-      command: "pkill -f 'sleep 30' 2>/dev/null || true",
+      command:
+        'p=$(cat /tmp/.sandbox-sdk/procs/shell-abort-fail/pid 2>/dev/null || true); [ -n "$p" ] && [ "$p" -gt 0 ] && { kill -KILL -"$p" 2>/dev/null || kill -KILL "$p" 2>/dev/null || true; }; sleep 0.05',
       cwd: "/workspace",
       env: {},
       timeoutMs: 5000,
@@ -2553,5 +2554,80 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     releaseReplacement();
     await expect(secondStart).rejects.toMatchObject({ code: "aborted" });
     expect(replacementStopped).toBe(true);
+
+    // 5. Cancelled queued MCP request immediately frees its queue slot for subsequent requests.
+    await using qBox = await createSandbox(memory());
+    let releaseFirst!: () => void;
+
+    const firstGate = new Promise<void>((resolveGate) => {
+      releaseFirst = resolveGate;
+    });
+
+    const qBase = memory();
+
+    const gatedProvider: Provider = {
+      ...qBase,
+      exec: async (id, input) => {
+        if (input.command.includes("HOLD_FIRST")) await firstGate;
+
+        return qBase.exec(id, input);
+      },
+    };
+
+    await using gatedBox = await createSandbox(gatedProvider);
+    const qServer = createSandboxMcpServer(gatedBox, { allow: ["run"] });
+    await initServer(qServer);
+
+    const qOut: JsonObject[] = [];
+
+    async function* cancelQueueStream() {
+      yield `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "run", arguments: { command: "echo HOLD_FIRST" } } })}\n`;
+      await new Promise((r) => setTimeout(r, 20));
+      yield `${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "run", arguments: { command: "echo SECOND" } } })}\n`;
+      await new Promise((r) => setTimeout(r, 20));
+      yield `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 2 } })}\n`;
+      await new Promise((r) => setTimeout(r, 20));
+      yield `${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "run", arguments: { command: "echo THIRD" } } })}\n`;
+      await new Promise((r) => setTimeout(r, 20));
+      releaseFirst();
+    }
+
+    await serveMcpStdio(qServer, {
+      input: cancelQueueStream(),
+      maxInFlight: 1,
+      maxQueued: 1,
+      write: (line) => {
+        qOut.push(expectObject(JSON.parse(line)));
+      },
+    });
+
+    expect(qOut.some((entry) => entry.id === 2)).toBe(false);
+    const thirdResp = qOut.find((entry) => entry.id === 3);
+    expect(thirdResp).toBeDefined();
+    expect(expectObject(thirdResp).error).toBeUndefined();
+    expect(expectObject(expectObject(thirdResp).result).isError).toBe(false);
+
+    // 6. Native hook wait() rejection does NOT write exit 1 or skip stop() on restart.
+    const baseMon = memory();
+    let monStopCalls = 0;
+
+    const monProvider: Provider = {
+      ...baseMon,
+      processMode: "stream",
+      startProcess: async () => ({
+        pid: 7777,
+        wait: () => Promise.reject(new Error("monitor stream lost")),
+        stop: async () => {
+          monStopCalls++;
+        },
+      }),
+    };
+
+    await using monBox = await createSandbox(monProvider);
+    const monProc = await monBox.start("sleep 60", { name: "mon-svc" });
+    await new Promise((r) => setTimeout(r, 30));
+    await monProc.stop({ graceMs: 0 });
+    expect(monStopCalls).toBe(1);
+    void qBox;
   });
 });

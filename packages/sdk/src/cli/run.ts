@@ -297,6 +297,14 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
     }
 
     parsed.positionals.push(arg);
+
+    // Stop parsing CLI flags once command arguments begin so commands like `run echo -v`
+    // or `exec <id> node -v` pass their own flags verbatim without requiring `--`.
+    if (
+      (parsed.command === "run" && parsed.positionals.length >= 1) ||
+      (parsed.command === "exec" && parsed.positionals.length >= 2)
+    )
+      optionsEnded = true;
   }
 
   return parsed;
@@ -674,8 +682,8 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
   const redactor = new Redactor();
   const writeOut = (text: string) => writeChunkWithBackpressure(io.stdout, text, io.signal);
 
-  const writeErr = (text: string) =>
-    writeFinalJsonOutput(io.stderr, text, io.signal, Boolean(io.signal?.aborted));
+  const writeErr = (text: string, signal: AbortSignal | undefined = io.signal) =>
+    writeFinalJsonOutput(io.stderr, text, signal, Boolean(signal?.aborted));
 
   try {
     const args = parseArgs(argv);
@@ -1151,7 +1159,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
         try {
           if (existingId || key) {
             const safeId = scrubCredentials(redactor.text(redactHandleText(box, box.id)));
-            await writeErr(`Kept sandbox ${safeId}\n`);
+            await writeErr(`Kept sandbox ${safeId}\n`, linked.controller.signal);
           }
 
           const server = createSandboxMcpServer(box, {
@@ -1202,6 +1210,16 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
 
     return 1;
   } finally {
-    await waitPendingCleanups();
+    const cleanup = await waitPendingCleanups(30_000);
+
+    if (!cleanup.ok) {
+      const reason = cleanup.timedOut
+        ? "timed out after 30s; send SIGTERM again to force exit next time"
+        : "provider destroy failed";
+
+      await writeErr(
+        `Warning: late sandbox cleanup unconfirmed (${reason}). Inspect your provider for any lingering sandbox.\n`,
+      );
+    }
   }
 }

@@ -76,46 +76,112 @@ function info(value: SandboxInfo): SandboxInfo {
   return { ...value, labels: { ...value.labels } };
 }
 
-function stat(path: string, value: Awaited<ReturnType<AgentosVm["filesystem"]["stat"]>>): FileInfo {
-  let type: FileInfo["type"] = "file";
-
-  if (value.isSymbolicLink) type = "symlink";
-  else if (value.isDirectory) type = "directory";
-
-  return { path, type, size: value.size, modifiedAt: value.mtimeMs };
-}
-
-/** What the guest's lstat returns for a symbolic link. */
-function isLinkStat(value: JsonValue | undefined): value is { size: number; modifiedAt: number } {
+/** What the guest's lstat returns for a path. */
+function isGuestStat(
+  value: JsonValue | undefined,
+): value is { type: FileInfo["type"]; size: number; modifiedAt: number; mode: number } {
   return (
-    typeof value === "object" &&
-    value !== null &&
-    !Array.isArray(value) &&
+    isJsonObject(value) &&
+    (value.type === "file" || value.type === "directory" || value.type === "symlink") &&
     typeof value.size === "number" &&
-    typeof value.modifiedAt === "number"
+    typeof value.modifiedAt === "number" &&
+    typeof value.mode === "number"
   );
 }
 
-// filesystem.stat follows links in 0.4.1. Use directory entry flags first,
-// then Node lstat only for links so dangling links never follow their targets.
-async function fileStat(vm: AgentosVm, path: string, symbolic?: boolean): Promise<FileInfo> {
-  const isLink =
-    symbolic ??
-    (path !== "/" &&
-      (await vm.filesystem.readdirEntries(posix.dirname(path))).find(
-        (item) => item.name === posix.basename(path),
-      )?.isSymbolicLink);
-
-  if (!isLink) return stat(path, await vm.filesystem.stat(path));
-
+// filesystem.stat follows links and omits POSIX permission bits in 0.4.1. Read metadata via the
+// VM's own Node lstatSync so symlinks never follow targets and copy/move preserve FileInfo.mode.
+async function fileStat(vm: AgentosVm, path: string): Promise<FileInfo> {
   const result = await vm.javascript.evaluate(
-    `(() => { const s = require("node:fs").lstatSync(${JSON.stringify(path)}); return { size: s.size, modifiedAt: s.mtimeMs }; })()`,
+    `(() => {
+      try {
+        const s = require("node:fs").lstatSync(${JSON.stringify(path)});
+        return {
+          type: s.isSymbolicLink() ? "symlink" : s.isDirectory() ? "directory" : "file",
+          size: s.size,
+          modifiedAt: s.mtimeMs,
+          mode: s.mode & 0o7777,
+        };
+      } catch (e) {
+        return { code: e && e.code ? String(e.code) : "ERR" };
+      }
+    })()`,
   );
 
-  if (result.outcome !== "succeeded" || !isLinkStat(result.value))
-    throw failure("agentOS could not read symbolic link metadata", "provider");
+  if (result.outcome !== "succeeded")
+    throw failure("agentOS could not read file metadata", "provider");
 
-  return { path, type: "symlink", size: result.value.size, modifiedAt: result.value.modifiedAt };
+  if (isJsonObject(result.value) && isString(result.value.code)) {
+    if (result.value.code === "ENOENT") throw failure(`File ${path} not found`, "file_not_found");
+    throw failure(`agentOS could not stat ${path} (${result.value.code})`, "provider");
+  }
+
+  if (!isGuestStat(result.value)) throw failure("agentOS could not read file metadata", "provider");
+
+  return {
+    path,
+    type: result.value.type,
+    size: result.value.size,
+    modifiedAt: result.value.modifiedAt,
+    mode: result.value.mode,
+  };
+}
+
+async function listEntries(vm: AgentosVm, dir: string): Promise<FileInfo[]> {
+  const result = await vm.javascript.evaluate(
+    `(() => {
+      const fs = require("node:fs");
+      const dir = ${JSON.stringify(dir)};
+      try {
+        const names = fs.readdirSync(dir);
+        return names.map((name) => {
+          const full = dir === "/" ? "/" + name : dir + "/" + name;
+          const s = fs.lstatSync(full);
+          return {
+            path: full,
+            type: s.isSymbolicLink() ? "symlink" : s.isDirectory() ? "directory" : "file",
+            size: s.size,
+            modifiedAt: s.mtimeMs,
+            mode: s.mode & 0o7777,
+          };
+        });
+      } catch (e) {
+        return { code: e && e.code ? String(e.code) : "ERR" };
+      }
+    })()`,
+  );
+
+  if (result.outcome !== "succeeded")
+    throw failure("agentOS could not list directory entries", "provider");
+
+  if (isJsonObject(result.value) && isString(result.value.code)) {
+    if (result.value.code === "ENOENT")
+      throw failure(`Directory ${dir} not found`, "file_not_found");
+    throw failure(`agentOS could not list ${dir} (${result.value.code})`, "provider");
+  }
+
+  if (!Array.isArray(result.value))
+    throw failure("agentOS could not list directory entries", "provider");
+
+  const entries: FileInfo[] = [];
+
+  for (const item of result.value) {
+    if (!isJsonObject(item) || !isString(item.path))
+      throw failure("agentOS returned malformed directory metadata", "provider");
+    const entryPath = item.path;
+
+    if (!isGuestStat(item))
+      throw failure("agentOS returned malformed directory metadata", "provider");
+    entries.push({
+      path: entryPath,
+      type: item.type,
+      size: item.size,
+      modifiedAt: item.modifiedAt,
+      mode: item.mode,
+    });
+  }
+
+  return entries;
 }
 
 // Guest chmod in 0.4.1 resolves paths against the wrong shadow root unless cwd is
@@ -127,6 +193,38 @@ async function chmod(vm: AgentosVm, path: string, mode: number) {
 
   if (result.outcome !== "succeeded" || result.value !== true)
     throw failure("agentOS could not set the file mode", "provider");
+}
+
+// Atomically stage a mode-locked empty file (if missing) or tighten an existing file before writing
+// payload bytes so private data is never exposed at 0644 and read-only modes stay owner-writable.
+async function lockPreWriteMode(vm: AgentosVm, path: string, mode: number): Promise<boolean> {
+  const preMode = (mode & 0o777) | 0o200;
+
+  const result = await vm.javascript.evaluate(
+    `(() => {
+      const fs = require("node:fs");
+      let existed = false;
+      let target = ${preMode};
+      try {
+        const s = fs.lstatSync(${JSON.stringify(path)});
+        existed = true;
+        target = ((s.mode & ${mode}) & 0o777) | 0o200;
+      } catch {}
+      if (!existed) {
+        const fd = fs.openSync(${JSON.stringify(path)}, "w", ${preMode});
+        fs.closeSync(fd);
+        fs.chmodSync(${JSON.stringify(path)}, ${preMode});
+      } else {
+        fs.chmodSync(${JSON.stringify(path)}, target);
+      }
+      return existed || target !== ${mode};
+    })()`,
+  );
+
+  if (result.outcome !== "succeeded" || (result.value !== true && result.value !== false))
+    throw failure("agentOS could not set the file mode", "provider");
+
+  return result.value;
 }
 
 // Bounded byte-range read via the VM's own Node fs so RPC file fallbacks (append/copy/move)
@@ -439,25 +537,23 @@ export function createAgentosProvider<V extends AgentosVm>(
           id,
           async (vm) => {
             await vm.filesystem.mkdir(posix.dirname(path), { recursive: true });
-            await vm.filesystem.writeFile(path, data);
 
-            if (options?.mode !== undefined) await chmod(vm, path, options.mode);
+            if (options?.mode !== undefined) {
+              const needsPostChmod = await lockPreWriteMode(vm, path, options.mode);
+              await vm.filesystem.writeFile(path, data);
+
+              if (needsPostChmod) await chmod(vm, path, options.mode);
+
+              return;
+            }
+
+            await vm.filesystem.writeFile(path, data);
           },
           true,
         ),
       stat: (id, path) => safe(id, async (vm) => fileStat(vm, path), true),
       chmod: (id, path, mode) => safe(id, (vm) => chmod(vm, path, mode), true),
-      list: (id, path) =>
-        safe(
-          id,
-          async (vm) =>
-            Promise.all(
-              (await vm.filesystem.readdirEntries(path)).map((item) =>
-                fileStat(vm, posix.join(path, item.name), item.isSymbolicLink),
-              ),
-            ),
-          true,
-        ),
+      list: (id, path) => safe(id, (vm) => listEntries(vm, path), true),
       mkdir: (id, path) => safe(id, (vm) => vm.filesystem.mkdir(path, { recursive: true }), true),
       remove: (id, path, options) => safe(id, (vm) => vm.filesystem.remove(path, options), true),
     },

@@ -614,9 +614,21 @@ export async function serveMcpStdio(
     const requestId = params.requestId;
 
     if (isRequestId(requestId)) {
-      const set = controllers.get(JSON.stringify(requestId));
+      const targetKey = JSON.stringify(requestId);
+      const set = controllers.get(targetKey);
 
       if (set) for (const controller of set) controller.abort();
+
+      // Immediately evict matching queued work so its queue slot is freed and batch accounting settles.
+      for (let i = queue.length - 1; i >= 0; i--) {
+        const work = queue[i];
+
+        if (work && work.item.key === targetKey) {
+          queue.splice(i, 1);
+          untrack(work.item);
+          void Promise.resolve(work.settle(undefined)).catch(() => {});
+        }
+      }
     }
   }
 

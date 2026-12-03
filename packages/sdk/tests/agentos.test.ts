@@ -282,6 +282,12 @@ test("agentOS routes append, copy, move, and chmod via bounded RPC readRange ins
 
     await box.files.chmod("c.txt", 0o600);
     expect((await box.run("stat -c %a c.txt")).stdout.trim()).toBe("600");
+
+    // Copy and move preserve private 0600 permissions through FileInfo.mode.
+    await box.files.copy("c.txt", "c-copy.txt");
+    expect((await box.files.stat("c-copy.txt")).mode).toBe(0o600);
+    await box.files.move("c-copy.txt", "c-moved.txt");
+    expect((await box.files.stat("c-moved.txt")).mode).toBe(0o600);
   } finally {
     await box.destroy();
   }

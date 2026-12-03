@@ -625,6 +625,31 @@ describe("sandbox-sdk CLI", () => {
       });
 
       expect(await runCli(["doctor", "--provider", "modal", "--json"], unsafeIntModal.io)).toBe(1);
+
+      // Modal TOML parses `inf` as truthy Infinity and rejects leap-second `23:59:60` (matching smol-toml).
+      writeFileSync(
+        join(fakeHome, ".modal.toml"),
+        '[default]\nactive = inf\ntoken_id = "ak-1"\ntoken_secret = "as-1"\n',
+      );
+
+      const infModal = makeIo({
+        env: { HOME: fakeHome },
+        resolvePeer: (pkg) => pkg === "modal",
+      });
+
+      expect(await runCli(["doctor", "--provider", "modal", "--json"], infModal.io)).toBe(0);
+
+      writeFileSync(
+        join(fakeHome, ".modal.toml"),
+        '[default]\nactive = true\ntoken_id = "ak-1"\ntoken_secret = "as-1"\nx = 23:59:60\n',
+      );
+
+      const leapSecModal = makeIo({
+        env: { HOME: fakeHome },
+        resolvePeer: (pkg) => pkg === "modal",
+      });
+
+      expect(await runCli(["doctor", "--provider", "modal", "--json"], leapSecModal.io)).toBe(1);
     } finally {
       rmSync(fakeHome, { recursive: true, force: true });
     }
@@ -1188,6 +1213,26 @@ describe("sandbox-sdk CLI", () => {
 
     expect(await runCli(["run", "--provider", "memory", "echo boom"], syncAbortIo.io)).toBe(130);
     expect(syncAbortDestroys).toBe(1);
+
+    // Command flags like `-v` or `--help` after the command word pass through verbatim to the sandbox command.
+    const echoFlagIo = makeIo();
+    expect(await runCli(["run", "--provider", "memory", "echo", "-v"], echoFlagIo.io)).toBe(0);
+    expect(echoFlagIo.getStdout().trim()).toBe("-v");
+
+    // Keyed `mcp` shutdown unblocks even if stderr writer for `Kept sandbox` stays open when stdout closes.
+    const outClosed = new AbortController();
+
+    const blockedErrIo = makeIo({
+      outputClosed: outClosed.signal,
+      stderr: () => new Promise<void>(() => {}),
+      stdin: {
+        [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => {}) }),
+      },
+    });
+
+    const pendingMcp = runCli(["mcp", "--provider", "memory", "--key", "k-err"], blockedErrIo.io);
+    setTimeout(() => outClosed.abort(), 30);
+    expect(await pendingMcp).toBe(0);
   });
 
   test("CLI SIGTERM during pending cloud create awaits late sandbox destroy before exiting 130", async () => {

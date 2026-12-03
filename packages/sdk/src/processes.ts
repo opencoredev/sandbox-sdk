@@ -671,15 +671,14 @@ export function makeProcesses(
         safe(async () => {
           let current = await info(name);
 
-          // Always consult an active in-flight native launch first (before trusting any recorded pid,
-          // which can still belong to a stopped prior run on same-name restarts).
+          // Always consult an active in-flight native launch first (before trusting any recorded pid
+          // or stale exit file from a prior run on same-name restarts).
           let stoppedHook = false;
 
           for (
             let waited = 0;
-            current.exitCode === null &&
             !native.get(name) &&
-            (inFlightLaunches.has(name) || current.pid === 0) &&
+            (inFlightLaunches.has(name) || (current.exitCode === null && current.pid === 0)) &&
             waited < 2000;
           ) {
             const flight = inFlightLaunches.get(name);
@@ -731,7 +730,7 @@ export function makeProcesses(
 
           status = current.status;
 
-          if (!stoppedHook && current.exitCode !== null) {
+          if (!stoppedHook && current.exitCode !== null && !native.get(name)) {
             await provider.files
               .remove(id, `${dir}/redact.sed`, { recursive: false })
               .catch(() => {});
@@ -1378,23 +1377,16 @@ export function makeProcesses(
 
                 await files.write(`${dir}/exit`, String(result.exitCode ?? 137));
 
+                if (native.get(options.name) === hook) native.delete(options.name);
+
                 if (ownsController())
                   controller?.state(result.exitCode === 0 ? "exited" : "failed");
               });
             })
-            .catch(async () => {
+            .catch(() => {
+              // Monitor wait() rejection does not prove the process exited; keep the durable
+              // record and native stop hook intact until stop() confirms termination.
               hookFailed = true;
-
-              if (!ownsController()) return;
-
-              // Nothing awaits this chain. Record exit 1 if this launch still owns the process name.
-              await withStreamLock(options.name, async () => {
-                if (!ownsController() || !(await isStillOwned())) return;
-
-                await files.write(`${dir}/exit`, "1").catch(() => {});
-
-                if (ownsController()) controller?.state("failed");
-              });
             });
         } else if (launched) {
           // No resident daemon: a detached process group writes durable records itself.
@@ -1553,19 +1545,14 @@ export function makeProcesses(
 
                     if (!(await files.exists(`${dir}/exit`)))
                       await files.write(`${dir}/exit`, String(result.exitCode ?? 137));
+
+                    if (native.get(options.name) === hook) native.delete(options.name);
                   });
                 })
-                .catch(async () => {
+                .catch(() => {
+                  // Monitor wait() rejection does not prove the process exited; keep the durable
+                  // record and native stop hook intact until stop() confirms termination.
                   hookFailed = true;
-
-                  if (!ownsController()) return;
-
-                  // Nothing awaits this chain. Record exit 1 if this launch still owns the process name.
-                  await withStreamLock(options.name, async () => {
-                    if (!ownsController() || !(await isStillOwned())) return;
-
-                    await files.write(`${dir}/exit`, "1").catch(() => {});
-                  });
                 });
             } else {
               // Without readiness, wait up to ~100 ms in the guest for a command that exits at once.
@@ -1741,7 +1728,7 @@ export function makeProcesses(
           do {
             if (startSignal?.aborted) return await abortOwned();
 
-            if ((early !== undefined || hookFailed) && exitRecorded) {
+            if (early !== undefined && exitRecorded) {
               const recOutcome = await raceStartAbort(exitRecorded);
 
               if (recOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
@@ -1761,7 +1748,7 @@ export function makeProcesses(
             const exitedOutcome = await raceStartAbort(files.exists(`${dir}/exit`));
 
             if (exitedOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
-            exited = exitedOutcome || early !== undefined || hookFailed;
+            exited = exitedOutcome || early !== undefined;
 
             if (exited && page.truncated) continue;
 

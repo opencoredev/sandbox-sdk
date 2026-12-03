@@ -119,7 +119,7 @@ console.log(usage.runningMs, usage.commands, usage.bytesOut);
 
 ## Cancel creation
 
-Pass `signal` to stop waiting for a slow create. If the provider finishes creating the sandbox after you aborted, the SDK destroys it, so an abandoned create never leaks a running sandbox.
+Pass `signal` to stop waiting for a slow create. If the provider finishes creating the sandbox after you aborted, the SDK destroys it (retrying transient destroy failures with short backoff); if the provider remains unreachable during cleanup, use `reapSandboxes` or provider TTLs as a backstop.
 
 ```ts
 import { createSandbox } from "@opencoredev/sandbox-sdk";

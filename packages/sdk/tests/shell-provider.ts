@@ -66,7 +66,7 @@ export async function shellProvider(): Promise<Provider> {
     },
     async destroy() {
       info = undefined;
-      await fs.rm(root, { recursive: true, force: true });
+      await fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     },
     native() {
       return root;

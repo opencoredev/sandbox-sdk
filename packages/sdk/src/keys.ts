@@ -1,4 +1,4 @@
-import { SandboxError } from "./errors.js";
+import { isNotFound, SandboxError } from "./errors.js";
 import type { Provider } from "./provider.js";
 import type { CreateOptions } from "./types.js";
 
@@ -40,11 +40,14 @@ export function forgetSandbox(provider: Provider, id: string) {
   for (const [key, value] of keys) if (value === id) keys.delete(key);
 }
 
+const abortErr = (detail: string) =>
+  new SandboxError(`Creation aborted. ${detail} Retry with a fresh signal.`, { code: "aborted" });
+
 /** Waits for a read-only lookup or queue slot, or rejects `aborted` as soon as `signal` fires. */
 export async function untilAborted<T>(
   work: Promise<T>,
   signal: AbortSignal | undefined,
-  message = "Creation aborted. The signal was cancelled during the key lookup. Retry with a fresh signal.",
+  message = "Creation aborted. Key lookup cancelled. Retry with a fresh signal.",
 ): Promise<T> {
   if (!signal) return work;
   let abort = () => {};
@@ -69,6 +72,7 @@ export async function untilAborted<T>(
 
 declare global {
   var __sandboxSdkPendingCleanups: Set<Promise<unknown>> | undefined;
+  var __sandboxSdkUnconfirmedCleanups: number | undefined;
 }
 
 function pendingCleanups(): Set<Promise<unknown>> {
@@ -82,16 +86,72 @@ function pendingCleanups(): Set<Promise<unknown>> {
   return set;
 }
 
+export function noteUnconfirmedCleanup() {
+  globalThis.__sandboxSdkUnconfirmedCleanups =
+    (globalThis.__sandboxSdkUnconfirmedCleanups ?? 0) + 1;
+}
+
+export async function destroyWithRetry(provider: Provider, id: string) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      await provider.destroy(id);
+
+      return;
+    } catch (error) {
+      if (error instanceof SandboxError && isNotFound(error)) return;
+
+      if (!(error instanceof SandboxError) || !error.retryable || attempt === 2) {
+        noteUnconfirmedCleanup();
+
+        return;
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 150 * (attempt + 1)));
+    }
+  }
+}
+
 export function trackCleanup(work: Promise<unknown>) {
   const set = pendingCleanups();
   const settled = work.catch(() => {}).finally(() => set.delete(settled));
   set.add(settled);
 }
 
-export async function waitPendingCleanups() {
+export async function waitPendingCleanups(
+  timeoutMs = 30_000,
+): Promise<{ ok: boolean; timedOut: boolean; failed: number }> {
   const set = pendingCleanups();
+  const beforeFailed = globalThis.__sandboxSdkUnconfirmedCleanups ?? 0;
+  let timedOut = false;
 
-  while (set.size > 0) await Promise.allSettled(set);
+  if (set.size > 0) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    try {
+      const deadline = new Promise<"timeout">((resolve) => {
+        timer = setTimeout(() => resolve("timeout"), timeoutMs);
+        timer.unref?.();
+      });
+
+      while (set.size > 0) {
+        const res = await Promise.race([
+          Promise.allSettled(set).then(() => "done" as const),
+          deadline,
+        ]);
+
+        if (res === "timeout") {
+          timedOut = true;
+          break;
+        }
+      }
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  const failed = Math.max(0, (globalThis.__sandboxSdkUnconfirmedCleanups ?? 0) - beforeFailed);
+
+  return { ok: !timedOut && failed === 0, timedOut, failed };
 }
 
 // Serializes same-key callers in this JS realm, including locator read/create/write and the
@@ -102,14 +162,12 @@ const queues = new WeakMap<Provider, Map<string, Promise<unknown>>>();
 export async function withKeyLock<T>(
   provider: Provider,
   key: string,
-  options: Pick<CreateOptions, "keyMode" | "locator" | "signal">,
+  options: Pick<CreateOptions, "keyMode" | "locator" | "signal"> & {
+    onLockFailure?: () => Promise<void>;
+  },
   action: (holdLock: (work: Promise<unknown>) => void) => Promise<T>,
 ): Promise<T> {
-  if (options.signal?.aborted)
-    throw new SandboxError(
-      "Creation aborted. Signal was already aborted. Retry with a fresh signal.",
-      { code: "aborted" },
-    );
+  if (options.signal?.aborted) throw abortErr("Signal was already aborted.");
 
   let queue = queues.get(provider);
 
@@ -144,7 +202,7 @@ export async function withKeyLock<T>(
     await untilAborted(
       previous.catch(() => {}),
       options.signal,
-      "Creation aborted while waiting for another keyed sandbox call. Retry with a fresh signal.",
+      "Creation aborted while waiting on key lock.",
     );
   } catch (error) {
     releaseSlot();
@@ -156,6 +214,9 @@ export async function withKeyLock<T>(
   if (options.keyMode === "exact" && provider.keyMode === "best-effort" && withLock) {
     return new Promise<T>((resolve, reject) => {
       let done = false;
+      let entered = false;
+      let abortedBeforeEntry = false;
+      let outcome: { value: T } | undefined;
 
       const once = <A>(fn: (arg: A) => void, arg: A) => {
         if (!done) {
@@ -164,18 +225,49 @@ export async function withKeyLock<T>(
         }
       };
 
-      void withLock(key, async () => {
-        try {
-          once(resolve, await action(holdLock));
-        } catch (error) {
-          once(reject, error);
-        } finally {
-          if (held.length) await Promise.allSettled(held);
+      const signal = options.signal;
+
+      const onAbort = () => {
+        if (!entered) {
+          abortedBeforeEntry = true;
+          once(reject, abortErr("Waiting for locator lock."));
         }
-      })
-        .catch((lockError) => {
-          once(reject, lockError);
-        })
+      };
+
+      signal?.addEventListener("abort", onAbort, { once: true });
+
+      // Wrap in Promise.resolve().then(...) so a synchronous throw from withLock still releases the queue slot.
+      void Promise.resolve()
+        .then(() =>
+          withLock(key, async () => {
+            entered = true;
+            signal?.removeEventListener("abort", onAbort);
+
+            if (abortedBeforeEntry || signal?.aborted) return;
+
+            try {
+              outcome = { value: await action(holdLock) };
+            } catch (error) {
+              once(reject, error);
+            } finally {
+              if (held.length) await Promise.allSettled(held);
+            }
+          }),
+        )
+        .then(
+          () => {
+            signal?.removeEventListener("abort", onAbort);
+
+            if (outcome) once(resolve, outcome.value);
+            else once(reject, abortErr("Lock cancelled."));
+          },
+          async (lockError) => {
+            signal?.removeEventListener("abort", onAbort);
+
+            if (outcome && options.onLockFailure) await options.onLockFailure().catch(() => {});
+            once(reject, lockError);
+          },
+        )
         .finally(releaseSlot);
     });
   }

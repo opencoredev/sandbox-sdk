@@ -43,7 +43,7 @@ function isValidTomlDate(year: number, month: number, day: number): boolean {
 }
 
 function isValidTomlTime(hour: number, minute: number, second: number): boolean {
-  return hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59 && second >= 0 && second <= 60;
+  return hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59 && second >= 0 && second <= 59;
 }
 
 function isValidTomlDateTime(raw: string): boolean {
@@ -424,7 +424,15 @@ class MinimalTomlParser {
       return parsed;
     }
 
-    if (TOML_FLOAT_RE.test(raw)) return Number(raw.replaceAll("_", ""));
+    if (TOML_FLOAT_RE.test(raw)) {
+      if (raw === "inf" || raw === "+inf") return Infinity;
+
+      if (raw === "-inf") return -Infinity;
+
+      if (raw === "nan" || raw === "+nan" || raw === "-nan") return Number.NaN;
+
+      return Number(raw.replaceAll("_", ""));
+    }
 
     if (isValidTomlDateTime(raw)) return raw;
 

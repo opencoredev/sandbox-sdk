@@ -19,6 +19,7 @@ import type {
 import { SandboxError, Redactor, invalid, isNotFound } from "./errors.js";
 import { observeAcquire } from "./events.js";
 import {
+  destroyWithRetry,
   forgetKey,
   forgetSandbox,
   knownKey,
@@ -185,6 +186,8 @@ export async function createSandbox(
   const redactor = new Redactor();
   redactor.add(Object.values(options.secrets ?? {}));
 
+  let commitRollback: (() => Promise<void>) | undefined;
+
   async function acquire(holdLock: (work: Promise<unknown>) => void = () => {}) {
     let owned: SandboxInfo | undefined;
 
@@ -194,6 +197,8 @@ export async function createSandbox(
       });
 
     const dropOwned = async (handle?: SandboxBase<unknown>) => {
+      if (handle) await handle.close().catch(() => {});
+
       if (!owned) return;
       const oid = owned.id;
       owned = undefined;
@@ -204,9 +209,7 @@ export async function createSandbox(
       }
 
       forgetSandbox(provider, oid);
-      await (handle
-        ? handle.destroy().catch(() => provider.destroy(oid).catch(() => {}))
-        : provider.destroy(oid).catch(() => {}));
+      await destroyWithRetry(provider, oid);
     };
 
     try {
@@ -302,7 +305,7 @@ export async function createSandbox(
           });
 
           const cleanupLate = (value: SandboxInfo) =>
-            created ? provider.destroy(value.id).catch(() => {}) : Promise.resolve();
+            created ? destroyWithRetry(provider, value.id) : Promise.resolve();
 
           const arrival = pending.then(async (value) => {
             if (signal.aborted) {
@@ -351,9 +354,21 @@ export async function createSandbox(
       const handle = await makeHandle(provider, info, created, options, redactor);
 
       if (options.signal?.aborted) {
-        if (owned) await dropOwned(handle);
-        else await handle.close().catch(() => {});
+        await dropOwned(handle);
         throw abortErr("Sandbox cleaned up.");
+      }
+
+      if (owned) {
+        const oid = owned.id;
+        commitRollback = async () => {
+          await handle.close().catch(() => {});
+
+          if (options.key) forgetKey(provider, options.key);
+          forgetSandbox(provider, oid);
+          await destroyWithRetry(provider, oid);
+        };
+      } else {
+        commitRollback = () => handle.close().catch(() => {});
       }
 
       return handle;
@@ -370,7 +385,20 @@ export async function createSandbox(
     provider.name,
     (box) => box.created,
     options.key,
-    () => (options.key ? withKeyLock(provider, options.key, options, acquire) : acquire()),
+    async () => {
+      try {
+        return await (options.key
+          ? withKeyLock(
+              provider,
+              options.key,
+              { ...options, onLockFailure: () => commitRollback?.() ?? Promise.resolve() },
+              acquire,
+            )
+          : acquire());
+      } catch (error) {
+        throw redactor.error(error, provider.name);
+      }
+    },
   );
 }
 

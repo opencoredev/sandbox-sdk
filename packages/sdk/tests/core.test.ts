@@ -1522,4 +1522,193 @@ test("createSandbox handles microtask abort races, destroy failure on abort, key
   releaseList();
   await expect(setupCall).rejects.toMatchObject({ code: "aborted" });
   expect(await baseSetup.list({})).toEqual([]);
+
+  // 6. Post-creation abort of CreateOptions.signal must NOT break box.destroy() or skip locator.delete;
+  // and aborting during makeHandle on a keyed sandbox with locator.delete must not deadlock or double-destroy.
+  const baseDestroyKey = memory();
+  const keyMap = new Map<string, string>();
+  const acPost = new AbortController();
+
+  const postLocator = {
+    get: async (k: string) => keyMap.get(k),
+    set: async (k: string, id: string) => {
+      keyMap.set(k, id);
+    },
+    delete: async (k: string) => {
+      keyMap.delete(k);
+    },
+  };
+
+  const postBox = await createSandbox(baseDestroyKey, {
+    key: "post-abort-key",
+    locator: postLocator,
+    signal: acPost.signal,
+  });
+
+  acPost.abort();
+  await postBox.destroy();
+  expect(keyMap.has("post-abort-key")).toBe(false);
+
+  let keyedDestroys = 0;
+  let releaseKeyedList!: () => void;
+
+  const keyedListGate = new Promise<void>((resolveGate) => {
+    releaseKeyedList = resolveGate;
+  });
+
+  let keyedListStarted!: () => void;
+
+  const keyedListEntered = new Promise<void>((resolveEntered) => {
+    keyedListStarted = resolveEntered;
+  });
+
+  let keyedStalledOnce = false;
+
+  const keyedSetupProvider: Provider = {
+    ...baseDestroyKey,
+    destroy: async (id) => {
+      keyedDestroys++;
+
+      return baseDestroyKey.destroy(id);
+    },
+    files: {
+      ...baseDestroyKey.files,
+      list: async (id, path) => {
+        if (!keyedStalledOnce) {
+          keyedStalledOnce = true;
+          keyedListStarted();
+          await keyedListGate;
+        }
+
+        return baseDestroyKey.files.list(id, path);
+      },
+    },
+  };
+
+  const acKeyedSetup = new AbortController();
+
+  const keyedSetupCall = createSandbox(keyedSetupProvider, {
+    key: "reentrant-key",
+    locator: postLocator,
+    trackChanges: true,
+    signal: acKeyedSetup.signal,
+  });
+
+  await keyedListEntered;
+  acKeyedSetup.abort();
+  releaseKeyedList();
+  await expect(keyedSetupCall).rejects.toMatchObject({ code: "aborted" });
+  expect(keyedDestroys).toBe(1);
+  expect(keyMap.has("reentrant-key")).toBe(false);
+
+  // 7. Exact keyed creation waits for locator.withLock commit, rolls back sandbox on commit rejection,
+  // redacts secrets from lock errors, handles sync throw without stranding queue, and aborts while waiting on lock.
+  const baseTx = memory();
+  let releaseCommit!: () => void;
+
+  const commitGate = new Promise<void>((resolveCommit) => {
+    releaseCommit = resolveCommit;
+  });
+
+  const txProvider: Provider = { ...baseTx, keyMode: "best-effort" };
+  let returnedBeforeCommit = false;
+
+  const txCall = createSandbox(txProvider, {
+    key: "tx-key",
+    keyMode: "exact",
+    secrets: { MY_SEC: "super-secret-lock-leak" },
+    locator: {
+      get: async () => undefined,
+      set: async () => {},
+      withLock: async (_k, fn) => {
+        await fn();
+        await commitGate;
+        throw new Error("commit failed with super-secret-lock-leak");
+      },
+    },
+  }).then((box) => {
+    returnedBeforeCommit = true;
+
+    return box;
+  });
+
+  await pause(25);
+  expect(returnedBeforeCommit).toBe(false);
+  releaseCommit();
+
+  let txErr: unknown;
+
+  try {
+    await txCall;
+  } catch (err) {
+    txErr = err;
+  }
+
+  expect(txErr).toBeInstanceOf(SandboxError);
+  expect(String(txErr)).not.toContain("super-secret-lock-leak");
+  expect(await baseTx.list({})).toEqual([]);
+
+  // Sync throw from withLock does not strand subsequent callers on the same key.
+  await expect(
+    createSandbox(txProvider, {
+      key: "sync-throw-key",
+      keyMode: "exact",
+      locator: {
+        get: async () => undefined,
+        set: async () => {},
+        withLock: () => {
+          throw new Error("sync lock boom");
+        },
+      },
+    }),
+  ).rejects.toBeInstanceOf(SandboxError);
+
+  const afterSync = await createSandbox(txProvider, { key: "sync-throw-key" });
+  await afterSync.destroy();
+
+  // Aborting while locator.withLock is waiting to acquire the backend lock rejects promptly.
+  const acLockWait = new AbortController();
+
+  const waitingLockCall = createSandbox(txProvider, {
+    key: "wait-lock-key",
+    keyMode: "exact",
+    signal: acLockWait.signal,
+    locator: {
+      get: async () => undefined,
+      set: async () => {},
+      withLock: () => new Promise(() => {}),
+    },
+  });
+
+  setTimeout(() => acLockWait.abort(), 20);
+  await expect(waitingLockCall).rejects.toMatchObject({ code: "aborted" });
+
+  // 8. Retryable late destroy retries until it succeeds rather than silently leaking.
+  const baseRetry = memory();
+  let destroyAttempts = 0;
+
+  const flakyDestroy: Provider = {
+    ...baseRetry,
+    create: async (input) => {
+      await pause(30);
+
+      return baseRetry.create(input);
+    },
+    destroy: async (id) => {
+      destroyAttempts++;
+
+      if (destroyAttempts === 1)
+        throw new SandboxError("transient destroy", { code: "unavailable", retryable: true });
+
+      return baseRetry.destroy(id);
+    },
+  };
+
+  const acRetry = new AbortController();
+  const retryCreate = createSandbox(flakyDestroy, { signal: acRetry.signal });
+  setTimeout(() => acRetry.abort(), 10);
+  await expect(retryCreate).rejects.toMatchObject({ code: "aborted" });
+  await pause(350);
+  expect(destroyAttempts).toBe(2);
+  expect(await baseRetry.list({})).toEqual([]);
 });
