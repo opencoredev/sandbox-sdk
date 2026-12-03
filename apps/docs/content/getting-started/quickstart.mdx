@@ -9,7 +9,7 @@ Haven't installed the package yet? See [Install](/getting-started/installation).
 
 The package is ESM only, and these examples use top-level `await`, so your project has to run them as ES modules. Add `"type": "module"` to `package.json`, for example with `npm pkg set type=module`, or name the file `hello.mts` and run `npx tsx hello.mts`. A project made with `npm init -y` is CommonJS, and there `npx tsx hello.ts` fails with `Top-level await is currently not supported with the "cjs" output format`. `bun hello.ts` runs either way.
 
-The examples also use `await using`, which Node runs natively only from Node 24. If Node 22 runs the file itself (`node hello.mjs`, or `node hello.ts`), it stops with `SyntaxError: Unexpected identifier 'box'`. On Node 22, run the examples with `npx tsx`, which compiles `await using` for you, or with Bun.
+The examples also use `await using`, which Node runs natively only from Node 24. If Node 22 runs the file itself (`node hello.mjs`), it stops with `SyntaxError: Unexpected identifier 'box'`. On Node 22, run the examples with `npx tsx`, which compiles `await using` for you, or with Bun.
 
 ## 1. Run a sandbox in memory
 
