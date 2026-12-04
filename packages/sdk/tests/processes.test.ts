@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,7 +6,7 @@ import { expect, test, vi } from "vitest";
 import { connectSandbox, createSandbox, SandboxError } from "../src/index.js";
 import { memory } from "../src/memory.js";
 import type { Provider } from "../src/provider.js";
-import { redactionSedScript } from "../src/shell/process-records.js";
+import { redactionSedScript, stopOwnedScript } from "../src/shell/process-records.js";
 import { shellProvider } from "./shell-provider.js";
 
 test("start() with a missing cwd reports failed and logs the shell's cd error", async () => {
@@ -4467,4 +4467,25 @@ test("stream exit during ownership read, shell JSON validation, out-of-order log
   // A fresh logs() call on the watcher handle must recover to "running" (never stuck at "failed").
   await watcherProc.logs();
   expect(watcherProc.status).toBe("running");
+
+  // 7. Legacy stopOwnedScript must exit 1 (not proceed) if `tr` fails without output.
+  const trDir = mkdtempSync(join(tmpdir(), "sdk-tr-fail-"));
+
+  try {
+    writeFileSync(
+      join(trDir, "spec.json"),
+      JSON.stringify({
+        launchId: "new-launch",
+        command: "sleep 60",
+        cwd: "/workspace",
+        startedAt: 1,
+      }),
+    );
+    const script = `tr() { return 1; }; ${stopOwnedScript({ dir: trDir, graceMs: 0, signalPid: false })}`;
+    const res = spawnSync("sh", ["-c", script]);
+
+    expect(res.status).toBe(1);
+  } finally {
+    rmSync(trDir, { recursive: true, force: true });
+  }
 }, 30_000);

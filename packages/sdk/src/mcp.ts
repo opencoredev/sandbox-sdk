@@ -813,7 +813,7 @@ export async function serveMcpStdio(
 
     if (
       inFlight.size + queue.length >= maxInFlight + maxQueued ||
-      (activeBytes > 0 && activeBytes + bytes > maxActiveBytes)
+      activeBytes + bytes > maxActiveBytes
     ) {
       const id = isJsonObject(message) && isRequestId(message.id) ? message.id : null;
       void send(jsonRpcError(id, jsonRpcErrorCodes.serverBusy, "Server busy"));
@@ -911,12 +911,9 @@ export async function serveMcpStdio(
         const entry = activeEntries[index];
         const size = entryBytes[index] ?? 0;
 
-        if (!entry) continue;
+        if (entry === undefined) continue;
 
-        if (
-          admittedEntries.length < slotBudget &&
-          (projectedBytes === 0 || projectedBytes + size <= maxActiveBytes)
-        ) {
+        if (admittedEntries.length < slotBudget && projectedBytes + size <= maxActiveBytes) {
           admittedEntries.push(entry);
           admittedSizes.push(size);
           projectedBytes += size;

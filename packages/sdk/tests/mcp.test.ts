@@ -3618,5 +3618,70 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     );
 
     expect(busyIds).toContain("m17");
+
+    // Falsy batch members (null, false, 0, "") must each receive -32600 Invalid Request,
+    // and a batch member whose serialized bytes exceed maxActiveBytes must be rejected even when
+    // the queue is empty.
+    const falsyOutputs: string[] = [];
+
+    async function* falsyInput() {
+      yield `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: "init",
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-03-26",
+          capabilities: {},
+          clientInfo: { name: "falsy-batch", version: "1.0.0" },
+        },
+      })}\n`;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      yield `[null,false,0,""]\n`;
+    }
+
+    await serveMcpStdio(createSandboxMcpServer(box), {
+      input: falsyInput(),
+      write: (line) => {
+        falsyOutputs.push(line);
+      },
+    });
+
+    const falsyBatchLine = falsyOutputs.find((line) => line.trim().startsWith("["));
+    expect(falsyBatchLine).toBeDefined();
+    const falsyBatch = expectObjectArray(JSON.parse(falsyBatchLine ?? "[]"));
+    expect(falsyBatch).toHaveLength(4);
+
+    for (const item of falsyBatch) {
+      expect(item).toMatchObject({ id: null, error: { code: -32600 } });
+    }
+
+    const capOutputs: string[] = [];
+    // 62 bytes raw, expands to 72 bytes after JSON.stringify (1e-6 -> 0.000001).
+    const expandingBatch = `[{"jsonrpc":"2.0","id":1,"method":"ping","p":[1e-6,1e-6,1e-6]}]`;
+    expect(Buffer.byteLength(expandingBatch, "utf8")).toBe(63);
+
+    async function* capInput() {
+      yield `${expandingBatch}\n`;
+    }
+
+    await serveMcpStdio(
+      {
+        ...createSandboxMcpServer(box),
+        handle: (message, context) => baseServer.handle(message, context),
+      },
+      {
+        input: capInput(),
+        maxMessageBytes: 64,
+        maxInFlight: 1,
+        maxQueued: 0,
+        write: (line) => {
+          capOutputs.push(line);
+        },
+      },
+    );
+
+    const capBatch = expectObjectArray(JSON.parse((capOutputs[0] ?? "[]").trim()));
+    expect(capBatch).toHaveLength(1);
+    expect(capBatch[0]).toMatchObject({ id: 1, error: { code: -32000 } });
   });
 });
