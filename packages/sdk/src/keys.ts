@@ -106,19 +106,25 @@ export async function rollbackOwnedSandbox(
 
   if (options.key) {
     if (reconcileLocator) {
-      let published = true;
+      const key = options.key;
+      const loc = options.locator;
+
+      const finish = async () => {
+        if ((await loc?.get(key)) === id) return true;
+        forgetKey(provider, key);
+        forgetSandbox(provider, id);
+
+        return destroyWithRetry(provider, id);
+      };
 
       try {
-        published = (await options.locator?.get(options.key)) === id;
+        return await (loc?.withLock ? loc.withLock(key, finish) : finish());
       } catch {
-        published = true;
+        return true;
       }
-
-      if (published) return true;
-    } else {
-      await options.locator?.delete?.(options.key).catch(() => {});
     }
 
+    await options.locator?.delete?.(options.key).catch(() => {});
     forgetKey(provider, options.key);
   }
 

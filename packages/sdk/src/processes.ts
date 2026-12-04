@@ -7,6 +7,7 @@ import { SandboxError, invalid, isNotFound, waitDeadlineErrors, type Redactor } 
 import { setLongTimeout } from "./retry.js";
 import { defaults, pathOf, chunkRedactor } from "./run.js";
 import { isObject, isString } from "./shared/narrow.js";
+import { quote } from "./shared/shell.js";
 import {
   detachedLaunchScript,
   logPageScript,
@@ -472,6 +473,7 @@ export function makeProcesses(
     let url: string | undefined;
     let ready = false;
     let launch: (() => Promise<void>) | undefined;
+    let ownedLaunchId: string | undefined;
 
     async function readEvents(options: { after?: string; maxBytes?: number } = {}) {
       const position = parseLineCursor(options.after).offset;
@@ -724,6 +726,7 @@ export function makeProcesses(
           };
 
           const targetLaunchId =
+            ownedLaunchId ??
             inFlightLaunches.get(name)?.launchId ??
             native.get(name)?.launchId ??
             (await readRecordLaunchId());
@@ -857,9 +860,16 @@ export function makeProcesses(
               if (targetLaunchId !== undefined && (await readRecordLaunchId()) !== targetLaunchId)
                 return;
 
+              const launchGuard =
+                targetLaunchId !== undefined
+                  ? `grep -Fq ${quote(targetLaunchId)} ${quote(`${dir}/spec.json`)} 2>/dev/null || exit 42; `
+                  : "";
+
               const termRes = await exec(
-                `command -v kill >/dev/null 2>&1 || exit 127; kill -TERM -${current.pid} 2>/dev/null || kill -TERM ${current.pid} 2>/dev/null || true`,
+                `${launchGuard}command -v kill >/dev/null 2>&1 || exit 127; kill -TERM -${current.pid} 2>/dev/null || kill -TERM ${current.pid} 2>/dev/null || true`,
               );
+
+              if (termRes.exitCode === 42) return;
 
               if (termRes.timedOut || termRes.exitCode === 127)
                 throw new SandboxError(
@@ -869,9 +879,14 @@ export function makeProcesses(
 
               await delay(options.graceMs ?? 1000);
 
+              if (targetLaunchId !== undefined && (await readRecordLaunchId()) !== targetLaunchId)
+                return;
+
               const killRes = await exec(
-                `command -v kill >/dev/null 2>&1 || exit 127; kill -KILL -${current.pid} 2>/dev/null || kill -KILL ${current.pid} 2>/dev/null || true; (kill -0 -${current.pid} 2>/dev/null || kill -0 ${current.pid} 2>/dev/null) && exit 1 || exit 0`,
+                `${launchGuard}command -v kill >/dev/null 2>&1 || exit 127; kill -KILL -${current.pid} 2>/dev/null || kill -KILL ${current.pid} 2>/dev/null || true; (kill -0 -${current.pid} 2>/dev/null || kill -0 ${current.pid} 2>/dev/null) && exit 1 || exit 0`,
               );
+
+              if (killRes.exitCode === 42) return;
 
               if (killRes.timedOut || killRes.exitCode !== 0)
                 throw new SandboxError(
@@ -1050,6 +1065,9 @@ export function makeProcesses(
       launch(value) {
         launch = value;
       },
+      launchId(value) {
+        ownedLaunchId = value;
+      },
     });
 
     return handle;
@@ -1062,6 +1080,7 @@ export function makeProcesses(
       access(url: string): void;
       ready(value: boolean): void;
       launch(fn: () => Promise<void>): void;
+      launchId(value: string): void;
     }
   >();
 
@@ -1185,6 +1204,7 @@ export function makeProcesses(
 
         if (streams && provider.startProcess) {
           activeGeneration.set(options.name, gen);
+          controller?.launchId(launchId);
           controller?.state("starting");
           controller?.ready(false);
           streamFlight = beginFlight(options.name, launchId);
@@ -1255,6 +1275,7 @@ export function makeProcesses(
           if (result.exitCode === recordExit.badCwd) {
             launched = false;
             activeGeneration.set(options.name, gen);
+            controller?.launchId(launchId);
             controller?.state("failed");
             controller?.ready(false);
           } else if (result.timedOut || result.exitCode !== 0) {
@@ -1269,6 +1290,7 @@ export function makeProcesses(
             );
           } else {
             activeGeneration.set(options.name, gen);
+            controller?.launchId(launchId);
             controller?.state("starting");
             controller?.ready(false);
           }
