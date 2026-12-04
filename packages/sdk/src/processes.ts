@@ -1017,15 +1017,18 @@ export function makeProcesses(
                 `Process stop outcome unknown for ${name}. Could not clean up exited process records.`,
               );
 
-              if (cleanRes.exitCode === 42) {
-                if (targetLaunchId === undefined || (await readRecordLaunchId()) !== targetLaunchId)
-                  return;
-              } else if (cleanRes.timedOut || cleanRes.exitCode !== 0) {
-                throw new SandboxError(
-                  `Process stop outcome unknown for ${name}. Could not clean up exited process records.`,
-                  { code: "outcome_unknown" },
-                );
-              } else {
+              if (!cleanRes.timedOut && cleanRes.exitCode === 42) {
+                return;
+              }
+
+              if (cleanRes.timedOut || cleanRes.exitCode !== 43) {
+                if (cleanRes.timedOut || cleanRes.exitCode !== 0) {
+                  throw new SandboxError(
+                    `Process stop outcome unknown for ${name}. Could not clean up exited process records.`,
+                    { code: "outcome_unknown" },
+                  );
+                }
+
                 clearKnownPid(name, targetLaunchId);
 
                 if (activeGeneration.get(name) === targetGen) {

@@ -2925,6 +2925,12 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
     tornSpecHitResolve = resolve;
   });
 
+  let tornExitDoneResolve!: () => void;
+
+  const tornExitDone = new Promise<void>((resolve) => {
+    tornExitDoneResolve = resolve;
+  });
+
   let releaseStartB!: () => void;
 
   const startBGate = new Promise<void>((resolve) => {
@@ -2939,6 +2945,7 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
 
   let blockStaleSpecRead = false;
   let blockTornSpecBeforeRead = false;
+  let watchTornExitRead = false;
   let failPidBOnce = true;
   let raceCalls = 0;
 
@@ -2955,6 +2962,11 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
         }
 
         const result = await baseProvider.files.read(id, path);
+
+        if (watchTornExitRead && path.endsWith("/fallback-race/exit")) {
+          watchTornExitRead = false;
+          tornExitDoneResolve();
+        }
 
         if (blockStaleSpecRead && path.endsWith("/fallback-race/spec.json")) {
           blockStaleSpecRead = false;
@@ -3025,8 +3037,9 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
   await staleReadHit;
 
   blockTornSpecBeforeRead = true;
+  watchTornExitRead = true;
   const tornProcessesPromise = frBoxReader.processes();
-  await tornSpecHit;
+  await Promise.all([tornSpecHit, tornExitDone]);
 
   // Start replacement B, close all handles so B's hook detaches, then fail B's PID write -> B caches 999972.
   const frBoxB = await connectSandbox(fallbackRaceProvider, frBoxA.id);

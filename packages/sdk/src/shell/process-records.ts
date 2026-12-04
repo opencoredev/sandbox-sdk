@@ -111,7 +111,8 @@ export function stopOwnedScript(input: {
   }
 
   if (input.onlyIfExited) {
-    lines.push(`[ -f ${file.exit} ] || exit 42`);
+    // 43 distinguishes "same launch is still running" from 42 ("launchId was replaced").
+    lines.push(`[ -f ${file.exit} ] || exit 43`);
   }
 
   const cleanRedact = input.keepRedact ? "" : `rm -f ${sed} ${txt}; `;
