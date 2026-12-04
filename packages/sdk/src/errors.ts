@@ -235,8 +235,142 @@ export interface RedactedText {
   readonly segments: RedactedSegment[];
 }
 
+/** Minimum secret length for deriving encoded printed forms (base64, hex, URL/JSON escapes). */
+const minDerivedSecretLength = 8;
+
+/** Cap derived variants per secret so adversarial or huge secret sets stay bounded. */
+const maxDerivedPerSecret = 64;
+
+/** Wrap a string at fixed column widths using `\n` and `\r\n`, matching `base64` / MIME output. */
+function wrapLines(text: string, width: number): string[] {
+  if (text.length <= width) return [];
+  const lines: string[] = [];
+
+  for (let offset = 0; offset < text.length; offset += width)
+    lines.push(text.slice(offset, offset + width));
+
+  return [lines.join("\n"), lines.join("\r\n")];
+}
+
+/**
+ * Base64 / base64url inner cores across all three byte-alignment offsets (0, 1, 2).
+ * Trims boundary characters whose bits can change when adjacent bytes precede or follow the secret.
+ */
+function base64Cores(bytes: Buffer): string[] {
+  if (bytes.length < 6) return [];
+  const out: string[] = [];
+
+  for (let lead = 0; lead < 3; lead++) {
+    const padded = Buffer.concat([Buffer.alloc(lead), bytes]);
+    const full = padded.toString("base64");
+    const raw = full.replace(/=+$/, "");
+    // Offset 0 starts at char 0; offset 1 mixes into chars 0..1 (pure at 2); offset 2 mixes into chars 0..2 (pure at 3).
+    const startChars = lead === 0 ? 0 : lead + 1;
+    // Drop trailing partial quartet chars whose trailing bits depend on following bytes.
+    const tailDrop = (lead + bytes.length) % 3 === 0 ? 0 : 1;
+    const core = raw.slice(startChars, raw.length - tailDrop);
+
+    if (core.length >= minDerivedSecretLength) {
+      out.push(core);
+      const urlCore = core.replaceAll("+", "-").replaceAll("/", "_");
+
+      if (urlCore !== core) out.push(urlCore);
+
+      if (lead === 0) {
+        const rawUrl = raw.replaceAll("+", "-").replaceAll("/", "_");
+        out.push(full, raw);
+
+        if (rawUrl !== raw) out.push(full.replaceAll("+", "-").replaceAll("/", "_"), rawUrl);
+
+        for (const width of [64, 76]) {
+          out.push(...wrapLines(raw, width));
+
+          if (rawUrl !== raw) out.push(...wrapLines(rawUrl, width));
+        }
+      }
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Derive common printed encodings of a secret so tools that print JSON, query strings,
+ * shell-quoted strings, base64/base64url, or hex do not leak registered secrets.
+ * Always total: never throws even on lone UTF-16 surrogates.
+ */
+function derivedForms(secret: string): string[] {
+  const forms = new Set<string>();
+
+  const addForm = (candidate: string) => {
+    if (
+      candidate.length >= minDerivedSecretLength &&
+      candidate !== secret &&
+      forms.size < maxDerivedPerSecret
+    )
+      forms.add(candidate);
+  };
+
+  const trimmed = secret.trim();
+
+  // Trimmed secret is registered regardless of length (provided it is non-empty), e.g. env file trailing newline.
+  if (trimmed && trimmed !== secret) forms.add(trimmed);
+
+  const bases = trimmed && trimmed !== secret ? [secret, trimmed] : [secret];
+
+  for (const base of bases) {
+    if (base.length < minDerivedSecretLength) continue;
+
+    // JSON string interior (standard + escaped forward slashes).
+    try {
+      const jsonInner = JSON.stringify(base).slice(1, -1);
+      addForm(jsonInner);
+      addForm(jsonInner.replaceAll("/", "\\/"));
+    } catch {
+      // Total: ignore any unserializable edge case.
+    }
+
+    // URL percent-encoding and WHATWG application/x-www-form-urlencoded (`~`, `(`, `)`, `'`, `!`, `*`, space -> `+`).
+    try {
+      const encoded = encodeURIComponent(base);
+      addForm(encoded);
+      addForm(encoded.replaceAll("%20", "+"));
+    } catch {
+      // Lone UTF-16 surrogates throw URIError in encodeURIComponent; skip safely.
+    }
+
+    try {
+      const formEncoded = new URLSearchParams([["k", base]]).toString().slice(2);
+      addForm(formEncoded);
+    } catch {
+      // Ignore any unserializable edge case.
+    }
+
+    // CRLF line-ending normalization.
+    if (base.includes("\n")) {
+      addForm(base.replaceAll("\r\n", "\n"));
+      addForm(base.replace(/\r?\n/g, "\r\n"));
+    }
+
+    // POSIX shell single-quote escaping (`'` -> `'\''`).
+    if (base.includes("'")) addForm(base.replaceAll("'", "'\\''"));
+
+    // Base64 / base64url cores (offsets 0, 1, 2 + 64/76-col wrapping) and hex.
+    const bytes = Buffer.from(base, "utf8");
+
+    for (const core of base64Cores(bytes)) addForm(core);
+
+    const hex = bytes.toString("hex");
+    addForm(hex);
+    addForm(hex.toUpperCase());
+  }
+
+  return [...forms];
+}
+
 /** @internal Redacts registered secrets from text and errors. */
 export class Redactor {
+  private registered = new Set<string>();
   private values = new Set<string>();
   private primaryPattern: LiteralPattern | undefined;
   private markerSubPattern: RegExp | undefined;
@@ -247,15 +381,20 @@ export class Redactor {
   private rightStreamSuffixes: string[] = [];
   private outsideSecrets: string[] = [];
   private cachedSecrets: string[] = [];
+  private cachedRegistered: string[] = [];
   private cachedMaxLength = 1;
   private mergesAdjacentMarkers = false;
   private compiled = false;
   add(values: Iterable<string>) {
-    for (const value of values)
-      if (value && !this.values.has(value)) {
-        this.values.add(value);
-        this.compiled = false;
-      }
+    for (const value of values) {
+      if (!value || this.registered.has(value)) continue;
+      this.registered.add(value);
+      this.values.add(value);
+
+      for (const form of derivedForms(value)) this.values.add(form);
+
+      this.compiled = false;
+    }
   }
   private compile() {
     if (this.compiled) return;
@@ -319,6 +458,7 @@ export class Redactor {
       ...new Set([...this.rightSuffixes, ...this.aroundPairs.map(([, after]) => after)]),
     ].sort((a, b) => b.length - a.length);
     this.cachedSecrets = [...this.values].sort((a, b) => b.length - a.length);
+    this.cachedRegistered = [...this.registered].sort((a, b) => b.length - a.length);
 
     let maxLength = 1;
 
@@ -709,6 +849,33 @@ export class Redactor {
       segments: [{ text: redactedMarker, redacted: true, start: 0, end: value.length }],
     };
   }
+  /**
+   * Redact `core` while considering surrounding `prefix` and `suffix` context so secrets
+   * split across page or line boundaries cannot leak unredacted fragments.
+   */
+  redactWindow(prefix: string, core: string, suffix: string): string {
+    if (!core || this.values.size === 0) return core;
+
+    if (!prefix && !suffix) return this.text(core);
+    const coreStart = prefix.length;
+    const coreEnd = coreStart + core.length;
+    const { segments } = this.redactSegments(prefix + core + suffix);
+    let out = "";
+
+    for (const seg of segments) {
+      if (seg.end <= coreStart || seg.start >= coreEnd) continue;
+
+      if (seg.redacted) {
+        out += redactedMarker;
+      } else {
+        const from = Math.max(seg.start, coreStart) - seg.start;
+        const to = Math.min(seg.end, coreEnd) - seg.start;
+        out += seg.text.slice(from, to);
+      }
+    }
+
+    return out;
+  }
   hasMatch(value: string): boolean {
     if (this.values.size === 0 || !value) return false;
     this.compile();
@@ -734,6 +901,12 @@ export class Redactor {
     this.compile();
 
     return this.cachedSecrets;
+  }
+  /** The verbatim secret values passed to {@link add}, without derived printed encodings. */
+  get registeredSecrets(): readonly string[] {
+    this.compile();
+
+    return this.cachedRegistered;
   }
   get maxLength(): number {
     this.compile();

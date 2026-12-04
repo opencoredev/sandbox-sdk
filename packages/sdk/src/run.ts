@@ -3,6 +3,7 @@ import type { OutputChunk, Provider } from "./provider.js";
 import { invalid, Redactor, type SandboxError } from "./errors.js";
 import type { RunHandle, RunOptions, RunResult } from "./types.js";
 import { quote } from "./shared/shell.js";
+import { setLongTimeout } from "./retry.js";
 import { chunkRedactor } from "./chunk-redactor.js";
 
 export { chunkRedactor };
@@ -182,7 +183,7 @@ export class BufferCap {
 
     if (!this.truncated) return Buffer.concat([headBuf, tailBuf]).toString();
     // Decode the head in streaming mode to discard an incomplete trailing code point.
-    const head = new TextDecoder().decode(headBuf, { stream: true });
+    const head = new TextDecoder("utf-8", { ignoreBOM: true }).decode(headBuf, { stream: true });
     let start = 0;
 
     while (start < tailBuf.length && ((tailBuf[start] ?? 0) & 0xc0) === 0x80) start++;
@@ -201,8 +202,21 @@ export class OutputBus {
   private listeners = new Set<(chunk?: OutputChunk) => void>();
   private ended = false;
   private failure: SandboxError | undefined;
+  droppedBytes = 0;
+  redactorTruncated = false;
   emit(chunk: OutputChunk) {
     for (const listener of this.listeners) listener(chunk);
+  }
+  subscribe(listener: (chunk: OutputChunk) => void): () => void {
+    const wrapped = (chunk?: OutputChunk) => {
+      if (chunk) listener(chunk);
+    };
+
+    this.listeners.add(wrapped);
+
+    return () => {
+      this.listeners.delete(wrapped);
+    };
   }
   fail(error: SandboxError) {
     this.failure = error;
@@ -240,18 +254,23 @@ export class OutputBus {
         let text = chunk.text;
 
         if (Buffer.byteLength(text) > 1_048_576) {
+          const rawBytes = Buffer.byteLength(text);
           const tail = Buffer.from(text).subarray(-1_048_576);
           let start = 0;
 
           while (start < tail.length && ((tail[start] ?? 0) & 0xc0) === 0x80) start++;
           text = tail.subarray(start).toString();
+          this.droppedBytes += Math.max(0, rawBytes - Buffer.byteLength(text));
         }
 
         queue.push({ ...chunk, text });
         bytes += Buffer.byteLength(text);
 
-        while (bytes > 1_048_576 && queue.length - head > 1)
-          bytes -= Buffer.byteLength(dequeue()?.text ?? "");
+        while (bytes > 1_048_576 && queue.length - head > 1) {
+          const evicted = Buffer.byteLength(dequeue()?.text ?? "");
+          bytes -= evicted;
+          this.droppedBytes += evicted;
+        }
       }
 
       wake();
@@ -282,6 +301,37 @@ export class OutputBus {
   }
 }
 
+// Adapters may add grace overhead before handing timeoutMs to 32-bit Node timers / AbortSignal.timeout.
+const maxProviderTimeoutMs = 2_147_483_647 - 60_000;
+
+export interface RunObservation {
+  readonly command: string;
+  readonly cwd: string;
+  readonly durationMs: number;
+  readonly result?: RunResult;
+  readonly error?: SandboxError;
+}
+
+const runBuses = new WeakMap<RunHandle, OutputBus>();
+
+/** @internal Bytes evicted from a slow live-stream subscriber queue on this run handle. */
+export function streamDroppedBytes(handle: RunHandle): number {
+  return runBuses.get(handle)?.droppedBytes ?? 0;
+}
+
+/** @internal Synchronously observe emitted chunks on a run handle without activating streaming mode. */
+export function subscribeRunChunks(
+  handle: RunHandle,
+  listener: (chunk: OutputChunk) => void,
+): (() => void) | undefined {
+  return runBuses.get(handle)?.subscribe(listener);
+}
+
+/** @internal Whether the core chunk redactors truncated output on this handle. */
+export function runRedactorTruncated(handle: RunHandle): boolean {
+  return runBuses.get(handle)?.redactorTruncated ?? false;
+}
+
 /** `guard` runs before each command: it throws when the handle is closed and waits for secret recovery. baseEnv is read per command. */
 export function makeRun(
   provider: Provider,
@@ -290,6 +340,7 @@ export function makeRun(
   baseEnv: Record<string, string>,
   count: (bytes: number) => void,
   guard: () => void | Promise<void> = () => {},
+  onFinish?: (observation: RunObservation) => void,
 ) {
   return (command: string, initial: RunOptions = {}): RunHandle => {
     let options = { ...initial };
@@ -304,119 +355,145 @@ export function makeRun(
       }));
 
     async function execute(streaming: boolean): Promise<RunResult> {
-      await guard();
-      const timeoutMs = options.timeoutMs ?? 120_000;
-      const max = options.maxOutputBytes ?? 1_048_576;
-
-      if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || !Number.isSafeInteger(max) || max < 1)
-        invalid("timeoutMs and maxOutputBytes must be positive");
-      const cwd = pathOf(options.cwd);
       const started = Date.now();
-
-      const stdout = new BufferCap(max),
-        stderr = new BufferCap(max),
-        output = new BufferCap(max * 2);
-
-      const controller = new AbortController();
-      let timedOut = options.signal?.aborted ?? false;
-
-      const abort = () => {
-        timedOut = true;
-        controller.abort();
-      };
-
-      options.signal?.addEventListener("abort", abort, { once: true });
-      const timer = setTimeout(abort, timeoutMs);
-      const activePath = `/tmp/.sandbox-sdk/runs/${crypto.randomUUID()}`;
-      let completed = false;
-      const finish = trackRun(provider.name, id);
-
-      const interleaved = chunkRedactor(
-        redactor,
-        (chunk) => {
-          output.add(chunk.text);
-          bus.emit(chunk);
-        },
-        true,
-      );
-
-      const filter = chunkRedactor(redactor, (chunk) => {
-        (chunk.stream === "stdout" ? stdout : stderr).add(chunk.text);
-        interleaved.push(chunk);
-      });
+      const cwd = pathOf(options.cwd);
 
       try {
-        if (timedOut) controller.abort();
+        await guard();
+        const timeoutMs = options.timeoutMs ?? 120_000;
+        const max = options.maxOutputBytes ?? 1_048_576;
 
-        const result = timedOut
-          ? { exitCode: null, timedOut: true }
-          : await provider.exec(id, {
-              // Pass the exact command as an argument to a fresh shell. User exit,
-              // exec, traps, comments and stdin cannot bypass the parent's cleanup.
-              // Marker mode drains both pipes before removing activity: background descendants
-              // can retain stdout/stderr after the command shell itself has exited. procActivity
-              // adapters need no marker: idle scans find the tag in every live descendant.
-              command: provider.inlineActivity
-                ? command
-                : provider.procActivity
-                  ? taggedCommand(command, provider.commandShell)
-                  : activityCommand(command, activePath, provider.commandShell),
-              cwd,
-              env: { ...baseEnv, ...options.env, ...defaults },
-              stdin: options.stdin,
-              timeoutMs,
-              signal: controller.signal,
-              streaming,
-              envMode: options.env === undefined ? "sandbox" : undefined,
-              activityPath: provider.inlineActivity ? activePath : undefined,
-              onChunk: (chunk) => filter.push(chunk),
-            });
+        if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || !Number.isSafeInteger(max) || max < 1)
+          invalid("timeoutMs and maxOutputBytes must be positive");
 
-        completed =
-          result.exitCode !== null &&
-          result.exitCode >= 0 &&
-          result.exitCode < 128 &&
-          !result.timedOut &&
-          !controller.signal.aborted;
-        timedOut ||= result.timedOut;
-        filter.flush();
-        interleaved.flush();
-        count(stdout.total + stderr.total);
+        const stdout = new BufferCap(max),
+          stderr = new BufferCap(max),
+          output = new BufferCap(max * 2);
 
-        return {
-          ok: !timedOut && result.exitCode === 0,
-          exitCode: timedOut ? null : result.exitCode,
-          stdout: stdout.text(),
-          stderr: stderr.text(),
-          output: output.text(),
-          durationMs: Date.now() - started,
-          truncated:
-            stdout.truncated ||
-            stderr.truncated ||
-            output.truncated ||
-            filter.truncated ||
-            interleaved.truncated,
-          timedOut,
-          cwd,
-          command: redactor.text(command),
+        const controller = new AbortController();
+        let timedOut = options.signal?.aborted ?? false;
+
+        const abort = () => {
+          timedOut = true;
+          controller.abort();
         };
-      } catch (error) {
-        filter.flush();
-        interleaved.flush();
-        const mapped = redactor.error(error, provider.name, id);
-        bus.fail(mapped);
-        throw mapped;
-      } finally {
-        clearTimeout(timer);
-        options.signal?.removeEventListener("abort", abort);
 
-        // Backup for the guest's own EXIT trap, which a kill can skip. The run's result stands.
-        if (!completed && !provider.inlineActivity && !provider.procActivity)
-          await Promise.resolve()
-            .then(() => provider.files.remove(id, activePath, { recursive: true }))
-            .catch(() => {});
-        finish();
-        bus.end();
+        options.signal?.addEventListener("abort", abort, { once: true });
+        const cancelTimer = setLongTimeout(abort, timeoutMs);
+        const activePath = `/tmp/.sandbox-sdk/runs/${crypto.randomUUID()}`;
+        let completed = false;
+        const finish = trackRun(provider.name, id);
+
+        const interleaved = chunkRedactor(
+          redactor,
+          (chunk) => {
+            output.add(chunk.text);
+            bus.emit(chunk);
+          },
+          true,
+        );
+
+        const filter = chunkRedactor(redactor, (chunk) => {
+          (chunk.stream === "stdout" ? stdout : stderr).add(chunk.text);
+          interleaved.push(chunk);
+        });
+
+        let outcome: RunResult;
+
+        try {
+          if (timedOut) controller.abort();
+
+          const result = timedOut
+            ? { exitCode: null, timedOut: true }
+            : await provider.exec(id, {
+                // Pass the exact command as an argument to a fresh shell. User exit,
+                // exec, traps, comments and stdin cannot bypass the parent's cleanup.
+                // Marker mode drains both pipes before removing activity: background descendants
+                // can retain stdout/stderr after the command shell itself has exited. procActivity
+                // adapters need no marker: idle scans find the tag in every live descendant.
+                command: provider.inlineActivity
+                  ? command
+                  : provider.procActivity
+                    ? taggedCommand(command, provider.commandShell)
+                    : activityCommand(command, activePath, provider.commandShell),
+                cwd,
+                env: { ...baseEnv, ...options.env, ...defaults },
+                stdin: options.stdin,
+                timeoutMs: Math.min(timeoutMs, maxProviderTimeoutMs),
+                signal: controller.signal,
+                streaming,
+                envMode: options.env === undefined ? "sandbox" : undefined,
+                activityPath: provider.inlineActivity ? activePath : undefined,
+                onChunk: (chunk) => filter.push(chunk),
+              });
+
+          completed =
+            result.exitCode !== null &&
+            result.exitCode >= 0 &&
+            result.exitCode < 128 &&
+            !result.timedOut &&
+            !controller.signal.aborted;
+          timedOut ||= result.timedOut;
+          filter.flush();
+          interleaved.flush();
+          bus.redactorTruncated = filter.truncated || interleaved.truncated;
+          count(stdout.total + stderr.total);
+
+          outcome = {
+            ok: !timedOut && result.exitCode === 0,
+            exitCode: timedOut ? null : result.exitCode,
+            stdout: stdout.text(),
+            stderr: stderr.text(),
+            output: output.text(),
+            durationMs: Date.now() - started,
+            truncated:
+              stdout.truncated ||
+              stderr.truncated ||
+              output.truncated ||
+              filter.truncated ||
+              interleaved.truncated ||
+              bus.droppedBytes > 0,
+            timedOut,
+            cwd: redactor.text(cwd),
+            command: redactor.text(command),
+          };
+        } catch (error) {
+          filter.flush();
+          interleaved.flush();
+          const mapped = redactor.error(error, provider.name, id);
+          bus.fail(mapped);
+          throw mapped;
+        } finally {
+          cancelTimer();
+          options.signal?.removeEventListener("abort", abort);
+
+          // Backup for the guest's own EXIT trap, which a kill can skip. The run's result stands.
+          if (!completed && !provider.inlineActivity && !provider.procActivity)
+            await Promise.resolve()
+              .then(() => provider.files.remove(id, activePath, { recursive: true }))
+              .catch(() => {});
+          finish();
+          bus.end();
+        }
+
+        // Emit completion only after cleanup and stream teardown have finished, reporting full elapsed duration.
+        onFinish?.({
+          command: outcome.command,
+          cwd: outcome.cwd,
+          durationMs: Date.now() - started,
+          result: outcome,
+        });
+
+        return outcome;
+      } catch (error) {
+        const mapped = redactor.error(error, provider.name, id);
+        onFinish?.({
+          command: redactor.text(command),
+          cwd: redactor.text(cwd),
+          durationMs: Date.now() - started,
+          error: mapped,
+        });
+        throw mapped;
       }
     }
 
@@ -472,6 +549,8 @@ export function makeRun(
         return handle;
       },
     };
+
+    runBuses.set(handle, bus);
 
     return handle;
   };

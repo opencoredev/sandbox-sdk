@@ -30,9 +30,10 @@ function withinBase(path: string): string | undefined {
 
 const llmsDetails = `**When to use Sandbox SDK.** Use it when server-side TypeScript (Node 22+ or Bun 1.3+) needs an isolated Linux machine to:
 
-- give an AI agent tools to run commands, read and edit files, and start dev servers (AI SDK, Mastra, or the OpenAI Agents SDK);
+- give an AI agent tools to run commands, read and edit files, and start dev servers (AI SDK, Mastra, OpenAI Agents SDK, or MCP via \`@opencoredev/sandbox-sdk/mcp\`);
 - run code a user or a model wrote, such as an AI app builder with a live preview;
-- keep one long-lived sandbox per user or project and find it again by key;
+- inspect providers, run commands, and serve MCP from the terminal with the built-in \`sandbox-sdk\` CLI (\`doctor\`, \`providers\`, \`run\`, \`exec\`, \`list\`, \`mcp\`);
+- keep one long-lived sandbox per user or project and find it again by key, with client-level \`onEvent\` observability and \`withRetry\`;
 - switch between Docker or agentOS on your own machine, E2B, Vercel Sandbox, Modal, Baseten, Daytona, Upstash Box, Railway, Boat, Sandboxer, Luxor, Superserve, boxd, Freestyle, Instabox, Archil, Maritime, Microsandbox, Styne, Buddy, and Agent 37 without rewriting code;
 - test all of the above offline with the in-process \`memory()\` provider.
 
@@ -45,7 +46,8 @@ It is OpenCore's \`@opencoredev/sandbox-sdk\` at sandbox-sdk.app, MIT-licensed, 
 3. Create sandboxes with \`createSandbox(provider, options)\` and \`await using\` (Node parses \`await using\` from Node 24; on Node 22, run the file with \`tsx\` or Bun). Pass \`key\` to get the same sandbox back on the next request.
 4. A non-zero exit code is a result, not an error: check \`result.ok\`. The SDK throws only \`SandboxError\`; branch on \`error.code\` ([errors](https://sandbox-sdk.app/docs/reference/errors)).
 5. Check an option against the [capability matrix](https://sandbox-sdk.app/docs/reference/capabilities) before using it. An option a provider can't enforce fails with \`unsupported\` instead of being ignored.
-6. For agent tools, import \`sandboxTools\` from \`/ai\`, \`/mastra\`, or \`/openai\` ([agent tools](https://sandbox-sdk.app/docs/reference/agent-tools)).
+6. For agent tools, import \`sandboxTools\` from \`/ai\`, \`/mastra\`, or \`/openai\`, or serve zero-dependency MCP from \`@opencoredev/sandbox-sdk/mcp\` ([agent tools](https://sandbox-sdk.app/docs/reference/agent-tools), [MCP](https://sandbox-sdk.app/docs/integrations/mcp)).
+7. For CLI workflows, run \`npx @opencoredev/sandbox-sdk doctor\`, \`providers\`, \`run\`, \`exec\`, \`list\`, or \`mcp\` ([CLI](https://sandbox-sdk.app/docs/reference/cli)).
 
 Guides: the [blog](https://sandbox-sdk.app/blog) ([RSS](https://sandbox-sdk.app/blog/rss.xml)) walks through whole tasks, such as [How to add agent sandboxes to your app in TypeScript](https://sandbox-sdk.app/blog/add-agent-sandboxes-to-your-app), [Docker sandbox for AI agents in TypeScript](https://sandbox-sdk.app/blog/docker-sandbox-for-ai-agents), [E2B Embed: self-host E2B or use plain Docker](https://sandbox-sdk.app/blog/e2b-self-hosted), [E2B SDK and API in TypeScript, with examples](https://sandbox-sdk.app/blog/e2b-sdk-api-typescript), [Daytona SDK and API in TypeScript, with examples](https://sandbox-sdk.app/blog/daytona-sdk-api-typescript), [OpenAI Agents SDK sandbox in TypeScript](https://sandbox-sdk.app/blog/openai-agents-sdk-sandbox-typescript), and [Node.js sandbox: vm, isolated-vm, Docker or a microVM](https://sandbox-sdk.app/blog/nodejs-sandbox).
 
@@ -182,6 +184,7 @@ export default defineConfig({
                   root: "/integrations/openai-agents",
                   icon: "/integrations/openai.svg",
                 },
+                { label: "MCP", root: "/integrations/mcp", icon: "plug" },
               ],
             },
             {
@@ -261,6 +264,7 @@ export default defineConfig({
           icon: "library",
           items: [
             { label: "Sandbox API", root: "/reference/sandbox", icon: "box" },
+            { label: "CLI", root: "/reference/cli", icon: "terminal" },
             { label: "Native API", root: "/reference/native", icon: "plug" },
             { label: "Agent tools", root: "/reference/agent-tools", icon: "wrench" },
             { label: "Errors", root: "/reference/errors", icon: "triangle-alert" },

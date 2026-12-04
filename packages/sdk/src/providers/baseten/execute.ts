@@ -270,7 +270,10 @@ export async function execute({
     // One environment string is capped in bytes, not characters.
     if (Buffer.byteLength(spec, "utf8") > inlineSpecLimit) {
       // Bounded like the command itself, and stopped by an abort.
-      const upload = AbortSignal.any([stream.signal, AbortSignal.timeout(input.timeoutMs + 5000)]);
+      const upload = AbortSignal.any([
+        stream.signal,
+        AbortSignal.timeout(Math.min(input.timeoutMs + 5000, 2_147_483_647)),
+      ]);
 
       try {
         specFile = await uploadSpec(spec, upload);
@@ -293,7 +296,7 @@ export async function execute({
     if (cancelled) return aborted;
 
     // The launcher kills the group at the deadline; this is the fallback when its frames never come.
-    fallback = setTimeout(cancel, input.timeoutMs + 5000);
+    fallback = setTimeout(cancel, Math.min(input.timeoutMs + 5000, 2_147_483_647));
     let streamFailed = false;
 
     try {

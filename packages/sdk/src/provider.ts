@@ -82,6 +82,8 @@ export interface FileInfo {
   type: "file" | "directory" | "symlink";
   size: number;
   modifiedAt: number;
+  /** POSIX permission bits when reported by the provider, such as `0o644` or `0o755`. */
+  mode?: number;
 }
 
 /** Options for one file write. */
@@ -133,6 +135,10 @@ export interface ProviderFiles {
   readonly writeSupportsMode?: boolean;
   /** Top-level /workspace entries the provider itself owns. File checkpoints and changes() skip them. */
   readonly internal?: readonly string[];
+  /**
+   * Bounded byte-range read. Required by RPC/Python-less fallbacks for existing-file `files.append`,
+   * `files.copy`, and `files.move` to enforce the 64 MiB host-memory bound (throwing `unsupported` otherwise).
+   */
   readRange?(
     id: string,
     path: string,
@@ -154,6 +160,8 @@ export interface ProviderFiles {
   stat(id: string, path: string): Promise<FileInfo>;
   remove(id: string, path: string, options: { recursive: boolean }): Promise<void>;
   mkdir(id: string, path: string): Promise<void>;
+  /** Apply POSIX permission bits natively when the runtime cannot use guest `chmod`. */
+  chmod?(id: string, path: string, mode: number): Promise<void>;
 }
 
 export interface Preview {

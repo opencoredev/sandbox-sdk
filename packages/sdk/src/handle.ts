@@ -7,7 +7,22 @@ import type {
   TerminalOptions,
 } from "./provider.js";
 import type { CreateOptions, SandboxBase } from "./types.js";
-import { Redactor, SandboxError, invalid, scrubCredentials, withheldErrors } from "./errors.js";
+import {
+  Redactor,
+  SandboxError,
+  invalid,
+  scrubCredentials,
+  withheldErrors,
+  type ErrorCode,
+} from "./errors.js";
+import {
+  cleanOptionalTelemetry,
+  cleanTelemetryText,
+  emitSandboxEvent,
+  type FileOperation,
+  type SandboxEvent,
+  type SandboxEventBase,
+} from "./events.js";
 import { attachHandle, detachHandle, forgetSandbox, withKeyLock } from "./keys.js";
 import { makeRun, chunkRedactor, defaults, pathOf, secretRecoveryCommand } from "./run.js";
 import { quote } from "./shared/shell.js";
@@ -219,22 +234,83 @@ export async function makeHandle<N>(
     await ready().finally(check);
   };
 
-  const files = makeFiles(provider, info.id, redactor, check, ready);
+  const onEvent = options.onEvent;
+
+  const baseEvent = (
+    started: number,
+    outcome: "ok" | "error",
+    errorCode?: ErrorCode,
+  ): SandboxEventBase => {
+    const event = {
+      timestamp: Date.now(),
+      provider: cleanTelemetryText(redactor, provider.name),
+      // Omit provider-supplied sandboxId while lazy secret recovery is pending.
+      sandboxId: recovered ? cleanTelemetryText(redactor, info.id) : undefined,
+      durationMs: Date.now() - started,
+      outcome,
+      errorCode: outcome === "error" ? (errorCode ?? "provider") : undefined,
+    };
+
+    return event;
+  };
+
+  const emit = (event: SandboxEvent) => emitSandboxEvent(onEvent, event);
+
+  const observeFile = async <T>(
+    operation: FileOperation,
+    path: string | undefined,
+    action: () => Promise<T>,
+  ): Promise<T> => {
+    if (!onEvent) return action();
+    const started = Date.now();
+
+    try {
+      const value = await action();
+      emit({
+        ...baseEvent(started, "ok"),
+        type: "sandbox.file",
+        operation,
+        path: recovered ? cleanOptionalTelemetry(redactor, path) : undefined,
+      });
+
+      return value;
+    } catch (error) {
+      emit({
+        ...baseEvent(started, "error", error instanceof SandboxError ? error.code : "provider"),
+        type: "sandbox.file",
+        operation,
+        path: recovered ? cleanOptionalTelemetry(redactor, path) : undefined,
+      });
+      throw error;
+    }
+  };
+
+  // Internal file handle for create-time bookkeeping skips user telemetry.
+  const internalFiles = makeFiles(provider, info.id, redactor, check, ready);
+
+  const files = makeFiles(
+    provider,
+    info.id,
+    redactor,
+    check,
+    ready,
+    onEvent ? observeFile : undefined,
+  );
 
   const namesPath = "/tmp/.sandbox-sdk/secret-names.json";
 
   if (created) {
-    if (options.trackChanges) await files.mark("start");
+    if (options.trackChanges) await internalFiles.mark("start");
     // A restored snapshot may carry the source's records. Overwrite or drop them.
     // A snapshot without a start mark is the usual case; any other failure would leave a stale one.
     else if (options.from !== undefined)
-      await removeIfPresent(files, "/tmp/.sandbox-sdk/marks/start.json");
+      await removeIfPresent(internalFiles, "/tmp/.sandbox-sdk/marks/start.json");
     const names = Object.keys(options.secrets ?? {});
 
     if ((names.length || options.from !== undefined) && !provider.recordsSecretNames) {
       const record = JSON.stringify(names);
 
-      if (provider.files.writeCreatesParents) await files.write(namesPath, record);
+      if (provider.files.writeCreatesParents) await internalFiles.write(namesPath, record);
       else {
         // Names are validated identifiers, so mkdir and write fit in one quoted exec.
         const result = await provider.exec(info.id, {
@@ -264,6 +340,40 @@ export async function makeHandle<N>(
       bytesOut += bytes;
     },
     guard,
+    onEvent
+      ? (obs) => {
+          const base = baseEvent(
+            Date.now() - obs.durationMs,
+            obs.error ? "error" : "ok",
+            obs.error?.code,
+          );
+
+          const command = recovered ? cleanTelemetryText(redactor, obs.command) : "[REDACTED]";
+          const cwd = recovered ? cleanTelemetryText(redactor, obs.cwd) : "[REDACTED]";
+
+          if (obs.result) {
+            emit({
+              ...base,
+              durationMs: obs.durationMs,
+              type: "sandbox.run",
+              command,
+              cwd,
+              ok: obs.result.ok,
+              exitCode: obs.result.exitCode,
+              timedOut: obs.result.timedOut,
+              truncated: obs.result.truncated,
+            });
+          } else {
+            emit({
+              ...base,
+              durationMs: obs.durationMs,
+              type: "sandbox.run",
+              command,
+              cwd,
+            });
+          }
+        }
+      : undefined,
   );
 
   const processes = makeProcesses(
@@ -613,14 +723,106 @@ export async function makeHandle<N>(
       files,
       redactor,
     ),
-    start: (command, options) => safe(async () => gate(await processes.start(command, options))),
+    start: async (command, startOptions) => {
+      const started = Date.now();
+      const signal = startOptions?.signal;
+
+      const makeStartAborted = () => {
+        const error = new SandboxError("Process start aborted.", { code: "aborted" });
+
+        return recovered
+          ? error
+          : makeWithheld("Process start aborted while recovering sandbox secrets.", error, true);
+      };
+
+      const awaitRecovery = async (): Promise<void> => {
+        check();
+
+        if (signal?.aborted) throw makeStartAborted();
+
+        if (!signal) {
+          await guard();
+
+          return;
+        }
+
+        let onAbort: (() => void) | undefined;
+
+        const aborted = new Promise<"aborted">((resolve) => {
+          onAbort = () => resolve("aborted");
+          signal.addEventListener("abort", onAbort, { once: true });
+        });
+
+        const guardOutcome = (async () => {
+          try {
+            await guard();
+
+            return { ok: true as const };
+          } catch (error) {
+            return { ok: false as const, error };
+          }
+        })();
+
+        try {
+          const outcome = await Promise.race([guardOutcome, aborted]);
+
+          if (outcome === "aborted" || signal.aborted) throw makeStartAborted();
+
+          if (!outcome.ok) throw outcome.error;
+        } finally {
+          if (onAbort) signal.removeEventListener("abort", onAbort);
+        }
+      };
+
+      try {
+        const proc = await direct(async () => {
+          await awaitRecovery();
+
+          return gate(await processes.start(command, startOptions));
+        });
+
+        emit({
+          ...baseEvent(started, "ok"),
+          type: "sandbox.start",
+          name: recovered ? cleanTelemetryText(redactor, proc.name) : undefined,
+          command: recovered ? cleanTelemetryText(redactor, command) : "[REDACTED]",
+          ready: proc.ready,
+        });
+
+        return proc;
+      } catch (error) {
+        emit({
+          ...baseEvent(started, "error", error instanceof SandboxError ? error.code : "provider"),
+          type: "sandbox.start",
+          name: recovered ? cleanOptionalTelemetry(redactor, startOptions?.name) : undefined,
+          command: recovered ? cleanTelemetryText(redactor, command) : "[REDACTED]",
+        });
+        throw error;
+      }
+    },
     process(name) {
       check();
 
       return gate(processes.process(name));
     },
     processes: () => safe(() => processes.processes()),
-    preview: (port, options) => safe(() => processes.preview(port, options)),
+    preview: async (port, previewOptions) => {
+      const started = Date.now();
+
+      try {
+        const preview = await safe(() => processes.preview(port, previewOptions));
+        emit({ ...baseEvent(started, "ok"), type: "sandbox.preview", port });
+
+        return preview;
+      } catch (error) {
+        emit({
+          ...baseEvent(started, "error", error instanceof SandboxError ? error.code : "provider"),
+          type: "sandbox.preview",
+          port,
+        });
+        throw error;
+      }
+    },
     usage: () =>
       direct(async () => ({
         ...(await provider.usage?.(info.id)),
@@ -631,20 +833,28 @@ export async function makeHandle<N>(
       })),
     async close() {
       if (closed || destroyed) return;
+      const started = Date.now();
 
       closing ??= (async () => {
         // Adapters key local resources by sandbox ID, so another open handle still needs them.
         const last = release();
 
+        // Advance the close epoch before provider.close() detaches provider-local monitors so any
+        // pre-close hooks or in-flight launches are invalidated once close commits, while launches
+        // started by a concurrent reattach keep a newer epoch and remain live.
+        const closeToken = last && provider.close ? processes.beginProviderClose() : undefined;
+
         try {
           if (last) await provider.close?.(info.id);
         } catch (error) {
+          if (closeToken) processes.cancelProviderClose(closeToken);
           holding = true;
           attachHandle(provider, info.id);
           throw error;
         }
 
         files[Symbol.dispose]();
+        processes.dispose(false, closeToken);
         closed = true;
       })().finally(() => {
         closing = undefined;
@@ -652,29 +862,43 @@ export async function makeHandle<N>(
 
       try {
         await closing;
+        emit({ ...baseEvent(started, "ok"), type: "sandbox.close" });
       } catch (error) {
-        throw redactor.error(error, provider.name, info.id);
+        const mapped = redactor.error(error, provider.name, info.id);
+        emit({ ...baseEvent(started, "error", mapped.code), type: "sandbox.close" });
+        throw mapped;
       }
     },
     async destroy() {
       if (destroyed) return;
+      const started = Date.now();
 
       try {
         forgetSandbox(provider, info.id);
         await provider.destroy(info.id);
         files[Symbol.dispose]();
+        processes.dispose(true);
         destroyed = true;
         release();
         const key = options.key;
         const locator = options.locator;
 
         // Under the creation lock, so a replacement created meanwhile keeps its entry.
+        // Never inherit create-time `options.signal`: an expired creation timeout must not block destroy().
         if (key && locator?.delete)
-          await withKeyLock(provider, key, options, async () => {
-            if ((await locator.get(key)) === info.id) await locator.delete?.(key);
-          });
+          await withKeyLock(
+            provider,
+            key,
+            { keyMode: options.keyMode, locator: options.locator },
+            async () => {
+              if ((await locator.get(key)) === info.id) await locator.delete?.(key);
+            },
+          );
+        emit({ ...baseEvent(started, "ok"), type: "sandbox.destroy" });
       } catch (error) {
-        throw redactor.error(error, provider.name, info.id);
+        const mapped = redactor.error(error, provider.name, info.id);
+        emit({ ...baseEvent(started, "error", mapped.code), type: "sandbox.destroy" });
+        throw mapped;
       }
     },
     async [Symbol.asyncDispose]() {
@@ -687,21 +911,69 @@ export async function makeHandle<N>(
 
   if (provider.capabilities.has("pause") && pause && resume)
     Object.assign(box, {
-      pause: () => direct(() => pause.call(provider, info.id)),
-      resume: () => direct(() => resume.call(provider, info.id)),
+      pause: async () => {
+        const started = Date.now();
+
+        try {
+          await direct(() => pause.call(provider, info.id));
+          emit({ ...baseEvent(started, "ok"), type: "sandbox.pause" });
+        } catch (error) {
+          emit({
+            ...baseEvent(started, "error", error instanceof SandboxError ? error.code : "provider"),
+            type: "sandbox.pause",
+          });
+          throw error;
+        }
+      },
+      resume: async () => {
+        const started = Date.now();
+
+        try {
+          await direct(() => resume.call(provider, info.id));
+          emit({ ...baseEvent(started, "ok"), type: "sandbox.resume" });
+        } catch (error) {
+          emit({
+            ...baseEvent(started, "error", error instanceof SandboxError ? error.code : "provider"),
+            type: "sandbox.resume",
+          });
+          throw error;
+        }
+      },
     });
 
   if (provider.capabilities.has("snapshot") && snapshot)
     Object.assign(box, {
-      snapshot: (options?: SnapshotOptions) =>
-        direct(async () => {
-          const expiresInMs = options?.expiresInMs;
+      snapshot: async (snapshotOptions?: SnapshotOptions) => {
+        const started = Date.now();
 
-          if (expiresInMs !== undefined && (!Number.isSafeInteger(expiresInMs) || expiresInMs < 0))
-            invalid("expiresInMs must be a non-negative integer of milliseconds");
+        try {
+          const saved = await direct(async () => {
+            const expiresInMs = snapshotOptions?.expiresInMs;
 
-          return snapshot.call(provider, info.id, options);
-        }),
+            if (
+              expiresInMs !== undefined &&
+              (!Number.isSafeInteger(expiresInMs) || expiresInMs < 0)
+            )
+              invalid("expiresInMs must be a non-negative integer of milliseconds");
+
+            return snapshot.call(provider, info.id, snapshotOptions);
+          });
+
+          emit({
+            ...baseEvent(started, "ok"),
+            type: "sandbox.snapshot",
+            snapshotId: recovered ? cleanTelemetryText(redactor, saved.id) : undefined,
+          });
+
+          return saved;
+        } catch (error) {
+          emit({
+            ...baseEvent(started, "error", error instanceof SandboxError ? error.code : "provider"),
+            type: "sandbox.snapshot",
+          });
+          throw error;
+        }
+      },
     });
 
   if (provider.capabilities.has("terminal") && terminal)

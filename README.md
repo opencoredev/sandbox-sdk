@@ -12,7 +12,7 @@
   <a href="./packages/sdk/CHANGELOG.md">Changelog</a>
 </p>
 
-Sandbox SDK gives your server-side TypeScript one API for creating sandboxes, running commands, editing files and serving previews. The same code runs on 15 cloud providers, including E2B, Daytona, Vercel Sandbox and Upstash Box, in Docker on your own machine, or in agentOS inside your Node.js process. Switching providers means changing one import.
+Sandbox SDK gives your server-side TypeScript one API for creating sandboxes, running commands, editing files and serving previews. The same code runs on 21 cloud providers, including E2B, Daytona, Vercel Sandbox and Upstash Box, in Docker on your own machine, or in agentOS inside your Node.js process. Switching providers means changing one import.
 
 > [!NOTE]
 > Coming from 0.2? 1.0 changes the API. [Upgrade from 0.2](https://sandbox-sdk.app/docs/upgrade-from-0-2) walks through each change.
@@ -23,7 +23,7 @@ Sandbox SDK gives your server-side TypeScript one API for creating sandboxes, ru
 npm install @opencoredev/sandbox-sdk
 ```
 
-It needs Node.js 22+ or Bun 1.3+ on a server; edge runtimes such as Cloudflare Workers are not supported. E2B, Daytona, Freestyle, Superserve, Instabox, Boat and Sandboxer call their HTTP API directly and need nothing else. The other providers load their own SDK as an optional peer, so you install only the ones you use, such as `npm install @vercel/sandbox`.
+It needs Node.js 22+ or Bun 1.3+ on a server; edge runtimes such as Cloudflare Workers are not supported. E2B, Daytona, Freestyle, Superserve, Instabox, Maritime, Styne, Buddy, Agent 37, Boat and Sandboxer call their HTTP API directly and need nothing else. The other providers load their own SDK as an optional peer, so you install only the ones you use, such as `npm install @vercel/sandbox`.
 
 ## Quickstart
 
@@ -46,7 +46,7 @@ For a real Linux machine, swap the provider. Nothing else changes.
 import { createSandbox } from "@opencoredev/sandbox-sdk";
 import { e2b } from "@opencoredev/sandbox-sdk/e2b";
 
-// Reads E2B_API_KEY from the environment. Run `npm install e2b` first.
+// Reads E2B_API_KEY from the environment. No extra package needed.
 await using box = await createSandbox(e2b());
 
 await box.files.write("hello.py", "print('hello from the sandbox')");
@@ -58,15 +58,17 @@ console.log(result.stdout); // "hello from the sandbox\n"
 
 ## What a sandbox can do
 
-| Task                                          | API                                                             |
-| --------------------------------------------- | --------------------------------------------------------------- |
-| Run a command, stream its output, time it out | `box.run("npm test")`, `` box.$`git checkout ${branch}` ``      |
-| Read, write, edit and search files            | `box.files.write()`, `read()`, `edit()`, `search()`, `upload()` |
-| Start a dev server and wait until it answers  | `box.start("npm run dev", { ready: { port: 3000 } })`           |
-| Get a URL for a port                          | `box.preview(3000)`                                             |
-| Clone, commit and push without leaking tokens | `box.git.clone()`, `commit()`, `push()`                         |
-| Pause, resume and snapshot                    | `box.pause()`, `box.resume()`, `box.snapshot()`                 |
-| Find the same sandbox on the next request     | `createSandbox(provider, { key: "user:123" })`                  |
+| Task                                          | API                                                                                                        |
+| --------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| Run a command, stream its output, time it out | `box.run("npm test")`, `` box.$`git checkout ${branch}` ``                                                 |
+| Read, write, edit, copy, move, chmod, search  | `box.files.write()`, `append()`, `read()`, `edit()`, `copy()`, `move()`, `chmod()`, `search()`, `upload()` |
+| Start a dev server and wait until it answers  | `box.start("npm run dev", { ready: { port: 3000 } })`                                                      |
+| Get a URL for a port                          | `box.preview(3000)`                                                                                        |
+| Clone, commit and push without leaking tokens | `box.git.clone()`, `commit()`, `push()`                                                                    |
+| Pause, resume and snapshot                    | `box.pause()`, `box.resume()`, `box.snapshot()`                                                            |
+| Find the same sandbox on the next request     | `createSandbox(provider, { key: "user:123" })`                                                             |
+| Retry and observe lifecycle events            | `withRetry()`, `createSandbox(provider, { onEvent })`                                                      |
+| Drive sandboxes from the terminal or MCP      | `npx @opencoredev/sandbox-sdk doctor\|run\|mcp`, `/mcp`                                                    |
 
 Pause and snapshot exist only on providers that support them, and TypeScript knows which ones do. Every failure is a `SandboxError` with a `code` you can branch on. The [package README](./packages/sdk/README.md) covers the full API.
 
@@ -74,10 +76,10 @@ Pause and snapshot exist only on providers that support them, and TypeScript kno
 
 `sandboxTools` turns a sandbox into tools an agent can call: `run`, `read_file`, `write_file`, `edit_file`, and background process control. Secrets you register never reach the model.
 
-This example uses the AI SDK and E2B. Install them next to the SDK:
+This example uses the AI SDK and E2B. Install `ai` and `zod` next to the SDK (E2B calls its HTTP API directly and needs no extra package):
 
 ```sh
-npm install ai zod e2b
+npm install ai zod
 ```
 
 The model string goes through the Vercel AI Gateway, so set `AI_GATEWAY_API_KEY` on your server along with `E2B_API_KEY`. Any AI SDK provider works in its place.
@@ -99,7 +101,20 @@ const { text } = await generateText({
 });
 ```
 
-The same tools come for Mastra (`/mastra`), the OpenAI Agents SDK (`/openai`) and any other framework (`/tools`). See [agent tools](https://sandbox-sdk.app/docs/reference/agent-tools) for the options.
+The same tools come for Mastra (`/mastra`), the OpenAI Agents SDK (`/openai`), zero-dependency MCP (`/mcp`), and any other framework (`/tools`). See [agent tools](https://sandbox-sdk.app/docs/reference/agent-tools) and [MCP](https://sandbox-sdk.app/docs/integrations/mcp) for options.
+
+## CLI and MCP
+
+Use the built-in `sandbox-sdk` CLI to verify your environment, run commands, inspect sandboxes, or expose a sandbox over MCP stdio with zero extra packages:
+
+```sh
+npx @opencoredev/sandbox-sdk doctor
+npx @opencoredev/sandbox-sdk providers --configured
+npx @opencoredev/sandbox-sdk run --provider memory "echo hello"
+SANDBOX_PROVIDER=e2b npx @opencoredev/sandbox-sdk mcp
+```
+
+See the [CLI reference](https://sandbox-sdk.app/docs/reference/cli) for all flags, `--secret-env` handling, and exit codes.
 
 ## Providers
 
@@ -111,6 +126,7 @@ The same tools come for Mastra (`/mastra`), the OpenAI Agents SDK (`/openai`) an
 | [Modal](https://sandbox-sdk.app/docs/providers/modal)                  | `@opencoredev/sandbox-sdk/modal`        | `modal`                       |
 | [Baseten](https://sandbox-sdk.app/docs/providers/baseten)              | `@opencoredev/sandbox-sdk/baseten`      | `@basetenlabs/sandbox`        |
 | [Instabox](https://sandbox-sdk.app/docs/providers/instabox)            | `@opencoredev/sandbox-sdk/instabox`     | nothing                       |
+| [Archil](https://sandbox-sdk.app/docs/providers/archil)                | `@opencoredev/sandbox-sdk/archil`       | `disk`                        |
 | [Maritime](https://sandbox-sdk.app/docs/providers/maritime)            | `@opencoredev/sandbox-sdk/maritime`     | nothing                       |
 | [Buddy](https://sandbox-sdk.app/docs/providers/buddy)                  | `@opencoredev/sandbox-sdk/buddy`        | nothing                       |
 | [Agent 37](https://sandbox-sdk.app/docs/providers/agent37)             | `@opencoredev/sandbox-sdk/agent37`      | nothing                       |

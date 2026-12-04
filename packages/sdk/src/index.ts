@@ -17,7 +17,18 @@ import type {
   SandboxBase,
 } from "./types.js";
 import { SandboxError, Redactor, invalid, isNotFound } from "./errors.js";
-import { forgetKey, forgetSandbox, knownKey, rememberKey, withKeyLock } from "./keys.js";
+import { observeAcquire } from "./events.js";
+import {
+  destroyWithRetry,
+  forgetKey,
+  forgetSandbox,
+  knownKey,
+  rememberKey,
+  rollbackOwnedSandbox,
+  trackCleanup,
+  untilAborted,
+  withKeyLock,
+} from "./keys.js";
 
 export { SandboxError } from "./errors.js";
 
@@ -61,7 +72,15 @@ export type {
 
 export type { NativeApi, NativeRequestOptions, HttpMethod } from "./native.js";
 
-export type { Files, FileDiff, FileEvent } from "./files.js";
+export type { Files, FileDiff, FileEvent, CopyOptions, MoveOptions } from "./files.js";
+
+export type {
+  SandboxEvent,
+  SandboxEventBase,
+  SandboxEventListener,
+  SandboxFileEvent,
+  FileOperation,
+} from "./events.js";
 
 export type {
   ProcessHandle,
@@ -157,31 +176,6 @@ function validate(provider: Provider, options: CreateOptions) {
       invalid("Timeouts must be positive milliseconds");
 }
 
-/** Waits for a lookup, or rejects `aborted` as soon as `signal` fires. Only for calls that change nothing. */
-async function untilAborted<T>(work: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
-  if (!signal) return work;
-  let abort = () => {};
-
-  const cancellation = new Promise<never>((_, reject) => {
-    abort = () =>
-      reject(
-        new SandboxError(
-          "Creation aborted. The signal was cancelled during the key lookup. Retry with a fresh signal.",
-          { code: "aborted" },
-        ),
-      );
-    signal.addEventListener("abort", abort, { once: true });
-
-    if (signal.aborted) abort();
-  });
-
-  try {
-    return await Promise.race([work, cancellation]);
-  } finally {
-    signal.removeEventListener("abort", abort);
-  }
-}
-
 export function createSandbox<P extends Provider>(
   provider: P,
   options?: CreateOptions,
@@ -193,25 +187,53 @@ export async function createSandbox(
   const redactor = new Redactor();
   redactor.add(Object.values(options.secrets ?? {}));
 
-  async function acquire() {
+  let commitRollback: ((reconcileLocator: boolean) => Promise<boolean>) | undefined;
+
+  async function acquire(holdLock: (work: Promise<unknown>) => void = () => {}) {
     let owned: SandboxInfo | undefined;
+
+    const abortErr = (detail: string) =>
+      new SandboxError(`Creation aborted. ${detail} Retry with a fresh signal.`, {
+        code: "aborted",
+      });
+
+    const cleanErr = (ok: boolean, msg = "Late sandbox destroyed.") =>
+      abortErr(ok ? msg : "Cleanup unconfirmed; inspect your provider.");
+
+    const dropOwned = async (handle?: SandboxBase<unknown>): Promise<boolean> => {
+      const oid = owned?.id;
+      owned = undefined;
+
+      if (!oid) {
+        if (handle) await handle.close().catch(() => {});
+
+        return true;
+      }
+
+      return rollbackOwnedSandbox(
+        provider,
+        oid,
+        options,
+        false,
+        handle ? () => handle.close() : undefined,
+      );
+    };
 
     try {
       validate(provider, options);
 
-      if (options.signal?.aborted)
-        throw new SandboxError(
-          "Creation aborted. Signal was already aborted. Retry with a fresh signal.",
-          { code: "aborted" },
-        );
+      if (options.signal?.aborted) throw abortErr("Signal was already aborted.");
       let info: SandboxInfo | undefined;
 
       if (options.key) {
-        const stored = (await options.locator?.get(options.key)) ?? knownKey(provider, options.key);
+        const stored =
+          (options.locator
+            ? await untilAborted(options.locator.get(options.key), options.signal)
+            : undefined) ?? knownKey(provider, options.key);
 
         if (stored) {
           try {
-            info = await provider.connect(stored);
+            info = await untilAborted(provider.connect(stored), options.signal);
           } catch (error) {
             if (!(error instanceof SandboxError) || error.code !== "not_found") throw error;
             forgetKey(provider, options.key);
@@ -247,6 +269,7 @@ export async function createSandbox(
           locator: _locator,
           keyMode: _keyMode,
           trackChanges: _trackChanges,
+          onEvent: _onEvent,
           ...input
         } = options;
 
@@ -282,32 +305,34 @@ export async function createSandbox(
           let abort = () => {};
 
           const cancellation = new Promise<never>((_, reject) => {
-            abort = () =>
-              reject(
-                new SandboxError(
-                  "Creation aborted. The signal was cancelled. Any late sandbox will be destroyed.",
-                  { code: "aborted" },
-                ),
-              );
+            abort = () => reject(abortErr("Any late sandbox will be destroyed."));
             signal.addEventListener("abort", abort, { once: true });
 
             if (signal.aborted) abort();
           });
 
+          const cleanupLate = (value: SandboxInfo): Promise<boolean> =>
+            created ? destroyWithRetry(provider, value.id) : Promise.resolve(true);
+
           const arrival = pending.then(async (value) => {
-            if (signal.aborted) {
-              if (created) await provider.destroy(value.id);
-              throw new SandboxError(
-                "Creation aborted. Late sandbox destroyed. Retry with a fresh signal.",
-                { code: "aborted" },
-              );
-            }
+            if (signal.aborted) throw cleanErr(await cleanupLate(value));
 
             return value;
           });
 
           try {
             info = await Promise.race([arrival, cancellation]);
+          } catch (raceError) {
+            const late = arrival.then(
+              async (value) => {
+                await cleanupLate(value);
+              },
+              () => {},
+            );
+
+            trackCleanup(late);
+            holdLock(late);
+            throw raceError;
           } finally {
             signal.removeEventListener("abort", abort);
           }
@@ -316,37 +341,75 @@ export async function createSandbox(
         if (created) owned = info;
       }
 
-      if (options.signal?.aborted) {
-        if (owned) await provider.destroy(owned.id);
-        owned = undefined;
-        throw new SandboxError(
-          "Creation aborted. Sandbox arrived after cancellation and was destroyed. Retry with a fresh signal.",
-          { code: "aborted" },
-        );
-      }
+      if (options.signal?.aborted) throw cleanErr(await dropOwned());
 
       if (options.key) {
         await options.locator?.set(options.key, info.id);
         rememberKey(provider, options.key, info.id);
       }
 
-      const { makeHandle } = await import("./handle.js");
+      if (options.signal?.aborted) throw cleanErr(await dropOwned());
 
-      return await makeHandle(provider, info, created, options, redactor);
-    } catch (error) {
+      const { makeHandle } = await import("./handle.js");
+      const handle = await makeHandle(provider, info, created, options, redactor);
+
+      if (options.signal?.aborted) throw cleanErr(await dropOwned(handle), "Sandbox cleaned up.");
+
       if (owned) {
-        forgetSandbox(provider, owned.id);
-        // Creation already failed; that error is the one to report.
-        await provider.destroy(owned.id).catch(() => {});
+        const oid = owned.id;
+
+        commitRollback = (reconcile) =>
+          reconcile
+            ? rollbackOwnedSandbox(provider, oid, options, true, () => handle.close())
+            : handle.close().then(
+                () => true,
+                () => true,
+              );
+      } else {
+        commitRollback = () =>
+          handle.close().then(
+            () => true,
+            () => true,
+          );
       }
 
+      return handle;
+    } catch (error) {
+      await dropOwned();
       throw redactor.error(error, provider.name);
     }
   }
 
-  if (!options.key) return acquire();
-
-  return withKeyLock(provider, options.key, options, acquire);
+  return observeAcquire(
+    "sandbox.create",
+    options.onEvent,
+    redactor,
+    provider.name,
+    (box) => box.created,
+    options.key,
+    async () => {
+      try {
+        return await (options.key
+          ? withKeyLock(
+              provider,
+              options.key,
+              {
+                ...options,
+                // Lock failed after callback returned: reconcile via withLock before destroying so
+                // we never erase a replacement mapping written by another host.
+                onLockFailure: () => commitRollback?.(true) ?? Promise.resolve(true),
+                // Lock committed and released before abort was observed: another client may already
+                // own the shared keyed sandbox, so close only our handle without destroying it.
+                onPostCommitAbort: () => commitRollback?.(false) ?? Promise.resolve(true),
+              },
+              acquire,
+            )
+          : acquire());
+      } catch (error) {
+        throw redactor.error(error, provider.name);
+      }
+    },
+  );
 }
 
 export function connectSandbox<P extends Provider>(
@@ -362,27 +425,59 @@ export async function connectSandbox(
   const redactor = new Redactor();
   redactor.add(Object.values(options.secrets ?? {}));
 
-  try {
-    validate(provider, options);
-    const info = await provider.connect(id);
-    const { makeHandle } = await import("./handle.js");
+  return observeAcquire(
+    "sandbox.connect",
+    options.onEvent,
+    redactor,
+    provider.name,
+    () => options.recoverSecrets === false,
+    undefined,
+    async () => {
+      try {
+        validate(provider, options);
 
-    // A sleeping sandbox's key can't be read on such a provider, so it may be keyed: disposal closes
-    // the handle rather than destroy what may be someone's keyed sandbox.
-    const unread = provider.readsMetadataOnlyWhenRunning === true && info.state !== "running";
+        if (options.signal?.aborted)
+          throw new SandboxError(
+            "Connect aborted. Signal was already aborted. Retry with a fresh signal.",
+            { code: "aborted" },
+          );
 
-    return await makeHandle(
-      provider,
-      info,
-      false,
-      { ...options, key: info.key },
-      redactor,
-      options.recoverSecrets ?? true,
-      unread,
-    );
-  } catch (error) {
-    throw redactor.error(error, provider.name, id);
-  }
+        const info = await untilAborted(
+          provider.connect(id),
+          options.signal,
+          "Connect aborted. The signal was cancelled while connecting. Retry with a fresh signal.",
+        );
+
+        const { makeHandle } = await import("./handle.js");
+
+        // A sleeping sandbox's key can't be read on such a provider, so it may be keyed: disposal closes
+        // the handle rather than destroy what may be someone's keyed sandbox.
+        const unread = provider.readsMetadataOnlyWhenRunning === true && info.state !== "running";
+
+        const handle = await makeHandle(
+          provider,
+          info,
+          false,
+          { ...options, key: info.key },
+          redactor,
+          options.recoverSecrets ?? true,
+          unread,
+        );
+
+        if (options.signal?.aborted) {
+          await handle.close().catch(() => {});
+          throw new SandboxError(
+            "Connect aborted. Handle closed after cancellation. Retry with a fresh signal.",
+            { code: "aborted" },
+          );
+        }
+
+        return handle;
+      } catch (error) {
+        throw redactor.error(error, provider.name, id);
+      }
+    },
+  );
 }
 
 export async function listSandboxes(

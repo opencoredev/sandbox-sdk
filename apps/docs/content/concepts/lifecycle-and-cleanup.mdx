@@ -119,7 +119,7 @@ console.log(usage.runningMs, usage.commands, usage.bytesOut);
 
 ## Cancel creation
 
-Pass `signal` to stop waiting for a slow create. If the provider finishes creating the sandbox after you aborted, the SDK destroys it, so an abandoned create never leaks a running sandbox.
+Pass `signal` to stop waiting for a slow create. If the provider finishes creating the sandbox after you aborted, the SDK destroys it (retrying transient destroy failures with short backoff); if the provider remains unreachable during cleanup, use `reapSandboxes` or provider TTLs as a backstop.
 
 ```ts
 import { createSandbox } from "@opencoredev/sandbox-sdk";
@@ -129,3 +129,28 @@ await using box = await createSandbox(e2b(), { signal: AbortSignal.timeout(30_00
 ```
 
 The call throws `SandboxError` with code `aborted` when the signal fires first.
+
+## Retries and observability
+
+Wrap retryable operations with `withRetry` to honor exponential backoff and provider `Retry-After` headers without retrying `outcome_unknown` writes. Pass `onEvent` to observe create, commands, files, process starts, previews, pause/resume, snapshots, close, and destroy with redacted payloads:
+
+```ts
+import { createSandbox, withRetry, type SandboxEvent } from "@opencoredev/sandbox-sdk";
+import { e2b } from "@opencoredev/sandbox-sdk/e2b";
+
+const events: SandboxEvent[] = [];
+
+await using box = await withRetry(() =>
+  createSandbox(e2b(), {
+    key: "user:123",
+    onEvent: (event) => {
+      events.push(event);
+    },
+  }),
+);
+
+await box.run("node --version");
+console.log(events.map((event) => `${event.type}:${event.outcome}`));
+```
+
+Observer exceptions and rejected promises are ignored so telemetry never breaks sandbox execution. On connected or reused handles where lazy secret recovery has not yet run, provider-supplied IDs are omitted from events until recovery finishes.

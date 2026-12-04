@@ -1,7 +1,7 @@
 // Packs the SDK, installs the tarball into a fresh npm project with no provider peer (e2b needs none),
 // and checks every package.json export at runtime and under four tsc configurations.
 // Subpaths come from the exports map, so new entries are covered without edits here.
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { builtinModules } from "node:module";
 import { dirname, join, relative, resolve } from "node:path";
@@ -33,6 +33,8 @@ function sh(command: string, args: string[], options: { cwd: string; timeoutMs: 
 
   return {
     ok: result.status === 0,
+    stdout: result.stdout ?? "",
+    stderr: result.stderr ?? "",
     output: `${result.stdout ?? ""}${result.stderr ?? ""}`,
     timedOut: result.error !== undefined,
   };
@@ -47,6 +49,17 @@ function must(command: string, args: string[], options: { cwd: string; timeoutMs
   }
 
   return result.output;
+}
+
+function mustStdout(command: string, args: string[], options: { cwd: string; timeoutMs: number }) {
+  const result = sh(command, args, options);
+
+  if (!result.ok) {
+    console.error(result.output);
+    throw new Error(`${command} ${args.join(" ")} failed${result.timedOut ? " (timed out)" : ""}`);
+  }
+
+  return result.stdout;
 }
 
 function check(label: string, ok: boolean, detail = "") {
@@ -70,7 +83,7 @@ const packOutput = z.tuple(
 // Step 1 already built, and the prepack build would print into the JSON output.
 const packed = packOutput.safeParse(
   JSON.parse(
-    must("npm", ["pack", "--json", "--ignore-scripts", "--pack-destination", packDir], {
+    mustStdout("npm", ["pack", "--json", "--ignore-scripts", "--pack-destination", packDir], {
       cwd: sdkDir,
       timeoutMs: 120_000,
     }),
@@ -108,12 +121,13 @@ const subpaths = Object.entries(pkg.exports).flatMap(([subpath, target]) =>
   isConditionalExport(target) ? [{ subpath, types: target.types, js: target.default }] : [],
 );
 
-const missingTargets = subpaths
-  .flatMap((entry) => [entry.types, entry.js])
-  .filter((target) => !tarFiles.has(target.replace(/^\.\//, "")));
+const missingTargets = [
+  ...subpaths.flatMap((entry) => [entry.types, entry.js]),
+  ...Object.values(pkg.bin ?? {}),
+].filter((target) => !tarFiles.has(target.replace(/^\.\//, "")));
 
 check(
-  "every exports target ships in the tarball",
+  "every exports and bin target ships in the tarball",
   missingTargets.length === 0,
   missingTargets.join(", "),
 );
@@ -249,6 +263,19 @@ for (const row of rows) {
   );
 }
 
+const mcpRow = rows.find((row) => row.subpath === "./mcp");
+
+check(
+  "./mcp has zero eager, lazy, and type peer dependencies",
+  mcpRow !== undefined &&
+    mcpRow.runtime.eager.length === 0 &&
+    mcpRow.runtime.lazy.length === 0 &&
+    mcpRow.typePeers.length === 0,
+  mcpRow
+    ? `eager=[${mcpRow.runtime.eager.join(",")}] lazy=[${mcpRow.runtime.lazy.join(",")}] types=[${mcpRow.typePeers.join(",")}]`
+    : "missing ./mcp export",
+);
+
 // Step 3a: runtime import of every subpath. A missing eager peer must fail by naming the peer;
 // a missing lazy peer must load, then fail on first use with the SDK's install hint.
 for (const row of rows) {
@@ -335,6 +362,58 @@ writeFileSync(
 const run = sh("node", ["index.mjs"], { cwd: consumerDir, timeoutMs: 60_000 });
 
 check("node index.mjs (memory provider switch)", run.ok, run.output.trim());
+
+// Step 3b+: CLI bin shim from the installed tarball.
+const cliBin = join(consumerDir, "node_modules/.bin/sandbox-sdk");
+const cliVer = sh(cliBin, ["--version"], { cwd: consumerDir, timeoutMs: 30_000 });
+
+check("CLI bin --version", cliVer.ok && cliVer.output.trim() === pkg.version, cliVer.output.trim());
+
+const cliRun = sh(cliBin, ["run", "--provider", "memory", "echo cli-tarball-ok"], {
+  cwd: consumerDir,
+  timeoutMs: 30_000,
+});
+
+check(
+  "CLI bin run --provider memory",
+  cliRun.ok && cliRun.output.trim() === "cli-tarball-ok",
+  cliRun.output.trim(),
+);
+
+const mcpExit = await new Promise<number | null>((resolveExit) => {
+  const child = spawn(cliBin, ["mcp", "--provider", "memory"], {
+    cwd: consumerDir,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+
+  let buf = "";
+  let sentTerm = false;
+
+  const timer = setTimeout(() => {
+    child.kill("SIGKILL");
+    resolveExit(-1);
+  }, 5000);
+
+  child.stdout.on("data", (chunk: Buffer) => {
+    buf += chunk.toString("utf8");
+
+    if (!sentTerm && buf.includes("\n")) {
+      sentTerm = true;
+      child.kill("SIGTERM");
+    }
+  });
+
+  child.once("exit", (code) => {
+    clearTimeout(timer);
+    resolveExit(code);
+  });
+
+  child.stdin.write(
+    `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "smoke", version: "1.0.0" } } })}\n`,
+  );
+});
+
+check("CLI bin mcp exits 130 on SIGTERM with stdin open", mcpExit === 130, `exit=${mcpExit}`);
 
 // Step 3c: type checks. Subpaths whose type peers are installed must be clean in every mode.
 const reexport = (list: Row[]) =>

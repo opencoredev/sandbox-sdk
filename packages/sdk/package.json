@@ -30,6 +30,9 @@
     "url": "git+https://github.com/opencoredev/sandbox-sdk.git",
     "directory": "packages/sdk"
   },
+  "bin": {
+    "sandbox-sdk": "./dist/cli.js"
+  },
   "files": [
     "dist",
     "README.md",
@@ -70,6 +73,10 @@
     "./openai": {
       "types": "./dist/openai.d.ts",
       "default": "./dist/openai.js"
+    },
+    "./mcp": {
+      "types": "./dist/mcp.d.ts",
+      "default": "./dist/mcp.js"
     },
     "./local": {
       "types": "./dist/providers/local/index.d.ts",
@@ -173,7 +180,7 @@
     "prepack": "bun run build",
     "typecheck": "tsc --noEmit",
     "lint": "oxlint src tests scripts",
-    "test": "timeout 240s vitest run --maxWorkers=4 && bun scripts/size.ts",
+    "test": "timeout 360s vitest run --maxWorkers=4 && bun scripts/size.ts",
     "check:size": "bun scripts/size.ts",
     "smoke:consumer": "timeout 900s bun scripts/consumer-smoke.ts",
     "smoke:consumer:nopeers": "timeout 900s bun scripts/consumer-smoke-nopeers.ts",

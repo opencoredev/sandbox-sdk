@@ -9,6 +9,7 @@ import type {
   NativeProcess,
 } from "./provider.js";
 import { SandboxError } from "./errors.js";
+import { setLongTimeout } from "./retry.js";
 
 export interface CommandContext {
   args: string[];
@@ -151,6 +152,7 @@ export function memory(options: MemoryOptions = {}): Provider<MemoryNative, "net
         type: value.data === null ? "directory" : "file",
         size: value.data?.length ?? 0,
         modifiedAt: value.modifiedAt,
+        mode: value.mode,
       };
     },
     async list(id, path) {
@@ -180,6 +182,9 @@ export function memory(options: MemoryOptions = {}): Provider<MemoryNative, "net
     },
     async mkdir(id, path) {
       mkdir(id, path);
+    },
+    async chmod(id, path, mode) {
+      node(id, path).mode = mode;
     },
   };
 
@@ -382,7 +387,7 @@ export function memory(options: MemoryOptions = {}): Provider<MemoryNative, "net
     input.signal?.addEventListener("abort", abort, { once: true });
 
     if (input.signal?.aborted) abort();
-    const timer = setTimeout(abort, input.timeoutMs);
+    const cancelTimer = setLongTimeout(abort, input.timeoutMs);
     let cwd = input.cwd;
     const env = { ...m.env, ...input.env };
     let exitCode = 0;
@@ -591,7 +596,7 @@ export function memory(options: MemoryOptions = {}): Provider<MemoryNative, "net
       }
 
       m.active.delete(controller);
-      clearTimeout(timer);
+      cancelTimer();
       input.signal?.removeEventListener("abort", abort);
     }
   }

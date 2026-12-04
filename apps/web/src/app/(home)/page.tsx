@@ -35,8 +35,8 @@ function Hero() {
         Give your agent a sandbox.
       </h1>
       <p className={styles.heroLede}>
-        Add an isolated sandbox to your app with one import. Commands, files, and git on 13
-        providers.
+        Add an isolated sandbox to your app with one import. Commands, files, and git across 21
+        cloud providers, Docker, agentOS, and Memory.
       </p>
       <Actions />
     </section>

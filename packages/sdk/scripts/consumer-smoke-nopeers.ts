@@ -58,6 +58,8 @@ function sh(command: string, args: string[], options: { cwd: string; timeoutMs: 
 
   return {
     ok: result.status === 0,
+    stdout: result.stdout ?? "",
+    stderr: result.stderr ?? "",
     output: `${result.stdout ?? ""}${result.stderr ?? ""}`,
     timedOut: result.error !== undefined,
   };
@@ -74,6 +76,17 @@ function must(command: string, args: string[], options: { cwd: string; timeoutMs
   return result.output;
 }
 
+function mustStdout(command: string, args: string[], options: { cwd: string; timeoutMs: number }) {
+  const result = sh(command, args, options);
+
+  if (!result.ok) {
+    console.error(result.output);
+    throw new Error(`${command} ${args.join(" ")} failed${result.timedOut ? " (timed out)" : ""}`);
+  }
+
+  return result.stdout;
+}
+
 function check(label: string, ok: boolean, detail = "") {
   console.log(`${ok ? "PASS" : "FAIL"} ${label}${detail ? `: ${detail}` : ""}`);
 
@@ -86,7 +99,7 @@ if (process.env.SKIP_BUILD !== "1")
 
 // Step 1 already built, and the prepack build would print into the JSON output.
 const packed: unknown = JSON.parse(
-  must("npm", ["pack", "--json", "--ignore-scripts", "--pack-destination", workDir], {
+  mustStdout("npm", ["pack", "--json", "--ignore-scripts", "--pack-destination", workDir], {
     cwd: sdkDir,
     timeoutMs: 120_000,
   }),
@@ -268,6 +281,27 @@ try {
   assert.equal(seen.length, sent, "microsandbox sends nothing without its peer");
   console.log("microsandbox refuses without its peer");
 
+  // Verify @opencoredev/sandbox-sdk/mcp runs with zero peers and shares the core redaction registry.
+  const { memory } = await import("${pkg.name}/memory");
+  const { createSandboxMcpServer } = await import("${pkg.name}/mcp");
+  const mcpSecret = "sk_nopeer_mcp_secret_987654321";
+  const mcpBox = await createSandbox(memory(), { secrets: { API_KEY: mcpSecret } });
+  try {
+    const mcpServer = createSandboxMcpServer(mcpBox, { allow: ["write_file", "read_file", "run"] });
+    const init = await mcpServer.handle({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "smoke", version: "1.0.0" } } });
+    assert.equal(init.result.protocolVersion, "2025-06-18");
+    const listed = await mcpServer.handle({ jsonrpc: "2.0", id: 2, method: "tools/list" });
+    assert.deepEqual(listed.result.tools.map(t => t.name), ["write_file", "read_file", "run"]);
+    await mcpServer.handle({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "write_file", arguments: { path: "s.txt", content: "k=" + mcpSecret } } });
+    const read = await mcpServer.handle({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "read_file", arguments: { path: "s.txt" } } });
+    assert.equal(read.result.isError, false);
+    assert.ok(!read.result.content[0].text.includes(mcpSecret), "MCP read_file must redact secrets");
+    assert.ok(read.result.content[0].text.includes("[REDACTED]"), "MCP read_file must emit redaction marker");
+  } finally {
+    await mcpBox.destroy();
+  }
+  console.log("mcp ok without peers");
+
   console.log("native api ok on " + (globalThis.Bun ? "bun " + Bun.version : "node " + process.version));
 } finally {
   server.close();
@@ -302,6 +336,7 @@ console.log("providers ok: ${noPeerProviders.join(", ")}");
 writeFileSync(join(consumerDir, "native.mjs"), app);
 
 const passed = (output: string) =>
+  output.includes("mcp ok without peers") &&
   output.includes("native api ok") &&
   output.includes(`providers ok: ${noPeerProviders.join(", ")}`);
 
@@ -401,7 +436,7 @@ const modes = [
 
 // Subpaths whose types must compile with no peer installed: the no-peer providers, and adapters whose
 // public types never name their peer's.
-const typedWithoutPeers = [...noPeerProviders, "microsandbox"];
+const typedWithoutPeers = [...noPeerProviders, "microsandbox", "mcp"];
 
 const providerFiles = typedWithoutPeers.map((subpath) => {
   const file = `provider-${subpath}.ts`;

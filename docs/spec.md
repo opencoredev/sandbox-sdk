@@ -138,9 +138,13 @@ const p = await box.preview(3000, { path: "/", waitMs: 10_000 }); // { url, head
 ```ts
 await box.files.write("app/index.ts", code);                  // string | Uint8Array; creates dirs
 await box.files.write({ "a.ts": "...", "b/c.ts": "..." });     // many at once
+await box.files.append("logs/run.log", "line\n", { mode: 0o600 }); // atomic O_APPEND on POSIX
 const text = await box.files.read("app/index.ts");             // string
 const bytes = await box.files.read("logo.png", { as: "bytes" });
 await box.files.edit("app/index.ts", { find: "foo()", replace: "bar()" }); // must match exactly once
+await box.files.copy("app", "backup", { recursive: true, overwrite?: true });
+await box.files.move("backup/a.ts", "backup/b.ts", { overwrite?: false });
+await box.files.chmod("backup/b.ts", 0o640);                   // POSIX mode bits 0..0o7777
 await box.files.list("app", { recursive?: true, glob?: "**/*.ts" }); // [{ path, type, size, modifiedAt }]
 await box.files.stat(path); await box.files.exists(path); await box.files.remove(path, { recursive });
 await box.files.upload("./starter", "app", { ignore: [".git", "node_modules"] }); // tar under the hood
@@ -151,6 +155,7 @@ const diff = await box.files.changes({ since: "start" });      // { added, modif
 ```
 
 - Relative paths resolve against `/workspace`.
+- `append`, `copy`, `move`, and `chmod` reject stable symlinks and overlapping directory trees, use `dir_fd` + `O_NOFOLLOW` on POSIX guests when available (falling back to serialized per-handle read-modify-write for `append` and rollback-guarded tree copy/remove on RPC-only providers), and map partial post-mutation cleanup failures to `outcome_unknown`.
 - `watch` uses the adapter's native file events when it has the `files.watch` primitive (E2B's envd WatchDir) and polls `list` otherwise. A native watch that reports `unsupported` falls back to polling; any other failure goes to `onError` and the watch restarts after a second.
 - `edit` fails with `edit_not_found` or `edit_not_unique`, including the line numbers of the matches.
 - `changes` compares against `box.files.mark()` for a named checkpoint, or against a snapshot taken at create time when the sandbox was created with `trackChanges: true` (off by default, so creating a sandbox costs no extra round trips). It works on any provider by using git internally on a hidden index.
@@ -327,6 +332,12 @@ Each adapter is a subpath. `/ai` gives AI SDK tools, `/mastra` gives Mastra tool
 - `beforeRun(command)` can deny or rewrite a command.
 - Per-tool limits.
 - `onEvent` streams full output to the UI while the model gets the compact result. For AI SDK this uses preliminary results and `toModelOutput`.
+
+**Zero-dependency MCP server (`/mcp`) and CLI (`sandbox-sdk`):**
+
+- `@opencoredev/sandbox-sdk/mcp` shares the zero-dependency `tool-core.ts` runtime with `/tools`, requiring no `zod` or `@modelcontextprotocol/sdk`. `createSandboxMcpServer(box, options?)` enforces fail-closed handle redaction, requires a single `initialize` handshake before `tools/list` or `tools/call`, locks the negotiated protocol version (`2025-06-18`, `2025-03-26`, or `2024-11-05`), and sets typed `isError` from structured tool outcomes.
+- `serveMcpStdio(server, options?)` enforces `maxMessageBytes` (default 1 MiB) before buffering unbounded lines, bounds `maxInFlight` (16) and `maxQueued` (256) per individual request, applies output backpressure, handles `notifications/cancelled`, and aborts active requests when `signal` fires or stdout closes.
+- The `sandbox-sdk` binary ships zero runtime dependencies with `doctor`, `providers`, `run`, `exec`, `list`, and `mcp` subcommands, probing optional peers without importing them, requiring `--secret-env NAME` instead of raw `--secret`, and scrubbing secrets across stdout, stderr, JSON, label keys, and errors.
 
 ## 11. Tests, conformance, benchmarks
 

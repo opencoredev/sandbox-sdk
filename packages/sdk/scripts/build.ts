@@ -1,5 +1,6 @@
-import { readFileSync } from "node:fs";
+import { chmodSync, readFileSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
+import { join } from "node:path";
 import pkg from "../package.json" with { type: "json" };
 import { externalPackages } from "./externals.ts";
 
@@ -13,12 +14,19 @@ function isConditionalExport(target: ExportTarget): target is Exclude<ExportTarg
 // Chunk names are content hashes, so stale chunks from earlier builds would otherwise ship.
 await rm(new URL("../dist", import.meta.url), { recursive: true, force: true });
 
-// Entry points come from package.json exports so each subpath only needs one entry there.
-const entrypoints = Object.values(pkg.exports).flatMap((target) =>
-  isConditionalExport(target)
-    ? [target.default.replace("./dist/", "src/").replace(/\.js$/, ".ts")]
-    : [],
+// Entry points come from package.json exports and bin so each subpath and CLI binary builds together.
+const binEntries = Object.values(pkg.bin ?? {}).map((target) =>
+  target.replace("./dist/", "src/").replace(/\.js$/, ".ts"),
 );
+
+const entrypoints = [
+  ...Object.values(pkg.exports).flatMap((target) =>
+    isConditionalExport(target)
+      ? [target.default.replace("./dist/", "src/").replace(/\.js$/, ".ts")]
+      : [],
+  ),
+  ...binEntries,
+];
 
 // Every peer must be on the explicit list. The list, not peerDependencies, decides what stays external, so
 // dropping a provider SDK from the peers can never bundle the copy installed for development.
@@ -77,4 +85,14 @@ if (shimmed.length > 0) {
     `Build emitted a top-level createRequire(import.meta.url), which breaks CommonJS bundles:\n${shimmed.map((output) => `  ${output.path}`).join("\n")}\nUse the Bun version in package.json's packageManager.`,
   );
   process.exit(1);
+}
+
+// Preserve Node shebang and executable bit on every CLI bin target.
+for (const target of Object.values(pkg.bin ?? {})) {
+  const filePath = join(import.meta.dirname, "..", target);
+  const content = readFileSync(filePath, "utf8");
+
+  if (!content.startsWith("#!/usr/bin/env node\n"))
+    writeFileSync(filePath, `#!/usr/bin/env node\n${content}`);
+  chmodSync(filePath, 0o755);
 }
