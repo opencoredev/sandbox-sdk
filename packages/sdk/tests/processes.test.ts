@@ -3613,23 +3613,23 @@ test("readiness polling aborts when a replacement starts after polling has begun
   await waitBox.files.write("exit-wait-b", "1");
   expect(await waitPromise).toEqual({ exitCode: 9, signal: null });
 
-  // 6. Transient spec.json read failure during readiness ownership verification surfaces
-  // outcome_unknown (not aborted), because the process may still be running.
+  // 6. Transient readiness ownership verification error surfaces outcome_unknown (not aborted).
   const errBase = await shellProvider();
-  let failSpecOnce = true;
+  let failCheckOnce = true;
 
   const errProvider: Provider = {
     ...errBase,
-    files: {
-      ...errBase.files,
-      read: async (sandboxId, path) => {
-        if (failSpecOnce && path === "/tmp/.sandbox-sdk/procs/spec-err/spec.json") {
-          failSpecOnce = false;
-          throw new SandboxError("transient read error", { code: "provider" });
-        }
+    exec: async (sandboxId, input) => {
+      if (
+        failCheckOnce &&
+        input.command.includes("/tmp/.sandbox-sdk/procs/spec-err/spec.json") &&
+        input.command.includes("exit 44")
+      ) {
+        failCheckOnce = false;
+        throw new SandboxError("transient ownership check error", { code: "provider" });
+      }
 
-        return errBase.files.read(sandboxId, path);
-      },
+      return errBase.exec(sandboxId, input);
     },
   };
 
@@ -3645,34 +3645,35 @@ test("readiness polling aborts when a replacement starts after polling has begun
 
   await errBox.process("spec-err").stop({ graceMs: 0 });
 
-  // 7. If a process exits while readiness ownership verification is in flight, start()
+  // 7. If a process exits while readiness ownership verification is pending, start()
   // must reject with process_exited rather than publishing ready: true for a dead process.
   const deadBase = await shellProvider();
-  let releaseDeadSpec!: () => void;
-  let deadSpecHit!: () => void;
+  let releaseDeadCheck!: () => void;
+  let deadCheckHit!: () => void;
   let deadPausedOnce = false;
 
-  const deadSpecGate = new Promise<void>((resolve) => {
-    releaseDeadSpec = resolve;
+  const deadCheckGate = new Promise<void>((resolve) => {
+    releaseDeadCheck = resolve;
   });
 
-  const deadSpecPaused = new Promise<void>((resolve) => {
-    deadSpecHit = resolve;
+  const deadCheckPaused = new Promise<void>((resolve) => {
+    deadCheckHit = resolve;
   });
 
   const deadProvider: Provider = {
     ...deadBase,
-    files: {
-      ...deadBase.files,
-      read: async (sandboxId, path) => {
-        if (!deadPausedOnce && path === "/tmp/.sandbox-sdk/procs/dead-ready/spec.json") {
-          deadPausedOnce = true;
-          deadSpecHit();
-          await deadSpecGate;
-        }
+    exec: async (sandboxId, input) => {
+      if (
+        !deadPausedOnce &&
+        input.command.includes("/tmp/.sandbox-sdk/procs/dead-ready/spec.json") &&
+        input.command.includes("exit 44")
+      ) {
+        deadPausedOnce = true;
+        deadCheckHit();
+        await deadCheckGate;
+      }
 
-        return deadBase.files.read(sandboxId, path);
-      },
+      return deadBase.exec(sandboxId, input);
     },
   };
 
@@ -3687,7 +3688,7 @@ test("readiness polling aborts when a replacement starts after polling has begun
     },
   );
 
-  await deadSpecPaused;
+  await deadCheckPaused;
   await deadBox.files.write("kill-dead", "1");
 
   while (!(await deadBox.files.exists("/tmp/.sandbox-sdk/procs/dead-ready/exit"))) {
@@ -3695,6 +3696,278 @@ test("readiness polling aborts when a replacement starts after polling has begun
   }
 
   const deadCheck = expect(deadStart).rejects.toMatchObject({ code: "process_exited" });
-  releaseDeadSpec();
+  releaseDeadCheck();
   await deadCheck;
+}, 30_000);
+
+test("readiness ownership handles overlapping log replies, cross-client port replacement, failed stat, and malformed spec bytes", async () => {
+  // 1. An older "running" log reply resolving BEFORE a newer "failed" log reply must not
+  // suppress the newer "failed" status update.
+  const orderBase = await shellProvider();
+  let releaseSecondLog!: () => void;
+  let secondLogHit!: () => void;
+  let logCalls = 0;
+
+  const secondLogGate = new Promise<void>((resolve) => {
+    releaseSecondLog = resolve;
+  });
+
+  const secondLogPaused = new Promise<void>((resolve) => {
+    secondLogHit = resolve;
+  });
+
+  const orderProvider: Provider = {
+    ...orderBase,
+    exec: async (sandboxId, input) => {
+      const isLog =
+        input.command.includes("/tmp/.sandbox-sdk/procs/obs-order") &&
+        input.command.includes("printf '\\000'");
+
+      if (!isLog) return orderBase.exec(sandboxId, input);
+      logCalls++;
+
+      if (logCalls === 1) {
+        return orderBase.exec(sandboxId, input);
+      }
+
+      const result = await orderBase.exec(sandboxId, input);
+
+      if (logCalls === 2) {
+        secondLogHit();
+        await secondLogGate;
+      }
+
+      return result;
+    },
+  };
+
+  await using orderBox = await createSandbox(orderProvider);
+
+  const orderProc = await orderBox.start("while [ ! -f fail-obs ]; do sleep 0.01; done; exit 7", {
+    name: "obs-order",
+  });
+
+  // Start call 1 while running (will resolve first), then exit and start call 2 (paused).
+  let releaseFirstLog!: () => void;
+  let firstLogHit!: () => void;
+
+  const firstLogGate = new Promise<void>((resolve) => {
+    releaseFirstLog = resolve;
+  });
+
+  const firstLogPaused = new Promise<void>((resolve) => {
+    firstLogHit = resolve;
+  });
+
+  const origExec = orderProvider.exec;
+
+  orderProvider.exec = async (sandboxId, input) => {
+    const isLog =
+      input.command.includes("/tmp/.sandbox-sdk/procs/obs-order") &&
+      input.command.includes("printf '\\000'");
+
+    if (isLog && logCalls === 0) {
+      logCalls++;
+      const res = await orderBase.exec(sandboxId, input);
+      firstLogHit();
+      await firstLogGate;
+
+      return res;
+    }
+
+    return origExec(sandboxId, input);
+  };
+
+  const firstLogs = orderProc.logs();
+  await firstLogPaused;
+
+  await orderBox.files.write("fail-obs", "1");
+
+  while (!(await orderBox.files.exists("/tmp/.sandbox-sdk/procs/obs-order/exit"))) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+
+  const secondLogs = orderProc.logs();
+  await secondLogPaused;
+
+  // Release call 1 ("running") FIRST, then call 2 ("failed"): final status MUST be "failed".
+  releaseFirstLog();
+  await firstLogs;
+  expect(orderProc.status).toBe("running");
+
+  releaseSecondLog();
+  await secondLogs;
+  expect(orderProc.status).toBe("failed");
+
+  // 2. Cross-client replacement during final port readiness check rejects original launch aborted.
+  const portBase = await shellProvider();
+  let releasePortCheck!: () => void;
+  let portCheckHit!: () => void;
+  let portPausedOnce = false;
+
+  const portCheckGate = new Promise<void>((resolve) => {
+    releasePortCheck = resolve;
+  });
+
+  const portCheckPaused = new Promise<void>((resolve) => {
+    portCheckHit = resolve;
+  });
+
+  const portProviderA: Provider = {
+    ...portBase,
+    previewMode: "placeholder",
+    exec: async (sandboxId, input) => {
+      if (
+        !portPausedOnce &&
+        input.command.includes("/tmp/.sandbox-sdk/procs/port-race/spec.json") &&
+        input.command.includes("exit 44")
+      ) {
+        portPausedOnce = true;
+        portCheckHit();
+        await portCheckGate;
+      }
+
+      return portBase.exec(sandboxId, input);
+    },
+  };
+
+  const portProviderB: Provider = { ...portBase, previewMode: "placeholder" };
+  await using portBoxA = await createSandbox(portProviderA);
+
+  const portStartA = portBoxA.start("sleep 60", {
+    name: "port-race",
+    ready: { port: 3000 },
+    readyTimeoutMs: 5_000,
+  });
+
+  await portCheckPaused;
+
+  await using portBoxB = await connectSandbox(portProviderB, portBoxA.id);
+  await portBoxB.process("port-race").stop({ graceMs: 0 });
+  const portProcB = await portBoxB.start("sleep 60", { name: "port-race", ready: { port: 3000 } });
+
+  const portCheckA = expect(portStartA).rejects.toMatchObject({ code: "aborted" });
+  releasePortCheck();
+  await portCheckA;
+
+  expect(portProcB.status).toBe("running");
+  await portProcB.stop({ graceMs: 0 });
+
+  // 3. Stream mode: failed ownership read followed by failed stat returns outcome_unknown (not
+  // provider), and malformed "aborted" spec bytes return outcome_unknown without stopping hook.
+  const streamBase1 = memory();
+  let armSpecFail1 = false;
+  let failStat1 = false;
+
+  const streamErrProvider: Provider = {
+    ...streamBase1,
+    processMode: "stream",
+    files: {
+      ...streamBase1.files,
+      readRange: async (sandboxId, path, range) => {
+        const bytes = await streamBase1.files.readRange!(sandboxId, path, range);
+
+        if (
+          path === "/tmp/.sandbox-sdk/procs/stat-fail/out.log" &&
+          new TextDecoder().decode(bytes).includes("ready")
+        )
+          armSpecFail1 = true;
+
+        return bytes;
+      },
+      read: async (sandboxId, path) => {
+        if (armSpecFail1 && path === "/tmp/.sandbox-sdk/procs/stat-fail/spec.json") {
+          armSpecFail1 = false;
+          failStat1 = true;
+          throw new SandboxError("transient read", { code: "provider" });
+        }
+
+        return streamBase1.files.read(sandboxId, path);
+      },
+      stat: async (sandboxId, path) => {
+        if (failStat1 && path === "/tmp/.sandbox-sdk/procs/stat-fail/spec.json") {
+          failStat1 = false;
+          throw new SandboxError("transient stat", { code: "provider" });
+        }
+
+        return streamBase1.files.stat(sandboxId, path);
+      },
+    },
+    startProcess: async (_sandboxId, input) => {
+      input.onChunk({ stream: "stdout", text: "ready\n" });
+
+      return {
+        pid: 2001,
+        wait: () => new Promise<{ exitCode: number | null; signal: string | null }>(() => {}),
+        stop: async () => {},
+      };
+    },
+  };
+
+  await using streamErrBox = await createSandbox(streamErrProvider);
+
+  await expect(
+    streamErrBox.start("sleep 60", {
+      name: "stat-fail",
+      ready: { log: /ready/ },
+      readyTimeoutMs: 5_000,
+    }),
+  ).rejects.toMatchObject({ code: "outcome_unknown" });
+
+  await streamErrBox.process("stat-fail").stop({ graceMs: 0 });
+
+  const streamBase2 = memory();
+  let armMalformed2 = false;
+  let stoppedMalformed = false;
+
+  const malformedProvider: Provider = {
+    ...streamBase2,
+    processMode: "stream",
+    files: {
+      ...streamBase2.files,
+      readRange: async (sandboxId, path, range) => {
+        const bytes = await streamBase2.files.readRange!(sandboxId, path, range);
+
+        if (
+          path === "/tmp/.sandbox-sdk/procs/malformed-spec/out.log" &&
+          new TextDecoder().decode(bytes).includes("ready")
+        )
+          armMalformed2 = true;
+
+        return bytes;
+      },
+      read: async (sandboxId, path) => {
+        if (armMalformed2 && path === "/tmp/.sandbox-sdk/procs/malformed-spec/spec.json") {
+          armMalformed2 = false;
+
+          return new TextEncoder().encode("aborted");
+        }
+
+        return streamBase2.files.read(sandboxId, path);
+      },
+    },
+    startProcess: async (_sandboxId, input) => {
+      input.onChunk({ stream: "stdout", text: "ready\n" });
+
+      return {
+        pid: 2002,
+        wait: () => new Promise<{ exitCode: number | null; signal: string | null }>(() => {}),
+        stop: async () => {
+          stoppedMalformed = true;
+        },
+      };
+    },
+  };
+
+  await using malformedBox = await createSandbox(malformedProvider);
+
+  await expect(
+    malformedBox.start("sleep 60", {
+      name: "malformed-spec",
+      ready: { log: /ready/ },
+      readyTimeoutMs: 5_000,
+    }),
+  ).rejects.toMatchObject({ code: "outcome_unknown" });
+
+  expect(stoppedMalformed).toBe(false);
 }, 30_000);

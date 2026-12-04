@@ -8,6 +8,7 @@ import { setLongTimeout } from "./retry.js";
 import { defaults, pathOf, chunkRedactor } from "./run.js";
 import { isObject, isString } from "./shared/narrow.js";
 import {
+  checkOwnedStateScript,
   detachedLaunchScript,
   logPageScript,
   maxLeftMarkerBytes,
@@ -700,13 +701,32 @@ export function makeProcesses(
 
     if (existing) return existing;
     let status: ProcessInfo["status"] = "starting";
-    let statusGen = 0;
+    let statusEpoch = 0;
+    let obsSeq = 0;
+    let appliedObsSeq = 0;
     let url: string | undefined;
     let ready = false;
 
     const setStatus = (value: ProcessInfo["status"]) => {
       status = value;
-      statusGen++;
+      statusEpoch++;
+      appliedObsSeq = ++obsSeq;
+    };
+
+    const observeStatus = (
+      seenGen: number | undefined,
+      seenEpoch: number,
+      myObsSeq: number,
+      value: ProcessInfo["status"],
+    ) => {
+      if (
+        statusEpoch === seenEpoch &&
+        activeGeneration.get(name) === seenGen &&
+        myObsSeq > appliedObsSeq
+      ) {
+        status = value;
+        appliedObsSeq = myObsSeq;
+      }
     };
 
     async function readEvents(options: { after?: string; maxBytes?: number } = {}) {
@@ -741,13 +761,13 @@ export function makeProcesses(
 
       let base: number, start: number, size: number, bytes: Uint8Array;
       const seenGen = activeGeneration.get(name);
-      const seenStatusGen = statusGen;
+      const seenEpoch = statusEpoch;
+      const myObsSeq = ++obsSeq;
 
       if (streams) {
         const currentStatus = (await info(name)).status;
 
-        if (statusGen === seenStatusGen && activeGeneration.get(name) === seenGen)
-          setStatus(currentStatus);
+        observeStatus(seenGen, seenEpoch, myObsSeq, currentStatus);
         base = Number(await files.read(`${dir}/base`));
         size = (await files.stat(`${dir}/out.log`)).size;
         start = Math.max(0, (requested ?? base) - base - lookaround);
@@ -801,8 +821,12 @@ export function makeProcesses(
         if (code !== "running" && (code === undefined || !Number.isInteger(Number(code))))
           invalid("Invalid remote process status");
 
-        if (statusGen === seenStatusGen && activeGeneration.get(name) === seenGen)
-          setStatus(code === "running" ? "running" : Number(code) === 0 ? "exited" : "failed");
+        observeStatus(
+          seenGen,
+          seenEpoch,
+          myObsSeq,
+          code === "running" ? "running" : Number(code) === 0 ? "exited" : "failed",
+        );
 
         if (
           newline < 0 ||
@@ -1478,13 +1502,13 @@ export function makeProcesses(
                     if (settled) return null;
 
                     const seenGen = activeGeneration.get(name);
-                    const seenStatusGen = statusGen;
+                    const seenEpoch = statusEpoch;
+                    const myObsSeq = ++obsSeq;
                     const current = await info(name);
 
                     if (settled) return null;
 
-                    if (statusGen === seenStatusGen && activeGeneration.get(name) === seenGen)
-                      setStatus(current.status);
+                    observeStatus(seenGen, seenEpoch, myObsSeq, current.status);
 
                     if (current.exitCode !== null) {
                       return {
@@ -2740,17 +2764,85 @@ export function makeProcesses(
               throw new SandboxError("Process start aborted by stop().", { code: "aborted" });
           };
 
-          const assertReadyOwned = async () => {
+          const assertReadyOwned = async (): Promise<"running" | "exited"> => {
             assertOwned();
 
-            let rawOutcome: string | "aborted";
+            if (!streams) {
+              let checkOutcome: Awaited<ReturnType<typeof exec>> | "aborted";
+
+              try {
+                checkOutcome = await raceStartAbort(exec(checkOwnedStateScript({ dir, launchId })));
+              } catch (error) {
+                if (startSignal?.aborted) return await abortOwned();
+
+                throw new SandboxError(
+                  `Process readiness outcome unknown for ${options.name}. Could not verify process ownership; the process may still be running. Check process status or call stop().`,
+                  { code: "outcome_unknown", cause: redactor.error(error, provider.name, id) },
+                );
+              }
+
+              if (checkOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
+
+              if (checkOutcome.exitCode === 42)
+                throw new SandboxError("Process start aborted by stop().", { code: "aborted" });
+
+              if (
+                checkOutcome.timedOut ||
+                (checkOutcome.exitCode !== 0 && checkOutcome.exitCode !== 44)
+              ) {
+                throw new SandboxError(
+                  `Process readiness outcome unknown for ${options.name}. Could not verify process ownership; the process may still be running. Check process status or call stop().`,
+                  { code: "outcome_unknown" },
+                );
+              }
+
+              assertOwned();
+
+              if (checkOutcome.exitCode === 44) return "exited";
+
+              if (hookFailed && early === undefined) {
+                throw new SandboxError(
+                  `Process readiness outcome unknown for ${options.name}. The provider monitor failed before readiness was confirmed. Check process status or call stop().`,
+                  { code: "outcome_unknown" },
+                );
+              }
+
+              return early !== undefined ? "exited" : "running";
+            }
+
+            let exitOutcome: { v: boolean } | "aborted";
 
             try {
-              rawOutcome = await raceStartAbort(files.read(`${dir}/spec.json`));
+              exitOutcome = await raceStartAbort(files.exists(`${dir}/exit`).then((v) => ({ v })));
             } catch (error) {
               if (startSignal?.aborted) return await abortOwned();
 
-              if (error instanceof SandboxError && (await isAbsent(error, `${dir}/spec.json`)))
+              throw new SandboxError(
+                `Process readiness outcome unknown for ${options.name}. Could not verify process ownership; the process may still be running. Check process status or call stop().`,
+                { code: "outcome_unknown", cause: redactor.error(error, provider.name, id) },
+              );
+            }
+
+            if (exitOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
+
+            let rawOutcome: { text: string } | "aborted";
+
+            try {
+              rawOutcome = await raceStartAbort(
+                files.read(`${dir}/spec.json`).then((text) => ({ text })),
+              );
+            } catch (error) {
+              if (startSignal?.aborted) return await abortOwned();
+
+              let absent = false;
+
+              if (error instanceof SandboxError) {
+                try {
+                  absent = await isAbsent(error, `${dir}/spec.json`);
+                } catch {}
+              }
+
+              if (absent)
                 throw new SandboxError("Process start aborted by stop().", { code: "aborted" });
 
               throw new SandboxError(
@@ -2764,7 +2856,7 @@ export function makeProcesses(
             let parsed: unknown;
 
             try {
-              parsed = JSON.parse(rawOutcome);
+              parsed = JSON.parse(rawOutcome.text);
             } catch (error) {
               throw new SandboxError(
                 `Process readiness outcome unknown for ${options.name}. Could not verify process ownership; the process may still be running. Check process status or call stop().`,
@@ -2772,9 +2864,26 @@ export function makeProcesses(
               );
             }
 
-            if (!isObject(parsed) || !("launchId" in parsed) || parsed.launchId !== launchId)
+            if (!isObject(parsed) || !("launchId" in parsed) || !isString(parsed.launchId)) {
+              throw new SandboxError(
+                `Process readiness outcome unknown for ${options.name}. Could not verify process ownership; the process may still be running. Check process status or call stop().`,
+                { code: "outcome_unknown" },
+              );
+            }
+
+            if (parsed.launchId !== launchId)
               throw new SandboxError("Process start aborted by stop().", { code: "aborted" });
+
             assertOwned();
+
+            if (hookFailed && early === undefined && !exitOutcome.v) {
+              throw new SandboxError(
+                `Process readiness outcome unknown for ${options.name}. The provider monitor failed before readiness was confirmed. Check process status or call stop().`,
+                { code: "outcome_unknown" },
+              );
+            }
+
+            return early !== undefined || exitOutcome.v ? "exited" : "running";
           };
 
           try {
@@ -2879,22 +2988,7 @@ export function makeProcesses(
                 options.ready.log.lastIndex = 0;
 
                 if (options.ready.log.test(readyTail)) {
-                  await assertReadyOwned();
-
-                  const lateExitOutcome = await raceStartAbort(files.exists(`${dir}/exit`));
-
-                  if (lateExitOutcome === "aborted" || startSignal?.aborted)
-                    return await abortOwned();
-                  assertOwned();
-
-                  if (hookFailed && early === undefined && !lateExitOutcome) {
-                    throw new SandboxError(
-                      `Process readiness outcome unknown for ${options.name}. The provider monitor failed before readiness was confirmed. Check process status or call stop().`,
-                      { code: "outcome_unknown" },
-                    );
-                  }
-
-                  if (early !== undefined || lateExitOutcome) {
+                  if ((await assertReadyOwned()) === "exited") {
                     exited = true;
                     continue;
                   }
@@ -2937,22 +3031,7 @@ export function makeProcesses(
                     assertOwned();
                   }
 
-                  await assertReadyOwned();
-
-                  const lateExitOutcome = await raceStartAbort(files.exists(`${dir}/exit`));
-
-                  if (lateExitOutcome === "aborted" || startSignal?.aborted)
-                    return await abortOwned();
-                  assertOwned();
-
-                  if (hookFailed && early === undefined && !lateExitOutcome) {
-                    throw new SandboxError(
-                      `Process readiness outcome unknown for ${options.name}. The provider monitor failed before readiness was confirmed. Check process status or call stop().`,
-                      { code: "outcome_unknown" },
-                    );
-                  }
-
-                  if (early !== undefined || lateExitOutcome) {
+                  if ((await assertReadyOwned()) === "exited") {
                     exited = true;
                     continue;
                   }

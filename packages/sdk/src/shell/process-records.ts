@@ -159,6 +159,23 @@ export function writeOwnedPidScript(input: { dir: string; launchId: string; pid:
   ].join("; ");
 }
 
+/** Atomically verify ownership and exit-file presence under the guest record lock.
+ * Exits 0 when owned and still running (no exit file), 44 when owned and exited,
+ * 42 when spec.json is missing or belongs to another launchId, and 1 on corrupt/unreadable state. */
+export function checkOwnedStateScript(input: { dir: string; launchId: string }): string {
+  const file = records(input.dir);
+  const token = quote(`"launchId":"${input.launchId}"`);
+  const anyLaunch = quote(`"launchId":`);
+
+  return [
+    `[ -f ${file.spec} ] || exit 42`,
+    ...lockLines(file.lock),
+    `trap ${quote(unlockCommand(file.lock))} EXIT`,
+    `[ -f ${file.spec} ] || exit 42`,
+    `grep -Fq ${token} ${file.spec}; r=$?; if [ "$r" -eq 0 ]; then if [ -f ${file.exit} ]; then exit 44; fi; exit 0; elif [ "$r" -eq 1 ]; then grep -Fq ${anyLaunch} ${file.spec} && exit 42; exit 1; else exit 1; fi`,
+  ].join("; ");
+}
+
 /** Print spec.json, a NUL, a `base start size status` header line, then a base64 log window.
  * It takes the writer's lock, so rotation cannot pair a new base with an old log. */
 export function logPageScript(input: {
