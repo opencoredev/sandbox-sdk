@@ -95,20 +95,6 @@ export function unconfirmedCleanupCount(): number {
   return globalThis.__sandboxSdkUnconfirmedCleanups ?? 0;
 }
 
-export async function deleteOwnedLocator(
-  key: string,
-  locator: CreateOptions["locator"],
-  id: string,
-) {
-  if (!locator?.delete) return;
-
-  const del = async () => {
-    if ((await locator.get(key)) === id) await locator.delete?.(key);
-  };
-
-  await (locator.withLock ? locator.withLock(key, del) : del()).catch(() => {});
-}
-
 export async function rollbackOwnedSandbox(
   provider: Provider,
   id: string,
@@ -119,8 +105,20 @@ export async function rollbackOwnedSandbox(
   if (closeHandle) await closeHandle().catch(() => {});
 
   if (options.key) {
-    if (reconcileLocator) await deleteOwnedLocator(options.key, options.locator, id);
-    else await options.locator?.delete?.(options.key).catch(() => {});
+    if (reconcileLocator) {
+      let published = true;
+
+      try {
+        published = (await options.locator?.get(options.key)) === id;
+      } catch {
+        published = true;
+      }
+
+      if (published) return true;
+    } else {
+      await options.locator?.delete?.(options.key).catch(() => {});
+    }
+
     forgetKey(provider, options.key);
   }
 

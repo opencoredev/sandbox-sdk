@@ -154,8 +154,13 @@ function reserveStreamName(
 // Share native process stop hooks, stream operation locks, launch generations, and in-flight
 // launches across handles for the same (provider, sandboxId) so a reconnected handle serializes
 // start/stop/log/exit mutations against the original handle instead of racing on a per-handle lock.
+interface NativeEntry {
+  hook: NativeProcess;
+  launchId: string;
+}
+
 interface SharedProcessState {
-  native: Map<string, NativeProcess>;
+  native: Map<string, NativeEntry>;
   streamOpQueues: Map<string, Promise<void>>;
   activeGeneration: Map<string, number>;
   nextGeneration: number;
@@ -249,7 +254,7 @@ export function makeProcesses(
       flight.stopPromise = (async () => {
         await hook.stop({ graceMs: flight.stopGraceMs });
 
-        if (native.get(name) === hook) native.delete(name);
+        if (native.get(name)?.hook === hook) native.delete(name);
         activeGeneration.set(name, nextGen());
       })();
     }
@@ -342,7 +347,7 @@ export function makeProcesses(
         return await files.read(`${dir}/pid`);
       } catch (error) {
         if (error instanceof SandboxError && (await isAbsent(error, `${dir}/pid`))) {
-          const liveHook = native.get(name);
+          const liveHook = native.get(name)?.hook;
 
           return liveHook ? String(liveHook.pid) : "0";
         }
@@ -718,9 +723,32 @@ export function makeProcesses(
             }
           };
 
-          let current = await info(name);
-          const targetLaunchId = await readRecordLaunchId();
+          const targetLaunchId =
+            inFlightLaunches.get(name)?.launchId ??
+            native.get(name)?.launchId ??
+            (await readRecordLaunchId());
+
           const targetGen = activeGeneration.get(name);
+
+          const isReplaced = () => {
+            if (targetGen !== undefined && activeGeneration.get(name) !== targetGen) return true;
+
+            if (targetLaunchId === undefined) return false;
+
+            const curFlight = inFlightLaunches.get(name);
+
+            if (curFlight && curFlight.launchId !== targetLaunchId) return true;
+
+            const curNative = native.get(name);
+
+            if (curNative && curNative.launchId !== targetLaunchId) return true;
+
+            return false;
+          };
+
+          let current = await info(name);
+
+          if (isReplaced()) return;
 
           // Always consult an active in-flight native launch first (before trusting any recorded pid
           // or stale exit file from a prior run on same-name restarts).
@@ -732,9 +760,13 @@ export function makeProcesses(
             (inFlightLaunches.has(name) || (current.exitCode === null && current.pid === 0)) &&
             waited < 2000;
           ) {
+            if (isReplaced()) return;
+
             const flight = inFlightLaunches.get(name);
 
             if (flight) {
+              if (targetLaunchId !== undefined && flight.launchId !== targetLaunchId) return;
+
               flight.stopRequested = true;
               flight.stopGraceMs = options.graceMs ?? 1000;
               const remaining = Math.max(0, 2000 - waited);
@@ -779,6 +811,8 @@ export function makeProcesses(
             current = await info(name);
           }
 
+          if (isReplaced()) return;
+
           status = current.status;
 
           if (!stoppedHook && current.exitCode !== null && !native.get(name)) {
@@ -797,6 +831,8 @@ export function makeProcesses(
             const flight = inFlightLaunches.get(name);
 
             if (flight && !native.get(name)) {
+              if (targetLaunchId !== undefined && flight.launchId !== targetLaunchId) return;
+
               flight.stopRequested = true;
               flight.stopGraceMs = options.graceMs ?? 1000;
               throw new SandboxError(
@@ -805,17 +841,22 @@ export function makeProcesses(
               );
             }
 
-            const hook = native.get(name);
+            const entry = native.get(name);
 
-            if (hook) {
-              await hook.stop({ graceMs: options.graceMs ?? 1000 });
+            if (entry) {
+              if (targetLaunchId !== undefined && entry.launchId !== targetLaunchId) return;
 
-              if (native.get(name) === hook) native.delete(name);
+              await entry.hook.stop({ graceMs: options.graceMs ?? 1000 });
+
+              if (native.get(name)?.hook === entry.hook) native.delete(name);
 
               if (activeGeneration.get(name) === targetGen) activeGeneration.set(name, nextGen());
             }
             // pid 0: no launcher recorded a process, so there is no group to signal.
             else if (current.pid > 0) {
+              if (targetLaunchId !== undefined && (await readRecordLaunchId()) !== targetLaunchId)
+                return;
+
               const termRes = await exec(
                 `command -v kill >/dev/null 2>&1 || exit 127; kill -TERM -${current.pid} 2>/dev/null || kill -TERM ${current.pid} 2>/dev/null || true`,
               );
@@ -1379,7 +1420,7 @@ export function makeProcesses(
           }
 
           ownedHook = hook;
-          native.set(options.name, hook);
+          native.set(options.name, { hook, launchId });
           finishFlight(options.name, flight, hook);
 
           if (flight.stopRequested) {
@@ -1421,7 +1462,7 @@ export function makeProcesses(
               );
             }
 
-            if (native.get(options.name) === hook) native.delete(options.name);
+            if (native.get(options.name)?.hook === hook) native.delete(options.name);
 
             if (ownsController()) controller?.state("failed");
 
@@ -1460,7 +1501,7 @@ export function makeProcesses(
 
                 await files.write(`${dir}/exit`, String(result.exitCode ?? 137));
 
-                if (native.get(options.name) === hook) native.delete(options.name);
+                if (native.get(options.name)?.hook === hook) native.delete(options.name);
 
                 if (ownsController())
                   controller?.state(result.exitCode === 0 ? "exited" : "failed");
@@ -1542,7 +1583,7 @@ export function makeProcesses(
 
               launching = false;
               ownedHook = hook;
-              native.set(options.name, hook);
+              native.set(options.name, { hook, launchId });
               finishFlight(options.name, flight, hook);
               activeFlight = undefined;
 
@@ -1600,7 +1641,7 @@ export function makeProcesses(
                   );
                 }
 
-                if (native.get(options.name) === hook) native.delete(options.name);
+                if (native.get(options.name)?.hook === hook) native.delete(options.name);
 
                 if (ownsController()) controller?.state("failed");
 
@@ -1629,7 +1670,7 @@ export function makeProcesses(
                     if (!(await files.exists(`${dir}/exit`)))
                       await files.write(`${dir}/exit`, String(result.exitCode ?? 137));
 
-                    if (native.get(options.name) === hook) native.delete(options.name);
+                    if (native.get(options.name)?.hook === hook) native.delete(options.name);
                   });
                 })
                 .catch(() => {
@@ -1673,7 +1714,8 @@ export function makeProcesses(
             )
               throw error;
 
-            if (ownedHook && native.get(options.name) === ownedHook) native.delete(options.name);
+            if (ownedHook && native.get(options.name)?.hook === ownedHook)
+              native.delete(options.name);
 
             if (ownsController()) controller?.state("failed");
             await provider.files.remove(id, sedPath, { recursive: false }).catch(() => {});
@@ -1710,7 +1752,7 @@ export function makeProcesses(
                 );
               }
 
-              if (native.get(options.name) === ownedHook) native.delete(options.name);
+              if (native.get(options.name)?.hook === ownedHook) native.delete(options.name);
 
               await withStreamLock(options.name, async () => {
                 if (await isStillOwned()) {

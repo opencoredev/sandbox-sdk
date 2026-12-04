@@ -2719,6 +2719,86 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     expect(dsInfo?.exitCode).toBeNull();
     await p2.stop({ graceMs: 0 });
 
+    // A stop() delayed before native hook selection never stops a replacement started on a
+    // reconnected handle.
+    const baseSwapStop = memory();
+    let swapRun = 0;
+    let swapReplacementStopped = false;
+    let releaseSwapRead!: () => void;
+
+    const swapReadGate = new Promise<void>((resolveGate) => {
+      releaseSwapRead = resolveGate;
+    });
+
+    let swapReadBlocked!: () => void;
+
+    const swapReadWaiting = new Promise<void>((resolveWait) => {
+      swapReadBlocked = resolveWait;
+    });
+
+    let releaseFirstExit!: () => void;
+
+    const firstExitGate = new Promise<{ exitCode: number; signal: null }>((resolveExit) => {
+      releaseFirstExit = () => resolveExit({ exitCode: 0, signal: null });
+    });
+
+    let stallNextSpecRead = false;
+
+    const swapStopProvider: Provider = {
+      ...baseSwapStop,
+      processMode: "stream",
+      files: {
+        ...baseSwapStop.files,
+        read: async (id, path) => {
+          if (stallNextSpecRead && path.endsWith("/swap-svc/spec.json")) {
+            stallNextSpecRead = false;
+            swapReadBlocked();
+            await swapReadGate;
+          }
+
+          return baseSwapStop.files.read(id, path);
+        },
+      },
+      startProcess: async () => {
+        swapRun++;
+
+        if (swapRun === 1) {
+          return {
+            pid: 9101,
+            wait: () => firstExitGate,
+            stop: async () => {},
+          };
+        }
+
+        return {
+          pid: 9102,
+          wait: () => new Promise(() => {}),
+          stop: async () => {
+            swapReplacementStopped = true;
+          },
+        };
+      },
+    };
+
+    await using swapBox1 = await createSandbox(swapStopProvider);
+    await using swapBox2 = await connectSandbox(swapStopProvider, swapBox1.id);
+    const sp1 = await swapBox1.start("sleep 60", { name: "swap-svc" });
+    stallNextSpecRead = true;
+    const delayedStop1 = sp1.stop({ graceMs: 0 });
+    await swapReadWaiting;
+    releaseFirstExit();
+    await new Promise((r) => setTimeout(r, 30));
+
+    const sp2 = await swapBox2.start("sleep 60", { name: "swap-svc" });
+    releaseSwapRead();
+    await delayedStop1;
+
+    expect(swapReplacementStopped).toBe(false);
+    const swapInfo = (await swapBox2.processes()).find((entry) => entry.name === "swap-svc");
+    expect(swapInfo?.status).toBe("running");
+    expect(swapInfo?.exitCode).toBeNull();
+    await sp2.stop({ graceMs: 0 });
+
     // Partial batch admission: admit the members that fit and mark only overflow as Server busy.
     const partialOut: string[] = [];
     const partialServer = createSandboxMcpServer(qBox);

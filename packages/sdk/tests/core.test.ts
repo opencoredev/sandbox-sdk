@@ -1855,6 +1855,60 @@ test("createSandbox handles microtask abort races, destroy failure on abort, key
   expect(flMap.get("fl-key")).toBe("sbx-replacement");
   expect(await baseFailLock.list({})).toEqual([]);
 
+  // If a non-transactional withLock rejects AFTER publishing the key, rollback leaves the
+  // published mapping and sandbox intact so another client that acquired it keeps working.
+  const basePubFail = memory();
+  const pfProvider: Provider = { ...basePubFail, keyMode: "best-effort" };
+  const pfMap = new Map<string, string>();
+  let pfCalls = 0;
+
+  await expect(
+    createSandbox(pfProvider, {
+      key: "pf-key",
+      keyMode: "exact",
+      locator: {
+        get: async (k) => pfMap.get(k),
+        set: async (k, id) => {
+          pfMap.set(k, id);
+        },
+        delete: async (k) => {
+          pfMap.delete(k);
+        },
+        withLock: async <T>(_k: string, fn: () => Promise<T>): Promise<T> => {
+          pfCalls++;
+
+          if (pfCalls === 1) {
+            await fn();
+            throw new SandboxError("unlock failed after publish", {
+              code: "unavailable",
+              retryable: true,
+            });
+          }
+
+          return fn();
+        },
+      },
+    }),
+  ).rejects.toMatchObject({ code: "unavailable" });
+
+  const pfSecond = await createSandbox(pfProvider, {
+    key: "pf-key",
+    keyMode: "exact",
+    locator: {
+      get: async (k) => pfMap.get(k),
+      set: async (k, id) => {
+        pfMap.set(k, id);
+      },
+      delete: async (k) => {
+        pfMap.delete(k);
+      },
+      withLock: async (_k, fn) => fn(),
+    },
+  });
+
+  expect((await pfSecond.run("echo alive")).stdout.trim()).toBe("alive");
+  await pfSecond.destroy();
+
   // Non-retryable destroy failure on inline abort reports unconfirmed cleanup rather than "destroyed".
   const baseUnconfirmed = memory();
 
