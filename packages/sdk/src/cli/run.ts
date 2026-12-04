@@ -576,6 +576,93 @@ function scrubStringRecord(
   return out;
 }
 
+const STREAM_SCRUB_MAX_CARRY = 16_384;
+
+function createLineScrubber(scrub: (text: string) => string) {
+  let pending = "";
+
+  return {
+    push(text: string): string {
+      pending += text;
+      const lastNewline = pending.lastIndexOf("\n");
+
+      if (lastNewline >= 0) {
+        const ready = pending.slice(0, lastNewline + 1);
+        pending = pending.slice(lastNewline + 1);
+
+        return scrub(ready);
+      }
+
+      if (pending.length > STREAM_SCRUB_MAX_CARRY) {
+        const cut = Math.max(
+          pending.lastIndexOf(" ", pending.length - 256),
+          pending.lastIndexOf("\t", pending.length - 256),
+        );
+
+        const splitAt = cut > 0 ? cut + 1 : pending.length - 256;
+        const ready = pending.slice(0, splitAt);
+        pending = pending.slice(splitAt);
+
+        return scrub(ready);
+      }
+
+      return "";
+    },
+    flush(): string {
+      if (!pending) return "";
+      const rest = pending;
+      pending = "";
+
+      return scrub(rest);
+    },
+  };
+}
+
+async function streamScrubbedOutput(
+  handle: AsyncIterable<{ stream: "stdout" | "stderr"; text: string }>,
+  scrub: (text: string) => string,
+  io: CliIo,
+  linked: { controller: AbortController },
+): Promise<boolean> {
+  const stdoutScrubber = createLineScrubber(scrub);
+  const stderrScrubber = createLineScrubber(scrub);
+  let brokenPipe = false;
+
+  const emit = async (stream: "stdout" | "stderr", text: string): Promise<boolean> => {
+    if (!text) return true;
+
+    const keptGoing = await writeChunkWithBackpressure(
+      stream === "stderr" ? io.stderr : io.stdout,
+      text,
+      linked.controller.signal,
+    );
+
+    if (!keptGoing) {
+      if (!io.signal?.aborted) brokenPipe = true;
+      linked.controller.abort();
+
+      return false;
+    }
+
+    return true;
+  };
+
+  for await (const chunk of handle) {
+    const scrubber = chunk.stream === "stderr" ? stderrScrubber : stdoutScrubber;
+    const safeChunk = scrubber.push(chunk.text);
+
+    if (!(await emit(chunk.stream, safeChunk))) break;
+  }
+
+  if (!linked.controller.signal.aborted) {
+    if (await emit("stdout", stdoutScrubber.flush())) {
+      await emit("stderr", stderrScrubber.flush());
+    }
+  }
+
+  return brokenPipe;
+}
+
 async function writeChunkWithBackpressure(
   write: (text: string) => boolean | void | Promise<boolean | void>,
   text: string,
@@ -950,31 +1037,17 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
             signal: linked.controller.signal,
           });
 
+          const scrubWithHandle = (text: string) =>
+            scrubCredentials(redactor.text(redactHandleText(box, text)));
+
           if (!args.flags.json) {
-            for await (const chunk of handle) {
-              const safeChunk = redactor.text(chunk.text);
-
-              const keptGoing = await writeChunkWithBackpressure(
-                chunk.stream === "stderr" ? io.stderr : io.stdout,
-                safeChunk,
-                linked.controller.signal,
-              );
-
-              if (!keptGoing) {
-                if (!io.signal?.aborted) brokenPipe = true;
-                linked.controller.abort();
-                break;
-              }
-            }
+            if (await streamScrubbedOutput(handle, scrubWithHandle, io, linked)) brokenPipe = true;
           }
 
           const result = await handle;
           const abortedBySignal = Boolean(io.signal?.aborted);
 
           if (args.flags.json) {
-            const scrubWithHandle = (text: string) =>
-              scrubCredentials(redactor.text(redactHandleText(box, text)));
-
             const payload: JsonObject = {
               provider: box.provider,
               sandboxId: box.id,
@@ -1072,31 +1145,17 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
             signal: linked.controller.signal,
           });
 
+          const scrubWithHandle = (text: string) =>
+            scrubCredentials(redactor.text(redactHandleText(box, text)));
+
           if (!args.flags.json) {
-            for await (const chunk of handle) {
-              const safeChunk = redactor.text(chunk.text);
-
-              const keptGoing = await writeChunkWithBackpressure(
-                chunk.stream === "stderr" ? io.stderr : io.stdout,
-                safeChunk,
-                linked.controller.signal,
-              );
-
-              if (!keptGoing) {
-                if (!io.signal?.aborted) brokenPipe = true;
-                linked.controller.abort();
-                break;
-              }
-            }
+            if (await streamScrubbedOutput(handle, scrubWithHandle, io, linked)) brokenPipe = true;
           }
 
           const result = await handle;
           const abortedBySignal = Boolean(io.signal?.aborted);
 
           if (args.flags.json) {
-            const scrubWithHandle = (text: string) =>
-              scrubCredentials(redactor.text(redactHandleText(box, text)));
-
             const payload: JsonObject = {
               provider: box.provider,
               sandboxId: box.id,

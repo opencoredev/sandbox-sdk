@@ -631,8 +631,6 @@ export function makeProcesses(
         const targetGen = activeGeneration.get(name);
 
         const isReplaced = () => {
-          if (targetLaunchId === undefined) return false;
-
           const curFlight = inFlightLaunches.get(name);
 
           if (curFlight && curFlight.launchId !== targetLaunchId) return true;
@@ -642,6 +640,21 @@ export function makeProcesses(
           if (curNative && curNative.launchId !== targetLaunchId) return true;
 
           return false;
+        };
+
+        const runStopScript = async (
+          script: string,
+          failureMessage: string,
+          timeoutMs?: number,
+        ): Promise<Awaited<ReturnType<typeof exec>>> => {
+          try {
+            return await exec(script, {}, undefined, undefined, timeoutMs);
+          } catch (error) {
+            throw new SandboxError(failureMessage, {
+              code: "outcome_unknown",
+              cause: redactor.error(error, provider.name, id),
+            });
+          }
         };
 
         let current = await info(name);
@@ -664,7 +677,7 @@ export function makeProcesses(
           const flight = inFlightLaunches.get(name);
 
           if (flight) {
-            if (targetLaunchId !== undefined && flight.launchId !== targetLaunchId) return;
+            if (flight.launchId !== targetLaunchId) return;
 
             flight.stopRequested = true;
             flight.stopGraceMs = options.graceMs ?? 1000;
@@ -709,7 +722,7 @@ export function makeProcesses(
             break;
           }
 
-          if (!streams && targetLaunchId !== undefined) {
+          if (!streams) {
             const liveId = await readRecordLaunchId();
 
             if (liveId !== targetLaunchId) return;
@@ -731,7 +744,7 @@ export function makeProcesses(
               (await files.exists(`${dir}/redact.txt`));
 
             if (hasRedact) {
-              const cleanRes = await exec(
+              const cleanRes = await runStopScript(
                 stopOwnedScript({
                   dir,
                   launchId: targetLaunchId,
@@ -739,6 +752,7 @@ export function makeProcesses(
                   signalPid: false,
                   onlyIfExited: true,
                 }),
+                `Process stop outcome unknown for ${name}. Could not clean up exited process records.`,
               );
 
               if (cleanRes.exitCode === 42) return;
@@ -798,11 +812,9 @@ export function makeProcesses(
         if (!stoppedHook && !streams && !native.get(name) && !inFlightLaunches.has(name)) {
           const graceMs = options.graceMs ?? 1000;
 
-          const stopRes = await exec(
+          const stopRes = await runStopScript(
             stopOwnedScript({ dir, launchId: targetLaunchId, graceMs }),
-            {},
-            undefined,
-            undefined,
+            `Process stop outcome unknown for ${name}. Termination of PID ${current.pid} could not be confirmed.`,
             Math.max(10_000, graceMs + 5_000),
           );
 
@@ -826,7 +838,7 @@ export function makeProcesses(
           const flight = inFlightLaunches.get(name);
 
           if (flight && !native.get(name)) {
-            if (targetLaunchId !== undefined && flight.launchId !== targetLaunchId) return;
+            if (flight.launchId !== targetLaunchId) return;
 
             flight.stopRequested = true;
             flight.stopGraceMs = options.graceMs ?? 1000;
@@ -839,7 +851,7 @@ export function makeProcesses(
           const entry = native.get(name);
 
           if (entry) {
-            if (targetLaunchId !== undefined && entry.launchId !== targetLaunchId) return;
+            if (entry.launchId !== targetLaunchId) return;
 
             await entry.hook.stop({ graceMs: options.graceMs ?? 1000 });
 
@@ -854,8 +866,9 @@ export function makeProcesses(
 
         // Finalize exit code, redaction cleanup, and handle state under the matching lock.
         if (!streams) {
-          const finalRes = await exec(
+          const finalRes = await runStopScript(
             stopOwnedScript({ dir, launchId: targetLaunchId, graceMs: 0, signalPid: false }),
+            `Process stop outcome unknown for ${name}. Could not finalize exit record.`,
           );
 
           if (finalRes.exitCode === 42) return;
@@ -883,7 +896,16 @@ export function makeProcesses(
             return;
           }
 
-          if (!(await files.exists(`${dir}/exit`))) await files.write(`${dir}/exit`, "143");
+          if (!(await files.exists(`${dir}/exit`))) {
+            try {
+              await files.write(`${dir}/exit`, "143");
+            } catch (error) {
+              throw new SandboxError(
+                `Process stop outcome unknown for ${name}. Could not finalize exit record.`,
+                { code: "outcome_unknown", cause: redactor.error(error, provider.name, id) },
+              );
+            }
+          }
 
           await provider.files
             .remove(id, `${dir}/redact.sed`, { recursive: false })

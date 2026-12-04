@@ -1395,4 +1395,40 @@ describe("sandbox-sdk CLI", () => {
     ).toBe(2);
     expect(mcpExistingKey.getStderr()).toContain("Cannot enforce --network none");
   });
+
+  test("scrubs credentials across streamed stdout and stderr in run and exec including split chunks", async () => {
+    const base = memory();
+
+    const leakProvider: Provider = {
+      ...base,
+      exec: async (_id, opts) => {
+        opts.onChunk({ stream: "stdout", text: "API_KEY=sk-live-" });
+        opts.onChunk({ stream: "stdout", text: "chunksplit123\n" });
+        opts.onChunk({ stream: "stdout", text: "url https://user:pass@secret.example/path" });
+        opts.onChunk({ stream: "stderr", text: "Authorization: Bearer tok-stderr-999\n" });
+
+        return { exitCode: 0, timedOut: false };
+      },
+    };
+
+    const runIo = makeIo({ providers: { memory: () => leakProvider } });
+
+    expect(await runCli(["run", "--provider", "memory", "--keep", "dump"], runIo.io)).toBe(0);
+    expect(runIo.getStdout()).toBe("API_KEY=[REDACTED]\nurl [URL REDACTED]");
+    expect(runIo.getStdout()).not.toContain("sk-live");
+    expect(runIo.getStdout()).not.toContain("chunksplit123");
+    expect(runIo.getStdout()).not.toContain("user:pass");
+    expect(runIo.getStderr()).toContain("Authorization: [REDACTED]");
+    expect(runIo.getStderr()).not.toContain("tok-stderr-999");
+
+    const listed = await leakProvider.list({});
+    const keptId = listed[0]?.id;
+    expect(keptId).toBeDefined();
+
+    const execIo = makeIo({ providers: { memory: () => leakProvider } });
+
+    expect(await runCli(["exec", "--provider", "memory", keptId ?? "", "dump"], execIo.io)).toBe(0);
+    expect(execIo.getStdout()).toBe("API_KEY=[REDACTED]\nurl [URL REDACTED]");
+    expect(execIo.getStderr()).toBe("Authorization: [REDACTED]\n");
+  });
 });

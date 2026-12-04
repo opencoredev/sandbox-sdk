@@ -119,7 +119,7 @@ export function stopOwnedScript(input: {
     );
   }
 
-  lines.push(`[ -f ${file.exit} ] || printf '%s' ${code} > ${file.exit}`);
+  lines.push(`([ -f ${file.exit} ] || printf '%s' ${code} > ${file.exit}) || exit 1`);
 
   if (!input.keepRedact) {
     lines.push(`rm -f ${sed} ${txt}`);

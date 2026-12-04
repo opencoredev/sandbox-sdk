@@ -3040,5 +3040,117 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     expect(await genBox.files.exists(`${genDir}/redact.sed`)).toBe(true);
     expect(await genBox.files.exists(`${genDir}/exit`)).toBe(false);
     await replacement.stop({ graceMs: 0 });
+
+    // 4. Thrown finalization timeout rejects with outcome_unknown (not timeout), and a failed
+    // guest exit-file write does not report success via trailing rm -f.
+    const baseThrowProv = await shellProvider();
+    let throwNextFinalize = false;
+    let blockNextExitWrite = false;
+    let throwDir = "";
+
+    const throwProv: Provider = {
+      ...baseThrowProv,
+      exec: async (id, input) => {
+        if (throwNextFinalize && input.command.includes("printf '%s' '143'")) {
+          throwNextFinalize = false;
+          throw new SandboxError("exec timed out", { code: "timeout" });
+        }
+
+        if (blockNextExitWrite && input.command.includes("printf '%s' '143'")) {
+          blockNextExitWrite = false;
+          await baseThrowProv.exec(id, { ...input, command: `mkdir -p '${throwDir}/exit'` });
+        }
+
+        return baseThrowProv.exec(id, input);
+      },
+      startProcess: async () => ({
+        pid: 88301,
+        wait: () => new Promise(() => {}),
+        stop: async () => {},
+      }),
+    };
+
+    await using throwBox = await createSandbox(throwProv);
+    throwDir = `${throwProv.processRecordRoot ?? "/tmp/.sandbox-sdk/procs"}/throw-svc`;
+    const throwProc = await throwBox.start("sleep 60", { name: "throw-svc" });
+    throwNextFinalize = true;
+    await expect(throwProc.stop({ graceMs: 0 })).rejects.toMatchObject({ code: "outcome_unknown" });
+    expect(throwProc.status).not.toBe("exited");
+
+    // Make writing ${dir}/exit fail inside stopOwnedScript by placing a directory at ${dir}/exit.
+    blockNextExitWrite = true;
+    await expect(throwProc.stop({ graceMs: 0 })).rejects.toMatchObject({ code: "outcome_unknown" });
+    expect(throwProc.status).not.toBe("exited");
+    await throwBox.files.remove(`${throwDir}/exit`, { recursive: true });
+    await throwProc.stop({ graceMs: 0 });
+    expect(throwProc.status).toBe("exited");
+
+    // 5. Delayed stop targeting a legacy record never invokes a replacement's native stop hook.
+    const baseLegacyNative = await shellProvider();
+    let legacyHookStopped = false;
+    let pauseLegacyInfo = false;
+    let legacyInfoHit!: () => void;
+    let releaseLegacyInfo!: () => void;
+
+    const legacyInfoWaiting = new Promise<void>((resolve) => {
+      legacyInfoHit = resolve;
+    });
+
+    const legacyInfoGate = new Promise<void>((resolve) => {
+      releaseLegacyInfo = resolve;
+    });
+
+    const legacyNativeProv: Provider = {
+      ...baseLegacyNative,
+      files: {
+        ...baseLegacyNative.files,
+        read: async (id, path) => {
+          if (pauseLegacyInfo && path.endsWith("/leg-native/pid")) {
+            pauseLegacyInfo = false;
+            legacyInfoHit();
+            await legacyInfoGate;
+          }
+
+          return baseLegacyNative.files.read(id, path);
+        },
+      },
+      startProcess: async () => ({
+        pid: 88401,
+        wait: () => new Promise(() => {}),
+        stop: async () => {
+          legacyHookStopped = true;
+        },
+      }),
+    };
+
+    await using legNatBox = await createSandbox(legacyNativeProv);
+    const legNatDir = `${legacyNativeProv.processRecordRoot ?? "/tmp/.sandbox-sdk/procs"}/leg-native`;
+    await legNatBox.files.write(
+      `${legNatDir}/spec.json`,
+      JSON.stringify({
+        name: "leg-native",
+        command: "sleep 60",
+        cwd: "/workspace",
+        startedAt: Date.now(),
+      }),
+    );
+    await legNatBox.files.write(`${legNatDir}/base`, "0");
+    await legNatBox.files.write(`${legNatDir}/out.log`, "");
+    await legNatBox.files.write(`${legNatDir}/pid`, "999999");
+
+    pauseLegacyInfo = true;
+    const delayedLegStop = legNatBox.process("leg-native").stop({ graceMs: 0 });
+    await legacyInfoWaiting;
+
+    // Mark the legacy record exited so a new SDK launch with a native hook replaces it.
+    await legNatBox.files.write(`${legNatDir}/exit`, "0");
+    const natReplacement = await legNatBox.start("sleep 60", { name: "leg-native" });
+    releaseLegacyInfo();
+    await delayedLegStop;
+
+    expect(legacyHookStopped).toBe(false);
+    expect(natReplacement.status).toBe("running");
+    await natReplacement.stop({ graceMs: 0 });
+    expect(legacyHookStopped).toBe(true);
   });
 });
