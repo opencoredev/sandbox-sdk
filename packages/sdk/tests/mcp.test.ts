@@ -2799,6 +2799,26 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     expect(swapInfo?.exitCode).toBeNull();
     await sp2.stop({ graceMs: 0 });
 
+    // On a shell provider, a launch-pinned handle from start() never stops another client's
+    // replacement, while a fresh box.process(name).stop() targets the live replacement cleanly.
+    const shProv = await shellProvider();
+    await using shBox1 = await createSandbox(shProv);
+    await using shBox2 = await connectSandbox(shProv, shBox1.id);
+    const sh1 = await shBox1.start("echo done", { name: "sh-svc" });
+    await sh1.wait({ timeoutMs: 5000 });
+    const sh2 = await shBox2.start("sleep 60", { name: "sh-svc" });
+    await sh1.stop({ graceMs: 100 });
+
+    const afterPinnedStop = (await shBox2.processes()).find((entry) => entry.name === "sh-svc");
+    expect(afterPinnedStop?.status).toBe("running");
+    expect(afterPinnedStop?.exitCode).toBeNull();
+
+    await shBox1.process("sh-svc").stop({ graceMs: 100 });
+    const afterNameStop = (await shBox2.processes()).find((entry) => entry.name === "sh-svc");
+    expect(afterNameStop?.status).not.toBe("running");
+    expect(afterNameStop?.exitCode).toBe(143);
+    void sh2;
+
     // Partial batch admission: admit the members that fit and mark only overflow as Server busy.
     const partialOut: string[] = [];
     const partialServer = createSandboxMcpServer(qBox);

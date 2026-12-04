@@ -7,7 +7,6 @@ import { SandboxError, invalid, isNotFound, waitDeadlineErrors, type Redactor } 
 import { setLongTimeout } from "./retry.js";
 import { defaults, pathOf, chunkRedactor } from "./run.js";
 import { isObject, isString } from "./shared/narrow.js";
-import { quote } from "./shared/shell.js";
 import {
   detachedLaunchScript,
   logPageScript,
@@ -304,13 +303,14 @@ export function makeProcesses(
     processEnv: Record<string, string> = {},
     stdin?: string,
     onStdout: (text: string) => void = () => {},
+    timeoutMs = 10_000,
   ) =>
     provider.exec(id, {
       command,
       stdin,
       cwd: "/workspace",
       env: { ...env, ...processEnv, ...defaults },
-      timeoutMs: 10_000,
+      timeoutMs,
       onChunk(chunk) {
         if (chunk.stream === "stdout") onStdout(chunk.text);
       },
@@ -473,7 +473,6 @@ export function makeProcesses(
     let url: string | undefined;
     let ready = false;
     let launch: (() => Promise<void>) | undefined;
-    let ownedLaunchId: string | undefined;
 
     async function readEvents(options: { after?: string; maxBytes?: number } = {}) {
       const position = parseLineCursor(options.after).offset;
@@ -600,6 +599,213 @@ export function makeProcesses(
       };
     }
 
+    const stopFor = (options: { graceMs?: number } = {}, pinnedLaunchId?: string) =>
+      safe(async () => {
+        const readRecordLaunchId = async (): Promise<string | undefined> => {
+          try {
+            const parsed = JSON.parse(await files.read(`${dir}/spec.json`));
+
+            return isObject(parsed) && "launchId" in parsed && isString(parsed.launchId)
+              ? parsed.launchId
+              : undefined;
+          } catch {
+            return undefined;
+          }
+        };
+
+        const targetLaunchId =
+          pinnedLaunchId ??
+          (streams
+            ? (inFlightLaunches.get(name)?.launchId ??
+              native.get(name)?.launchId ??
+              (await readRecordLaunchId()))
+            : undefined);
+
+        const targetGen = activeGeneration.get(name);
+
+        const isReplaced = () => {
+          if (targetLaunchId === undefined) return false;
+
+          const curFlight = inFlightLaunches.get(name);
+
+          if (curFlight && curFlight.launchId !== targetLaunchId) return true;
+
+          const curNative = native.get(name);
+
+          if (curNative && curNative.launchId !== targetLaunchId) return true;
+
+          return false;
+        };
+
+        let current = await info(name);
+
+        if (isReplaced()) return;
+
+        // Always consult an active in-flight native launch first (before trusting any recorded pid
+        // or stale exit file from a prior run on same-name restarts).
+        let stoppedHook = false;
+
+        for (
+          let waited = 0;
+          !native.get(name) &&
+          (inFlightLaunches.has(name) || (current.exitCode === null && current.pid === 0)) &&
+          waited < 2000;
+        ) {
+          if (isReplaced()) return;
+
+          const flight = inFlightLaunches.get(name);
+
+          if (flight) {
+            if (targetLaunchId !== undefined && flight.launchId !== targetLaunchId) return;
+
+            flight.stopRequested = true;
+            flight.stopGraceMs = options.graceMs ?? 1000;
+            const remaining = Math.max(0, 2000 - waited);
+
+            const arrived = await Promise.race([
+              flight.hookPromise.then((hook) => ({ done: true as const, hook })),
+              delay(remaining).then(() => ({ done: false as const, hook: undefined })),
+            ]);
+
+            if (!arrived.done) {
+              throw new SandboxError(
+                `Process stop outcome unknown for ${name}. Launch is still in flight; termination will run when it arrives. Check status or call stop() again.`,
+                { code: "outcome_unknown" },
+              );
+            }
+
+            if (arrived.hook) {
+              await stopFlightHook(name, flight, arrived.hook);
+              stoppedHook = true;
+              break;
+            }
+
+            // Launch failed or aborted before starting a provider process.
+            try {
+              current = await info(name);
+            } catch (error) {
+              if (error instanceof SandboxError && error.code === "file_not_found") {
+                status = "exited";
+                ready = false;
+
+                return;
+              }
+
+              throw error;
+            }
+
+            break;
+          }
+
+          if (!streams && targetLaunchId !== undefined) {
+            const liveId = await readRecordLaunchId();
+
+            if (liveId !== targetLaunchId) return;
+          }
+
+          await delay(100);
+          waited += 100;
+          current = await info(name);
+        }
+
+        if (isReplaced()) return;
+
+        status = current.status;
+
+        if (!stoppedHook && current.exitCode !== null && !native.get(name)) {
+          if (!streams && targetLaunchId !== undefined) {
+            if ((await readRecordLaunchId()) !== targetLaunchId) return;
+          }
+
+          await provider.files
+            .remove(id, `${dir}/redact.sed`, { recursive: false })
+            .catch(() => {});
+          await provider.files
+            .remove(id, `${dir}/redact.txt`, { recursive: false })
+            .catch(() => {});
+          ready = false;
+
+          return;
+        }
+
+        // Shell-backed providers hold the guest record lock across the launchId check, signal,
+        // termination confirmation, and exit write so concurrent restarts can never be clobbered.
+        if (!stoppedHook && !streams && !native.get(name) && !inFlightLaunches.has(name)) {
+          const graceMs = options.graceMs ?? 1000;
+
+          const stopRes = await exec(
+            stopOwnedScript({ dir, launchId: targetLaunchId, graceMs }),
+            {},
+            undefined,
+            undefined,
+            Math.max(10_000, graceMs + 5_000),
+          );
+
+          if (stopRes.exitCode === 42) return;
+
+          if (stopRes.timedOut || stopRes.exitCode !== 0)
+            throw new SandboxError(
+              `Process stop outcome unknown for ${name}. Termination of PID ${current.pid} could not be confirmed.`,
+              { code: "outcome_unknown" },
+            );
+
+          if (activeGeneration.get(name) === targetGen) {
+            status = "exited";
+            ready = false;
+          }
+
+          return;
+        }
+
+        if (!stoppedHook) {
+          const flight = inFlightLaunches.get(name);
+
+          if (flight && !native.get(name)) {
+            if (targetLaunchId !== undefined && flight.launchId !== targetLaunchId) return;
+
+            flight.stopRequested = true;
+            flight.stopGraceMs = options.graceMs ?? 1000;
+            throw new SandboxError(
+              `Process stop outcome unknown for ${name}. Launch is still in flight; termination will run when it arrives. Check status or call stop() again.`,
+              { code: "outcome_unknown" },
+            );
+          }
+
+          const entry = native.get(name);
+
+          if (entry) {
+            if (targetLaunchId !== undefined && entry.launchId !== targetLaunchId) return;
+
+            await entry.hook.stop({ graceMs: options.graceMs ?? 1000 });
+
+            if (native.get(name)?.hook === entry.hook) native.delete(name);
+
+            if (activeGeneration.get(name) === targetGen) activeGeneration.set(name, nextGen());
+          }
+        }
+
+        let stillSameLaunch = true;
+
+        await withStreamLock(name, async () => {
+          const liveLaunchId = await readRecordLaunchId();
+
+          if (targetLaunchId !== undefined && liveLaunchId !== targetLaunchId) {
+            stillSameLaunch = false;
+
+            return;
+          }
+
+          if (!(await files.exists(`${dir}/exit`))) await files.write(`${dir}/exit`, "143");
+        });
+
+        if (!stillSameLaunch) return;
+
+        await provider.files.remove(id, `${dir}/redact.sed`, { recursive: false }).catch(() => {});
+        await provider.files.remove(id, `${dir}/redact.txt`, { recursive: false }).catch(() => {});
+        status = "exited";
+        ready = false;
+      });
+
     const handle: ProcessHandle = {
       name,
       get status() {
@@ -711,216 +917,7 @@ export function makeProcesses(
           if (!page.truncated) await delay(25);
         } while (true);
       },
-      stop: (options = {}) =>
-        safe(async () => {
-          const readRecordLaunchId = async (): Promise<string | undefined> => {
-            try {
-              const parsed = JSON.parse(await files.read(`${dir}/spec.json`));
-
-              return isObject(parsed) && "launchId" in parsed && isString(parsed.launchId)
-                ? parsed.launchId
-                : undefined;
-            } catch {
-              return undefined;
-            }
-          };
-
-          const targetLaunchId =
-            ownedLaunchId ??
-            inFlightLaunches.get(name)?.launchId ??
-            native.get(name)?.launchId ??
-            (await readRecordLaunchId());
-
-          const targetGen = activeGeneration.get(name);
-
-          const isReplaced = () => {
-            if (targetGen !== undefined && activeGeneration.get(name) !== targetGen) return true;
-
-            if (targetLaunchId === undefined) return false;
-
-            const curFlight = inFlightLaunches.get(name);
-
-            if (curFlight && curFlight.launchId !== targetLaunchId) return true;
-
-            const curNative = native.get(name);
-
-            if (curNative && curNative.launchId !== targetLaunchId) return true;
-
-            return false;
-          };
-
-          let current = await info(name);
-
-          if (isReplaced()) return;
-
-          // Always consult an active in-flight native launch first (before trusting any recorded pid
-          // or stale exit file from a prior run on same-name restarts).
-          let stoppedHook = false;
-
-          for (
-            let waited = 0;
-            !native.get(name) &&
-            (inFlightLaunches.has(name) || (current.exitCode === null && current.pid === 0)) &&
-            waited < 2000;
-          ) {
-            if (isReplaced()) return;
-
-            const flight = inFlightLaunches.get(name);
-
-            if (flight) {
-              if (targetLaunchId !== undefined && flight.launchId !== targetLaunchId) return;
-
-              flight.stopRequested = true;
-              flight.stopGraceMs = options.graceMs ?? 1000;
-              const remaining = Math.max(0, 2000 - waited);
-
-              const arrived = await Promise.race([
-                flight.hookPromise.then((hook) => ({ done: true as const, hook })),
-                delay(remaining).then(() => ({ done: false as const, hook: undefined })),
-              ]);
-
-              if (!arrived.done) {
-                throw new SandboxError(
-                  `Process stop outcome unknown for ${name}. Launch is still in flight; termination will run when it arrives. Check status or call stop() again.`,
-                  { code: "outcome_unknown" },
-                );
-              }
-
-              if (arrived.hook) {
-                await stopFlightHook(name, flight, arrived.hook);
-                stoppedHook = true;
-                break;
-              }
-
-              // Launch failed or aborted before starting a provider process.
-              try {
-                current = await info(name);
-              } catch (error) {
-                if (error instanceof SandboxError && error.code === "file_not_found") {
-                  status = "exited";
-                  ready = false;
-
-                  return;
-                }
-
-                throw error;
-              }
-
-              break;
-            }
-
-            await delay(100);
-            waited += 100;
-            current = await info(name);
-          }
-
-          if (isReplaced()) return;
-
-          status = current.status;
-
-          if (!stoppedHook && current.exitCode !== null && !native.get(name)) {
-            await provider.files
-              .remove(id, `${dir}/redact.sed`, { recursive: false })
-              .catch(() => {});
-            await provider.files
-              .remove(id, `${dir}/redact.txt`, { recursive: false })
-              .catch(() => {});
-            ready = false;
-
-            return;
-          }
-
-          if (!stoppedHook) {
-            const flight = inFlightLaunches.get(name);
-
-            if (flight && !native.get(name)) {
-              if (targetLaunchId !== undefined && flight.launchId !== targetLaunchId) return;
-
-              flight.stopRequested = true;
-              flight.stopGraceMs = options.graceMs ?? 1000;
-              throw new SandboxError(
-                `Process stop outcome unknown for ${name}. Launch is still in flight; termination will run when it arrives. Check status or call stop() again.`,
-                { code: "outcome_unknown" },
-              );
-            }
-
-            const entry = native.get(name);
-
-            if (entry) {
-              if (targetLaunchId !== undefined && entry.launchId !== targetLaunchId) return;
-
-              await entry.hook.stop({ graceMs: options.graceMs ?? 1000 });
-
-              if (native.get(name)?.hook === entry.hook) native.delete(name);
-
-              if (activeGeneration.get(name) === targetGen) activeGeneration.set(name, nextGen());
-            }
-            // pid 0: no launcher recorded a process, so there is no group to signal.
-            else if (current.pid > 0) {
-              if (targetLaunchId !== undefined && (await readRecordLaunchId()) !== targetLaunchId)
-                return;
-
-              const launchGuard =
-                targetLaunchId !== undefined
-                  ? `grep -Fq ${quote(targetLaunchId)} ${quote(`${dir}/spec.json`)} 2>/dev/null || exit 42; `
-                  : "";
-
-              const termRes = await exec(
-                `${launchGuard}command -v kill >/dev/null 2>&1 || exit 127; kill -TERM -${current.pid} 2>/dev/null || kill -TERM ${current.pid} 2>/dev/null || true`,
-              );
-
-              if (termRes.exitCode === 42) return;
-
-              if (termRes.timedOut || termRes.exitCode === 127)
-                throw new SandboxError(
-                  `Process stop outcome unknown for ${name}. Could not signal PID ${current.pid}.`,
-                  { code: "outcome_unknown" },
-                );
-
-              await delay(options.graceMs ?? 1000);
-
-              if (targetLaunchId !== undefined && (await readRecordLaunchId()) !== targetLaunchId)
-                return;
-
-              const killRes = await exec(
-                `${launchGuard}command -v kill >/dev/null 2>&1 || exit 127; kill -KILL -${current.pid} 2>/dev/null || kill -KILL ${current.pid} 2>/dev/null || true; (kill -0 -${current.pid} 2>/dev/null || kill -0 ${current.pid} 2>/dev/null) && exit 1 || exit 0`,
-              );
-
-              if (killRes.exitCode === 42) return;
-
-              if (killRes.timedOut || killRes.exitCode !== 0)
-                throw new SandboxError(
-                  `Process stop outcome unknown for ${name}. Termination of PID ${current.pid} could not be confirmed.`,
-                  { code: "outcome_unknown" },
-                );
-            }
-          }
-
-          let stillSameLaunch = true;
-
-          await withStreamLock(name, async () => {
-            const liveLaunchId = await readRecordLaunchId();
-
-            if (targetLaunchId !== undefined && liveLaunchId !== targetLaunchId) {
-              stillSameLaunch = false;
-
-              return;
-            }
-
-            if (!(await files.exists(`${dir}/exit`))) await files.write(`${dir}/exit`, "143");
-          });
-
-          if (!stillSameLaunch) return;
-
-          await provider.files
-            .remove(id, `${dir}/redact.sed`, { recursive: false })
-            .catch(() => {});
-          await provider.files
-            .remove(id, `${dir}/redact.txt`, { recursive: false })
-            .catch(() => {});
-          status = "exited";
-          ready = false;
-        }),
+      stop: (options = {}) => stopFor(options, undefined),
       restart: () =>
         safe(async () => {
           await handle.stop();
@@ -1065,8 +1062,8 @@ export function makeProcesses(
       launch(value) {
         launch = value;
       },
-      launchId(value) {
-        ownedLaunchId = value;
+      stopLaunch(options, pinnedLaunchId) {
+        return stopFor(options, pinnedLaunchId);
       },
     });
 
@@ -1080,7 +1077,7 @@ export function makeProcesses(
       access(url: string): void;
       ready(value: boolean): void;
       launch(fn: () => Promise<void>): void;
-      launchId(value: string): void;
+      stopLaunch(options: { graceMs?: number } | undefined, pinnedLaunchId?: string): Promise<void>;
     }
   >();
 
@@ -1136,6 +1133,8 @@ export function makeProcesses(
           : options.ready && "http" in options.ready
             ? options.ready.http.port
             : undefined;
+
+      let pinnedLaunchId: string | undefined;
 
       const launch = async (startSignal?: AbortSignal) => {
         const priorGen = activeGeneration.get(options.name);
@@ -1204,7 +1203,7 @@ export function makeProcesses(
 
         if (streams && provider.startProcess) {
           activeGeneration.set(options.name, gen);
-          controller?.launchId(launchId);
+          pinnedLaunchId = launchId;
           controller?.state("starting");
           controller?.ready(false);
           streamFlight = beginFlight(options.name, launchId);
@@ -1275,7 +1274,7 @@ export function makeProcesses(
           if (result.exitCode === recordExit.badCwd) {
             launched = false;
             activeGeneration.set(options.name, gen);
-            controller?.launchId(launchId);
+            pinnedLaunchId = launchId;
             controller?.state("failed");
             controller?.ready(false);
           } else if (result.timedOut || result.exitCode !== 0) {
@@ -1290,7 +1289,7 @@ export function makeProcesses(
             );
           } else {
             activeGeneration.set(options.name, gen);
-            controller?.launchId(launchId);
+            pinnedLaunchId = launchId;
             controller?.state("starting");
             controller?.ready(false);
           }
@@ -1809,7 +1808,10 @@ export function makeProcesses(
                 );
               }
 
-              if (stopResult.timedOut || stopResult.exitCode !== 0) {
+              if (
+                stopResult.timedOut ||
+                (stopResult.exitCode !== 0 && stopResult.exitCode !== 42)
+              ) {
                 throw new SandboxError(
                   "Process start aborted, but stopping the launched process could not be confirmed. Check process status or call stop() before retrying.",
                   { code: "outcome_unknown" },
@@ -2028,7 +2030,50 @@ export function makeProcesses(
 
       await launch(options.signal);
 
-      return handle;
+      // Pin the handle returned by start() to its claimed launchId so a delayed stop() never
+      // kills a replacement started under the same name, while box.process(name) stays live.
+      return {
+        name: handle.name,
+        get status() {
+          return handle.status;
+        },
+        get url() {
+          return handle.url;
+        },
+        get ready() {
+          return handle.ready;
+        },
+        logs: (logOptions) => handle.logs(logOptions),
+        lines: (lineOptions) => handle.lines(lineOptions),
+        wait: (waitOptions) => handle.wait(waitOptions),
+        stop: (stopOptions) =>
+          controller
+            ? controller.stopLaunch(stopOptions, pinnedLaunchId)
+            : handle.stop(stopOptions),
+        restart: () =>
+          safe(async () => {
+            if (controller) await controller.stopLaunch({}, pinnedLaunchId);
+            else await handle.stop();
+
+            if (streams && provider.startProcess) {
+              const release = reserveStreamName(provider, id, options.name);
+
+              if (!release) invalid(`Process ${options.name} is already running`);
+
+              try {
+                if (
+                  (await files.exists(`${dir}/spec.json`)) &&
+                  !(await files.exists(`${dir}/exit`))
+                )
+                  invalid(`Process ${options.name} is already running`);
+
+                await launch();
+              } finally {
+                release();
+              }
+            } else await launch();
+          }),
+      };
     });
   }
 
