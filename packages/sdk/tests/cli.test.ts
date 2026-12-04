@@ -1430,5 +1430,92 @@ describe("sandbox-sdk CLI", () => {
     expect(await runCli(["exec", "--provider", "memory", keptId ?? "", "dump"], execIo.io)).toBe(0);
     expect(execIo.getStdout()).toBe("API_KEY=[REDACTED]\nurl [URL REDACTED]");
     expect(execIo.getStderr()).toBe("Authorization: [REDACTED]\n");
+
+    // Long-line (>16 KiB) split right after Bearer, multiline quoted passwords, and oversized
+    // single credentials (>16 KiB) must match --json with zero leaked tail bytes.
+    const prefix16k = "a".repeat(16_384);
+    const hugeToken = "Z".repeat(20_000);
+
+    const edgeProvider: Provider = {
+      ...base,
+      exec: async (_id, opts) => {
+        opts.onChunk({ stream: "stdout", text: `${prefix16k} Authorization: Bearer ` });
+        opts.onChunk({ stream: "stdout", text: "carry-split-secret-999\n" });
+        opts.onChunk({ stream: "stdout", text: 'password="line1-secret\n' });
+        opts.onChunk({ stream: "stdout", text: 'line2-secret"\n' });
+        opts.onChunk({ stream: "stdout", text: `Bearer ${hugeToken} ok\n` });
+
+        return { exitCode: 0, timedOut: false };
+      },
+    };
+
+    const edgeRunIo = makeIo({ providers: { memory: () => edgeProvider } });
+    expect(await runCli(["run", "--provider", "memory", "--keep", "edge"], edgeRunIo.io)).toBe(0);
+    const edgeJsonIo = makeIo({ providers: { memory: () => edgeProvider } });
+    expect(await runCli(["run", "--provider", "memory", "--json", "edge"], edgeJsonIo.io)).toBe(0);
+
+    const parsedEdgeJson = z
+      .object({ result: z.object({ stdout: z.string() }) })
+      .parse(JSON.parse(edgeJsonIo.getStdout()));
+
+    expect(edgeRunIo.getStdout()).toBe(parsedEdgeJson.result.stdout);
+    expect(edgeRunIo.getStdout()).not.toContain("carry-split-secret-999");
+    expect(edgeRunIo.getStdout()).not.toContain("line1-secret");
+    expect(edgeRunIo.getStdout()).not.toContain("line2-secret");
+    expect(edgeRunIo.getStdout()).not.toContain("ZZZZZ");
+    expect(edgeRunIo.getStdout()).toContain("Bearer [REDACTED] ok\n");
+
+    const edgeId = (await edgeProvider.list({})).find((s) => s.id !== keptId)?.id ?? "";
+    const edgeExecIo = makeIo({ providers: { memory: () => edgeProvider } });
+    expect(await runCli(["exec", "--provider", "memory", edgeId, "edge"], edgeExecIo.io)).toBe(0);
+    expect(edgeExecIo.getStdout()).toBe(parsedEdgeJson.result.stdout);
+
+    // Carriage-return progress streams live BEFORE completion and triggers early broken-pipe abort (141).
+    for (const mode of ["run", "exec"] as const) {
+      let abortedLive = false;
+      let chunkWritten = false;
+      let releaseExec!: () => void;
+
+      const execGate = new Promise<void>((resolve) => {
+        releaseExec = resolve;
+      });
+
+      const progressProvider: Provider = {
+        ...base,
+        exec: async (_id, opts) => {
+          opts.onChunk({ stream: "stdout", text: "progress 10%\r" });
+
+          const onAbort = () => {
+            abortedLive = true;
+            releaseExec();
+          };
+
+          if (opts.signal?.aborted) onAbort();
+          else opts.signal?.addEventListener("abort", onAbort, { once: true });
+
+          await Promise.race([execGate, new Promise((r) => setTimeout(r, 1500))]);
+
+          return { exitCode: abortedLive ? 130 : 0, timedOut: false };
+        },
+      };
+
+      const progIo = makeIo({
+        providers: { memory: () => progressProvider },
+        stdout: () => {
+          chunkWritten = true;
+
+          return false;
+        },
+      });
+
+      const argv =
+        mode === "run"
+          ? ["run", "--provider", "memory", "progress"]
+          : ["exec", "--provider", "memory", edgeId, "progress"];
+
+      expect(await runCli(argv, progIo.io)).toBe(141);
+      expect(chunkWritten).toBe(true);
+      expect(abortedLive).toBe(true);
+    }
   });
 });

@@ -40,7 +40,7 @@ function lockLines(lock: string): string[] {
     `lock_me=$$`,
     `read -r lock_me _ 2>/dev/null < /proc/self/stat`,
     `lock_idle=0`,
-    `until mkdir ${lock} 2>/dev/null && : > ${lock}/"$lock_me"`,
+    `until mkdir ${lock} 2>/dev/null && : > ${lock}/"$lock_me" 2>/dev/null && { lock_only=1; for lock_entry in ${lock}/*; do [ "$lock_entry" = ${lock}/"$lock_me" ] || lock_only=0; done; [ "$lock_only" = 1 ] || { rm -f ${lock}/"$lock_me" 2>/dev/null; false; }; }`,
     // A glob, not ls, so the wait loop forks nothing but sleep.
     `do lock_owner=`,
     `for lock_entry in ${lock}/*`,

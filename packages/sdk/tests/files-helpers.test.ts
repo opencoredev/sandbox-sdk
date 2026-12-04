@@ -1028,4 +1028,42 @@ describe("files.append, files.copy, files.move, files.chmod", () => {
     expect(await box.files.exists(longCopy)).toBe(false);
     expect(await box.files.read(longMove)).toBe("max-len-payload");
   });
+
+  test("caps staged entry count on RPC recursive copy so empty-file trees cannot exhaust host memory", async () => {
+    const base = memory();
+    let reads = 0;
+
+    const manyEntries = Array.from({ length: 10_005 }, (_, index) => ({
+      path: `/workspace/many/f-${index}`,
+      type: "file" as const,
+      size: 0,
+      mode: 0o644,
+      modifiedAt: 0,
+    }));
+
+    const rpcOnly: Provider = {
+      ...base,
+      files: {
+        ...base.files,
+        list: async (id, path) =>
+          path === "/workspace/many" ? manyEntries : base.files.list(id, path),
+        stat: async (id, path) =>
+          path === "/workspace/many"
+            ? { path, type: "directory", size: 0, mode: 0o755, modifiedAt: 0 }
+            : base.files.stat(id, path),
+        readRange: async () => {
+          reads++;
+
+          return new Uint8Array(0);
+        },
+      },
+    };
+
+    await using box = await createSandbox(rpcOnly);
+
+    await expect(
+      box.files.copy("/workspace/many", "/workspace/many-copy", { recursive: true }),
+    ).rejects.toMatchObject({ code: "unsupported" });
+    expect(reads).toBeLessThanOrEqual(10_000);
+  });
 });

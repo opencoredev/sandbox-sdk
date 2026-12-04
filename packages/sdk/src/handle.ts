@@ -848,6 +848,7 @@ export async function makeHandle<N>(
         }
 
         files[Symbol.dispose]();
+        processes.dispose(false);
         closed = true;
       })().finally(() => {
         closing = undefined;
@@ -870,6 +871,7 @@ export async function makeHandle<N>(
         forgetSandbox(provider, info.id);
         await provider.destroy(info.id);
         files[Symbol.dispose]();
+        processes.dispose(true);
         destroyed = true;
         release();
         const key = options.key;

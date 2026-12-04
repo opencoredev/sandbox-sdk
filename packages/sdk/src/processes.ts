@@ -165,6 +165,7 @@ interface SharedProcessState {
   activeGeneration: Map<string, number>;
   nextGeneration: number;
   inFlightLaunches: Map<string, InFlightLaunch>;
+  openHandles: number;
 }
 
 interface InFlightLaunch {
@@ -197,11 +198,37 @@ function processStateFor(provider: Provider, sandboxId: string): SharedProcessSt
       activeGeneration: new Map(),
       nextGeneration: 0,
       inFlightLaunches: new Map(),
+      openHandles: 0,
     };
     bySandbox.set(sandboxId, state);
   }
 
   return state;
+}
+
+function clearProcessState(provider: Provider, sandboxId: string, state: SharedProcessState) {
+  state.native.clear();
+  state.activeGeneration.clear();
+  state.inFlightLaunches.clear();
+  state.streamOpQueues.clear();
+  const bySandbox = sharedProcessStates.get(provider);
+
+  if (bySandbox?.get(sandboxId) === state) {
+    bySandbox.delete(sandboxId);
+
+    if (bySandbox.size === 0) sharedProcessStates.delete(provider);
+  }
+}
+
+function pruneProcessStateIfIdle(provider: Provider, sandboxId: string, state: SharedProcessState) {
+  if (
+    state.openHandles > 0 ||
+    state.native.size > 0 ||
+    state.inFlightLaunches.size > 0 ||
+    state.streamOpQueues.size > 0
+  )
+    return;
+  clearProcessState(provider, sandboxId, state);
 }
 
 export function makeProcesses(
@@ -213,6 +240,8 @@ export function makeProcesses(
 ) {
   const root = provider.processRecordRoot ?? "/tmp/.sandbox-sdk/procs";
   const shared = processStateFor(provider, id);
+  shared.openHandles++;
+  let disposed = false;
   const native = shared.native;
   const handles = new Map<string, ProcessHandle>();
   const activeGeneration = shared.activeGeneration;
@@ -221,6 +250,28 @@ export function makeProcesses(
   const inFlightLaunches = shared.inFlightLaunches;
 
   type NativeHook = NativeProcess;
+
+  const deleteNativeHook = (name: string, hook: NativeHook) => {
+    if (native.get(name)?.hook === hook) {
+      native.delete(name);
+      pruneProcessStateIfIdle(provider, id, shared);
+    }
+  };
+
+  const dispose = (force: boolean) => {
+    handles.clear();
+
+    if (!disposed) {
+      disposed = true;
+      shared.openHandles = Math.max(0, shared.openHandles - 1);
+    }
+
+    if (force) {
+      clearProcessState(provider, id, shared);
+    } else {
+      pruneProcessStateIfIdle(provider, id, shared);
+    }
+  };
 
   const beginFlight = (name: string, launchId: string, gen: number): InFlightLaunch => {
     let resolveHook!: (hook: NativeHook | undefined) => void;
@@ -244,7 +295,11 @@ export function makeProcesses(
   };
 
   const finishFlight = (name: string, flight: InFlightLaunch, hook: NativeHook | undefined) => {
-    if (inFlightLaunches.get(name) === flight) inFlightLaunches.delete(name);
+    if (inFlightLaunches.get(name) === flight) {
+      inFlightLaunches.delete(name);
+      pruneProcessStateIfIdle(provider, id, shared);
+    }
+
     flight.resolveHook(hook);
   };
 
@@ -257,7 +312,7 @@ export function makeProcesses(
       flight.stopPromise = (async () => {
         await hook.stop({ graceMs: flight.stopGraceMs });
 
-        if (native.get(name)?.hook === hook) native.delete(name);
+        deleteNativeHook(name, hook);
 
         if (activeGeneration.get(name) === flight.gen) {
           const bumped = nextGen();
@@ -282,7 +337,10 @@ export function makeProcesses(
     streamOpQueues.set(name, tail);
 
     void tail.finally(() => {
-      if (streamOpQueues.get(name) === tail) streamOpQueues.delete(name);
+      if (streamOpQueues.get(name) === tail) {
+        streamOpQueues.delete(name);
+        pruneProcessStateIfIdle(provider, id, shared);
+      }
     });
 
     return next;
@@ -855,7 +913,7 @@ export function makeProcesses(
 
             await entry.hook.stop({ graceMs: options.graceMs ?? 1000 });
 
-            if (native.get(name)?.hook === entry.hook) native.delete(name);
+            deleteNativeHook(name, entry.hook);
 
             if (activeGeneration.get(name) === targetGen) {
               expectedGen = nextGen();
@@ -1586,7 +1644,7 @@ export function makeProcesses(
               );
             }
 
-            if (native.get(options.name)?.hook === hook) native.delete(options.name);
+            deleteNativeHook(options.name, hook);
 
             if (ownsController()) controller?.state("failed");
 
@@ -1625,7 +1683,7 @@ export function makeProcesses(
 
                 await files.write(`${dir}/exit`, String(result.exitCode ?? 137));
 
-                if (native.get(options.name)?.hook === hook) native.delete(options.name);
+                deleteNativeHook(options.name, hook);
 
                 if (ownsController())
                   controller?.state(result.exitCode === 0 ? "exited" : "failed");
@@ -1778,7 +1836,7 @@ export function makeProcesses(
                   );
                 }
 
-                if (native.get(options.name)?.hook === hook) native.delete(options.name);
+                deleteNativeHook(options.name, hook);
 
                 if (ownsController()) controller?.state("failed");
 
@@ -1818,7 +1876,7 @@ export function makeProcesses(
                     return;
                   }
 
-                  if (native.get(options.name)?.hook === hook) native.delete(options.name);
+                  deleteNativeHook(options.name, hook);
                 })
                 .catch(() => {
                   // Monitor wait() rejection does not prove the process exited; keep the durable
@@ -1861,8 +1919,7 @@ export function makeProcesses(
             )
               throw error;
 
-            if (ownedHook && native.get(options.name)?.hook === ownedHook)
-              native.delete(options.name);
+            if (ownedHook) deleteNativeHook(options.name, ownedHook);
 
             if (ownsController()) controller?.state("failed");
 
@@ -1902,7 +1959,7 @@ export function makeProcesses(
                 );
               }
 
-              if (native.get(options.name)?.hook === ownedHook) native.delete(options.name);
+              deleteNativeHook(options.name, ownedHook);
 
               if (!streams) {
                 let finalResult: Awaited<ReturnType<typeof exec>>;
@@ -2243,6 +2300,7 @@ export function makeProcesses(
   return {
     start,
     process,
+    dispose,
     preview: (port: number, options?: { path?: string; waitMs?: number }) =>
       safe(() => preview(port, options)),
     processes: () =>

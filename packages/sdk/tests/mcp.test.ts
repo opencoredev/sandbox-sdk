@@ -3152,5 +3152,30 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     expect(natReplacement.status).toBe("running");
     await natReplacement.stop({ graceMs: 0 });
     expect(legacyHookStopped).toBe(true);
+
+    // 6. Destroying a sandbox clears shared process state and releases retained native hooks.
+    const baseDisposeProv = await shellProvider();
+    let staleHookStops = 0;
+
+    const disposeProv: Provider = {
+      ...baseDisposeProv,
+      destroy: async () => {},
+      startProcess: async () => ({
+        pid: 88501,
+        wait: () => new Promise(() => {}),
+        stop: async () => {
+          staleHookStops++;
+        },
+      }),
+    };
+
+    const dBox1 = await createSandbox(disposeProv);
+    await dBox1.start("sleep 60", { name: "leak-svc" });
+    await dBox1.destroy();
+
+    await using dBox2 = await connectSandbox(disposeProv, dBox1.id);
+    await dBox2.process("leak-svc").stop({ graceMs: 0 });
+    expect(staleHookStops).toBe(0);
+    await baseDisposeProv.destroy(dBox1.id);
   });
 });

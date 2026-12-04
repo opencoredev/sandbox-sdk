@@ -1128,8 +1128,12 @@ export function makeFiles(
     return bytes;
   }
 
+  /** Maximum number of files and directories staged in memory by the RPC copy/move fallback. */
+  const maxRpcTreeEntries = 10_000;
+
   /**
-   * Stage an RPC directory tree in memory before mutating destination, enforcing the 64 MiB bound.
+   * Stage an RPC directory tree in memory before mutating destination, enforcing the 64 MiB and
+   * entry-count bounds.
    */
   async function stageTreeRpc(src: string, dest: string): Promise<StagedTreeEntry[]> {
     const staged: StagedTreeEntry[] = [];
@@ -1137,6 +1141,13 @@ export function makeFiles(
 
     async function collect(s: string, d: string) {
       for (const entry of await fs.list(id, s)) {
+        if (staged.length >= maxRpcTreeEntries) {
+          throw new SandboxError(
+            `Directory operation exceeds the ${maxRpcTreeEntries} entry RPC fallback limit at ${entry.path}. Use a provider with shell file operations or split the transfer.`,
+            { code: "unsupported" },
+          );
+        }
+
         const nextDest = posix.join(d, posix.basename(entry.path));
 
         if (entry.type === "symlink")

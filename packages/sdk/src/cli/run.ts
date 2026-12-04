@@ -578,37 +578,660 @@ function scrubStringRecord(
 
 const STREAM_SCRUB_MAX_CARRY = 16_384;
 
+const CREDENTIAL_PREFIXES = [
+  "http://",
+  "https://",
+  "authorization",
+  "bearer",
+  "apikey",
+  "api_key",
+  "api-key",
+  "accesstoken",
+  "access_token",
+  "access-token",
+  "token",
+  "password",
+  "secret",
+] as const;
+
+const URL_START_RE = /https?:\/\//iy;
+const AUTH_HEADER_RE = /authorization["']?\s*[:=]\s*/iy;
+const BEARER_HEADER_RE = /bearer\s+/iy;
+const KV_HEADER_RE = /["']?(?:api[-_]?key|access[-_]?token|token|password|secret)["']?\s*[:=]\s*/iy;
+
+const TRAILING_KEYWORD_WAIT_RE =
+  /(?:["']?(?:api[-_]?key|access[-_]?token|token|password|secret)|authorization|bearer)["']?\s*$/i;
+
+function isWordChar(ch: string | undefined): boolean {
+  if (!ch) return false;
+  const code = ch.charCodeAt(0);
+
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95
+  );
+}
+
+function isWhitespaceChar(ch: string): boolean {
+  return ch === " " || ch === "\t" || ch === "\r" || ch === "\n" || ch === "\f" || ch === "\v";
+}
+
+function isTriggerLeadChar(ch: string): boolean {
+  switch (ch) {
+    case "h":
+    case "H":
+    case "a":
+    case "A":
+    case "b":
+    case "B":
+    case "t":
+    case "T":
+    case "p":
+    case "P":
+    case "s":
+    case "S":
+    case '"':
+    case "'":
+      return true;
+    default:
+      return false;
+  }
+}
+
+function matchStickyAt(re: RegExp, text: string, pos: number): RegExpExecArray | null {
+  re.lastIndex = pos;
+
+  return re.exec(text);
+}
+
+type OpenCredential =
+  | { kind: "url"; start: number }
+  | { kind: "bearer"; start: number; leadingWs: boolean }
+  | { kind: "quoted"; start: number; prefixEnd: number; quote: '"' | "'"; escaped: boolean }
+  | { kind: "unquoted-line"; start: number; prefixEnd: number }
+  | { kind: "unquoted-token"; start: number; prefixEnd: number }
+  | { kind: "kv-ws"; start: number; prefixEnd: number; lineMode: boolean };
+
+type SwallowState =
+  | { kind: "url" }
+  | { kind: "bearer"; leadingWs: boolean; quoteTail: boolean }
+  | { kind: "quoted"; quote: '"' | "'"; escaped: boolean }
+  | { kind: "unquoted-line" }
+  | { kind: "unquoted-token" }
+  | { kind: "kv-ws"; lineMode: boolean }
+  | { kind: "after-key-ws"; lineMode: boolean };
+
+interface QuotedScanResult {
+  closedAt: number;
+  escaped: boolean;
+}
+
+interface SwallowResult {
+  done: boolean;
+  emitted: string;
+  rest: string;
+  nextState: SwallowState;
+}
+
+function scanQuotedValue(
+  text: string,
+  start: number,
+  quote: '"' | "'",
+  initialEscaped = false,
+): QuotedScanResult {
+  let escaped = initialEscaped;
+
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i];
+
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+
+    if (ch === "\\") {
+      escaped = true;
+      continue;
+    }
+
+    if (ch === quote) return { closedAt: i + 1, escaped: false };
+  }
+
+  return { closedAt: -1, escaped };
+}
+
+interface CredentialScanResult {
+  open: OpenCredential | undefined;
+  lastClosedEnd: number;
+}
+
+function scanOpenCredential(text: string): CredentialScanResult {
+  let pos = 0;
+  let lastClosedEnd = 0;
+
+  while (pos < text.length) {
+    const lead = text[pos] ?? "";
+
+    if (!isTriggerLeadChar(lead)) {
+      pos++;
+      continue;
+    }
+
+    const urlMatch = matchStickyAt(URL_START_RE, text, pos);
+
+    if (urlMatch) {
+      let end = pos + urlMatch[0].length;
+
+      while (end < text.length) {
+        const ch = text[end] ?? "";
+
+        if (isWhitespaceChar(ch) || ch === '"' || ch === "'" || ch === "<" || ch === ">") break;
+        end++;
+      }
+
+      if (end === text.length) return { open: { kind: "url", start: pos }, lastClosedEnd };
+      pos = end;
+      lastClosedEnd = end;
+      continue;
+    }
+
+    const atWordBoundary = pos === 0 || !isWordChar(text[pos - 1]);
+
+    if (atWordBoundary) {
+      const authMatch = matchStickyAt(AUTH_HEADER_RE, text, pos);
+
+      if (authMatch) {
+        const valStart = pos + authMatch[0].length;
+
+        if (valStart === text.length) {
+          return {
+            open: { kind: "kv-ws", start: pos, prefixEnd: valStart, lineMode: true },
+            lastClosedEnd,
+          };
+        }
+
+        const first = text[valStart];
+
+        if (first === '"' || first === "'") {
+          const scanned = scanQuotedValue(text, valStart + 1, first);
+
+          if (scanned.closedAt < 0) {
+            return {
+              open: {
+                kind: "quoted",
+                start: pos,
+                prefixEnd: valStart,
+                quote: first,
+                escaped: scanned.escaped,
+              },
+              lastClosedEnd,
+            };
+          }
+
+          pos = scanned.closedAt;
+          lastClosedEnd = scanned.closedAt;
+          continue;
+        }
+
+        let end = valStart;
+
+        while (end < text.length) {
+          const ch = text[end];
+
+          if (ch === "\r" || ch === "\n" || ch === ";") break;
+          end++;
+        }
+
+        if (end === text.length) {
+          return {
+            open: { kind: "unquoted-line", start: pos, prefixEnd: valStart },
+            lastClosedEnd,
+          };
+        }
+
+        pos = end;
+        lastClosedEnd = end;
+        continue;
+      }
+
+      const bearerMatch = matchStickyAt(BEARER_HEADER_RE, text, pos);
+
+      if (bearerMatch) {
+        let end = pos + bearerMatch[0].length;
+
+        if (end === text.length)
+          return { open: { kind: "bearer", start: pos, leadingWs: true }, lastClosedEnd };
+
+        while (end < text.length && text[end] === "\\") end++;
+
+        if (end < text.length && (text[end] === '"' || text[end] === "'")) end++;
+
+        while (end < text.length) {
+          const ch = text[end] ?? "";
+
+          if (
+            isWhitespaceChar(ch) ||
+            ch === '"' ||
+            ch === "'" ||
+            ch === "\\" ||
+            ch === "," ||
+            ch === ";"
+          )
+            break;
+          end++;
+        }
+
+        while (end < text.length && text[end] === "\\") end++;
+
+        if (end < text.length && (text[end] === '"' || text[end] === "'")) end++;
+
+        if (end === text.length)
+          return { open: { kind: "bearer", start: pos, leadingWs: false }, lastClosedEnd };
+        pos = end;
+        lastClosedEnd = end;
+        continue;
+      }
+    }
+
+    const kvMatch = matchStickyAt(KV_HEADER_RE, text, pos);
+
+    if (kvMatch) {
+      const valStart = pos + kvMatch[0].length;
+
+      if (valStart === text.length) {
+        return {
+          open: { kind: "kv-ws", start: pos, prefixEnd: valStart, lineMode: false },
+          lastClosedEnd,
+        };
+      }
+
+      const first = text[valStart];
+
+      if (first === '"' || first === "'") {
+        const scanned = scanQuotedValue(text, valStart + 1, first);
+
+        if (scanned.closedAt < 0) {
+          return {
+            open: {
+              kind: "quoted",
+              start: pos,
+              prefixEnd: valStart,
+              quote: first,
+              escaped: scanned.escaped,
+            },
+            lastClosedEnd,
+          };
+        }
+
+        pos = scanned.closedAt;
+        lastClosedEnd = scanned.closedAt;
+        continue;
+      }
+
+      let end = valStart;
+
+      while (end < text.length) {
+        const ch = text[end] ?? "";
+
+        if (isWhitespaceChar(ch) || ch === "," || ch === ";") break;
+        end++;
+      }
+
+      if (end === text.length) {
+        return {
+          open: { kind: "unquoted-token", start: pos, prefixEnd: valStart },
+          lastClosedEnd,
+        };
+      }
+
+      pos = end;
+      lastClosedEnd = end;
+      continue;
+    }
+
+    pos++;
+  }
+
+  return { open: undefined, lastClosedEnd };
+}
+
+function findPartialTriggerTail(text: string, minStart: number): number {
+  let holdFrom = text.length;
+
+  const waitMatch = TRAILING_KEYWORD_WAIT_RE.exec(text.slice(minStart));
+
+  if (waitMatch) {
+    const start = minStart + waitMatch.index;
+    const raw = waitMatch[0].toLowerCase();
+    const needsBoundary = raw.startsWith("authorization") || raw.startsWith("bearer");
+
+    if (!needsBoundary || start === 0 || !isWordChar(text[start - 1])) {
+      holdFrom = Math.min(holdFrom, start);
+    }
+  }
+
+  // Check suffixes up to 16 chars after minStart for any partial keyword or URL prefix.
+  const maxCheck = Math.min(text.length - minStart, 16);
+
+  for (let len = maxCheck; len >= 1; len--) {
+    const start = text.length - len;
+    const slice = text.slice(start).toLowerCase();
+
+    if (slice === '"' || slice === "'") {
+      holdFrom = Math.min(holdFrom, start);
+      continue;
+    }
+
+    const unquoted = slice.startsWith('"') || slice.startsWith("'") ? slice.slice(1) : slice;
+
+    if (!unquoted) continue;
+
+    for (const prefix of CREDENTIAL_PREFIXES) {
+      if (!prefix.startsWith(unquoted)) continue;
+
+      if (
+        (prefix === "authorization" || prefix === "bearer") &&
+        (slice.startsWith('"') ||
+          slice.startsWith("'") ||
+          (start > 0 && isWordChar(text[start - 1])))
+      ) {
+        continue;
+      }
+
+      if (
+        (prefix === "http://" || prefix === "https://") &&
+        (slice.startsWith('"') || slice.startsWith("'"))
+      ) {
+        continue;
+      }
+
+      holdFrom = Math.min(holdFrom, start);
+      break;
+    }
+  }
+
+  return holdFrom;
+}
+
+function consumeSwallow(text: string, swallow: SwallowState): SwallowResult {
+  if (swallow.kind === "after-key-ws") {
+    let i = 0;
+
+    while (i < text.length && isWhitespaceChar(text[i] ?? "")) i++;
+
+    if (i === text.length) {
+      return { done: false, emitted: text, rest: "", nextState: swallow };
+    }
+
+    const ch = text[i];
+
+    if (ch === ":" || ch === "=") {
+      return {
+        done: false,
+        emitted: text.slice(0, i + 1),
+        rest: text.slice(i + 1),
+        nextState: { kind: "kv-ws", lineMode: swallow.lineMode },
+      };
+    }
+
+    return { done: true, emitted: text.slice(0, i), rest: text.slice(i), nextState: swallow };
+  }
+
+  if (swallow.kind === "kv-ws") {
+    let i = 0;
+
+    while (i < text.length && isWhitespaceChar(text[i] ?? "")) i++;
+
+    if (i === text.length) {
+      return { done: false, emitted: text, rest: "", nextState: swallow };
+    }
+
+    const ch = text[i];
+
+    if (ch === ";" || (!swallow.lineMode && ch === ",")) {
+      return { done: true, emitted: text.slice(0, i), rest: text.slice(i), nextState: swallow };
+    }
+
+    if (ch === '"' || ch === "'") {
+      return {
+        done: false,
+        emitted: `${text.slice(0, i)}[REDACTED]`,
+        rest: text.slice(i + 1),
+        nextState: { kind: "quoted", quote: ch, escaped: false },
+      };
+    }
+
+    return {
+      done: false,
+      emitted: `${text.slice(0, i)}[REDACTED]`,
+      rest: text.slice(i),
+      nextState: { kind: swallow.lineMode ? "unquoted-line" : "unquoted-token" },
+    };
+  }
+
+  if (swallow.kind === "url") {
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i] ?? "";
+
+      if (isWhitespaceChar(ch) || ch === '"' || ch === "'" || ch === "<" || ch === ">") {
+        return { done: true, emitted: "", rest: text.slice(i), nextState: swallow };
+      }
+    }
+
+    return { done: false, emitted: "", rest: "", nextState: swallow };
+  }
+
+  if (swallow.kind === "bearer") {
+    let i = 0;
+    let leadingWs = swallow.leadingWs;
+
+    if (leadingWs) {
+      while (i < text.length && isWhitespaceChar(text[i] ?? "")) i++;
+
+      if (i === text.length) return { done: false, emitted: "", rest: "", nextState: swallow };
+      leadingWs = false;
+
+      while (i < text.length && text[i] === "\\") i++;
+
+      if (i < text.length && (text[i] === '"' || text[i] === "'")) i++;
+
+      if (i === text.length) {
+        return {
+          done: false,
+          emitted: "",
+          rest: "",
+          nextState: { kind: "bearer", leadingWs: false, quoteTail: false },
+        };
+      }
+    }
+
+    if (!swallow.quoteTail) {
+      while (i < text.length) {
+        const ch = text[i] ?? "";
+
+        if (
+          isWhitespaceChar(ch) ||
+          ch === '"' ||
+          ch === "'" ||
+          ch === "\\" ||
+          ch === "," ||
+          ch === ";"
+        )
+          break;
+        i++;
+      }
+
+      if (i === text.length) {
+        return {
+          done: false,
+          emitted: "",
+          rest: "",
+          nextState: { kind: "bearer", leadingWs: false, quoteTail: false },
+        };
+      }
+    }
+
+    while (i < text.length && text[i] === "\\") i++;
+
+    if (i < text.length && (text[i] === '"' || text[i] === "'")) {
+      return { done: true, emitted: "", rest: text.slice(i + 1), nextState: swallow };
+    }
+
+    if (i === text.length) {
+      return {
+        done: false,
+        emitted: "",
+        rest: "",
+        nextState: { kind: "bearer", leadingWs: false, quoteTail: true },
+      };
+    }
+
+    return { done: true, emitted: "", rest: text.slice(i), nextState: swallow };
+  }
+
+  if (swallow.kind === "quoted") {
+    const scanned = scanQuotedValue(text, 0, swallow.quote, swallow.escaped);
+
+    if (scanned.closedAt >= 0) {
+      return { done: true, emitted: "", rest: text.slice(scanned.closedAt), nextState: swallow };
+    }
+
+    return {
+      done: false,
+      emitted: "",
+      rest: "",
+      nextState: { kind: "quoted", quote: swallow.quote, escaped: scanned.escaped },
+    };
+  }
+
+  if (swallow.kind === "unquoted-line") {
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+
+      if (ch === "\r" || ch === "\n" || ch === ";") {
+        return { done: true, emitted: "", rest: text.slice(i), nextState: swallow };
+      }
+    }
+
+    return { done: false, emitted: "", rest: "", nextState: swallow };
+  }
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i] ?? "";
+
+    if (isWhitespaceChar(ch) || ch === "," || ch === ";") {
+      return { done: true, emitted: "", rest: text.slice(i), nextState: swallow };
+    }
+  }
+
+  return { done: false, emitted: "", rest: "", nextState: swallow };
+}
+
 function createLineScrubber(scrub: (text: string) => string) {
   let pending = "";
+  let swallow: SwallowState | undefined;
 
   return {
     push(text: string): string {
-      pending += text;
-      const lastNewline = pending.lastIndexOf("\n");
+      let input = text;
+      let emitted = "";
 
-      if (lastNewline >= 0) {
-        const ready = pending.slice(0, lastNewline + 1);
-        pending = pending.slice(lastNewline + 1);
+      while (input.length > 0 || pending.length > 0) {
+        if (swallow) {
+          const consumed = consumeSwallow(input, swallow);
+          emitted += consumed.emitted;
 
-        return scrub(ready);
+          if (!consumed.done) {
+            swallow = consumed.nextState;
+
+            if (consumed.rest) {
+              input = consumed.rest;
+              continue;
+            }
+
+            return emitted;
+          }
+
+          swallow = undefined;
+          input = consumed.rest;
+
+          if (!input && !pending) break;
+        }
+
+        if (input) {
+          pending += input;
+          input = "";
+        }
+
+        const { open, lastClosedEnd } = scanOpenCredential(pending);
+
+        if (open) {
+          if (open.start > 0) {
+            emitted += scrub(pending.slice(0, open.start));
+            pending = pending.slice(open.start);
+          }
+
+          if (pending.length <= STREAM_SCRUB_MAX_CARRY) break;
+
+          // Fail-closed carry overflow: emit the redacted placeholder once and swallow the
+          // remaining credential bytes until its delimiter so zero secret tail bytes can leak.
+          if (open.kind === "url") {
+            emitted += "[URL REDACTED]";
+            pending = "";
+            swallow = { kind: "url" };
+          } else if (open.kind === "bearer") {
+            emitted += "Bearer [REDACTED]";
+            pending = "";
+            swallow = { kind: "bearer", leadingWs: open.leadingWs, quoteTail: false };
+          } else if (open.kind === "quoted") {
+            const headerLen = open.prefixEnd - open.start;
+            emitted += `${scrub(pending.slice(0, headerLen))}[REDACTED]`;
+            pending = "";
+            swallow = { kind: "quoted", quote: open.quote, escaped: open.escaped };
+          } else if (open.kind === "unquoted-line") {
+            const headerLen = open.prefixEnd - open.start;
+            emitted += `${scrub(pending.slice(0, headerLen))}[REDACTED]`;
+            pending = "";
+            swallow = { kind: "unquoted-line" };
+          } else if (open.kind === "unquoted-token") {
+            const headerLen = open.prefixEnd - open.start;
+            emitted += `${scrub(pending.slice(0, headerLen))}[REDACTED]`;
+            pending = "";
+            swallow = { kind: "unquoted-token" };
+          } else {
+            emitted += scrub(pending);
+            pending = "";
+            swallow = { kind: "kv-ws", lineMode: open.lineMode };
+          }
+
+          break;
+        }
+
+        const holdFrom = findPartialTriggerTail(pending, lastClosedEnd);
+
+        if (holdFrom > 0) {
+          emitted += scrub(pending.slice(0, holdFrom));
+          pending = pending.slice(holdFrom);
+        }
+
+        // Bound degenerate whitespace waits after a keyword without `:` / `=` (e.g. "token" + 20 KiB spaces).
+        if (pending.length > STREAM_SCRUB_MAX_CARRY) {
+          const lineMode = pending.trimStart().toLowerCase().startsWith("authorization");
+          emitted += scrub(pending);
+          pending = "";
+          swallow = { kind: "after-key-ws", lineMode };
+        }
+
+        break;
       }
 
-      if (pending.length > STREAM_SCRUB_MAX_CARRY) {
-        const cut = Math.max(
-          pending.lastIndexOf(" ", pending.length - 256),
-          pending.lastIndexOf("\t", pending.length - 256),
-        );
-
-        const splitAt = cut > 0 ? cut + 1 : pending.length - 256;
-        const ready = pending.slice(0, splitAt);
-        pending = pending.slice(splitAt);
-
-        return scrub(ready);
-      }
-
-      return "";
+      return emitted;
     },
     flush(): string {
+      swallow = undefined;
+
       if (!pending) return "";
       const rest = pending;
       pending = "";
