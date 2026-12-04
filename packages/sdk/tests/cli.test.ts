@@ -90,7 +90,7 @@ describe("sandbox-sdk CLI", () => {
 
     const parsed = providersOutputSchema.parse(JSON.parse(all.getStdout()));
 
-    expect(parsed.providers.length).toBe(24);
+    expect(parsed.providers.length).toBe(25);
     expect(parsed.providers.find((p) => p.name === "e2b")?.status).toBe("ready");
     expect(parsed.providers.find((p) => p.name === "daytona")?.status).toBe("unconfigured");
 

@@ -46,6 +46,7 @@ import { maritime } from "../../../packages/sdk/src/providers/maritime/index.ts"
 import { createMicrosandboxProvider } from "../../../packages/sdk/src/providers/microsandbox/provider.ts";
 import { buddy } from "../../../packages/sdk/src/providers/buddy/index.ts";
 import { agent37 } from "../../../packages/sdk/src/providers/agent37/index.ts";
+import { tesser } from "../../../packages/sdk/src/providers/tesser/index.ts";
 import { createModalProvider } from "../../../packages/sdk/src/providers/modal/provider.ts";
 import { createRailwayProvider } from "../../../packages/sdk/src/providers/railway/provider.ts";
 import { sandboxer } from "../../../packages/sdk/src/providers/sandboxer/index.ts";
@@ -71,7 +72,7 @@ async function stubTransport(): Promise<never> {
 
 const realFetch = globalThis.fetch;
 
-/** E2B, Daytona, Freestyle, Instabox, Maritime, Styne, Buddy, Agent 37, Superserve, Boat and Sandboxer reach their API through the global
+/** E2B, Daytona, Freestyle, Instabox, Maritime, Styne, Buddy, Agent 37, tesser, Superserve, Boat and Sandboxer reach their API through the global
  * fetch, so it stands in for them. */
 const stubFetch: typeof fetch = async () => {
   transportCalls += 1;
@@ -180,6 +181,15 @@ const subjects: readonly Subject[] = [
         apiKey: offlineKey,
         baseUrl: "https://offline.invalid",
         execUrl: "https://offline.invalid",
+      }),
+  },
+  {
+    column: "tesser",
+    build: () =>
+      tesser({
+        token: offlineKey,
+        orgId: "org_000000000000",
+        baseUrl: "https://offline.invalid",
       }),
   },
   { column: "Memory", build: () => memory() },
