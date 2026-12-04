@@ -3210,4 +3210,101 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
   expect((await soReattached.files.read("/tmp/.sandbox-sdk/procs/setup-order/pid")).trim()).toBe(
     "999962",
   );
+
+  // A delayed badCwd setup reply must not evict a replacement launch's cached fallback PID.
+  let releaseBadCwdReply!: () => void;
+
+  const badCwdReplyGate = new Promise<void>((resolve) => {
+    releaseBadCwdReply = resolve;
+  });
+
+  let badCwdRanResolve!: () => void;
+
+  const badCwdRan = new Promise<void>((resolve) => {
+    badCwdRanResolve = resolve;
+  });
+
+  let releaseBadCwdB!: () => void;
+
+  const badCwdBGate = new Promise<void>((resolve) => {
+    releaseBadCwdB = resolve;
+  });
+
+  let badCwdBHitResolve!: () => void;
+
+  const badCwdBHit = new Promise<void>((resolve) => {
+    badCwdBHitResolve = resolve;
+  });
+
+  let delayBadCwdOnce = true;
+  let failBadCwdPidBOnce = true;
+
+  const badCwdRaceProvider = {
+    ...baseProvider,
+    close: async () => {},
+    exec: async (id: string, input: Parameters<typeof baseProvider.exec>[1]) => {
+      if (
+        failBadCwdPidBOnce &&
+        input.command.includes("/badcwd-race/pid") &&
+        input.command.includes("999955")
+      ) {
+        failBadCwdPidBOnce = false;
+        throw new SandboxError("B pid write failed", { code: "unavailable" });
+      }
+
+      const res = await baseProvider.exec(id, input);
+
+      if (
+        delayBadCwdOnce &&
+        input.command.includes("/badcwd-race/spec.json") &&
+        res.exitCode === 74
+      ) {
+        delayBadCwdOnce = false;
+        badCwdRanResolve();
+        await badCwdReplyGate;
+      }
+
+      return res;
+    },
+    startProcess: async () => {
+      badCwdBHitResolve();
+      await badCwdBGate;
+
+      return {
+        pid: 999_955,
+        wait: () => new Promise<{ exitCode: number | null; signal: string | null }>(() => {}),
+        stop: async () => {},
+      };
+    },
+  };
+
+  const bcBoxA = await createSandbox(badCwdRaceProvider);
+
+  const bcStartA = bcBoxA.start("sleep 60", {
+    name: "badcwd-race",
+    cwd: "/definitely-missing-dir",
+  });
+
+  await badCwdRan;
+
+  // Replacement B launches cleanly, detaches, and fails PID write -> caches 999955.
+  const bcBoxB = await connectSandbox(badCwdRaceProvider, bcBoxA.id);
+  const bcStartB = bcBoxB.start("sleep 60", { name: "badcwd-race" });
+  await badCwdBHit;
+  await bcBoxB.close();
+  await bcBoxA.close();
+  const bcStartBCheck = expect(bcStartB).rejects.toMatchObject({ code: "outcome_unknown" });
+  releaseBadCwdB();
+  await bcStartBCheck;
+
+  // Now A's delayed badCwd reply completes; it must NOT evict B's fallback PID 999955.
+  const bcStartACheck = expect(bcStartA).rejects.toMatchObject({ code: "aborted" });
+  releaseBadCwdReply();
+  await bcStartACheck;
+
+  await using bcReattached = await connectSandbox(badCwdRaceProvider, bcBoxA.id);
+  await bcReattached.process("badcwd-race").stop({ graceMs: 0 });
+  expect((await bcReattached.files.read("/tmp/.sandbox-sdk/procs/badcwd-race/pid")).trim()).toBe(
+    "999955",
+  );
 });

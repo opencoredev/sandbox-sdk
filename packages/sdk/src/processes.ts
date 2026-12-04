@@ -1742,12 +1742,15 @@ export function makeProcesses(
             // The working directory is missing. Its cd error is already the process log.
             if (result.exitCode === recordExit.badCwd) {
               launched = false;
-              gen = nextGen();
-              clearKnownPidBefore(options.name, gen);
-              activeGeneration.set(options.name, gen);
-              pinnedLaunchId = launchId;
-              controller?.state("failed");
-              controller?.ready(false);
+
+              if (await isStillOwned()) {
+                gen = nextGen();
+                clearKnownPidBefore(options.name, gen);
+                activeGeneration.set(options.name, gen);
+                pinnedLaunchId = launchId;
+                controller?.state("failed");
+                controller?.ready(false);
+              }
             } else if (result.timedOut || result.exitCode !== 0) {
               if (canUpdatePreClaim()) {
                 controller?.state("failed");
