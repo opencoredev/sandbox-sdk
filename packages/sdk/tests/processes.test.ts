@@ -1975,6 +1975,67 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
   await sPendingStart;
 
   await using sReattached = await connectSandbox(streamCloseProvider, sBox.id);
-  await sReattached.process("stream-after-close").stop({ graceMs: 0 });
+  await expect(
+    sReattached.process("stream-after-close").stop({ graceMs: 0 }),
+  ).rejects.toMatchObject({ code: "outcome_unknown" });
   expect(streamStaleStops).toBe(0);
+
+  // Stream launch paused in initial files.exists() during close() still captures the pre-close epoch
+  // and does not retain a detached hook after reattach.
+  let releaseExists!: () => void;
+
+  const existsGate = new Promise<void>((resolve) => {
+    releaseExists = resolve;
+  });
+
+  let existsEntered!: () => void;
+
+  const existsHit = new Promise<void>((resolve) => {
+    existsEntered = resolve;
+  });
+
+  let pausedDetached = false;
+  let pausedStaleStops = 0;
+  let blockFirstExists = true;
+
+  const pausedStreamProvider = {
+    ...baseMem,
+    files: {
+      ...baseMem.files,
+      stat: async (id: string, path: string) => {
+        if (blockFirstExists && path.endsWith("/paused-exists/spec.json")) {
+          blockFirstExists = false;
+          existsEntered();
+          await existsGate;
+        }
+
+        return baseMem.files.stat(id, path);
+      },
+    },
+    close: async () => {
+      pausedDetached = true;
+    },
+    startProcess: async () => ({
+      pid: 999_994,
+      wait: () => new Promise<{ exitCode: number | null; signal: string | null }>(() => {}),
+      stop: async () => {
+        pausedStaleStops++;
+
+        if (pausedDetached) await new Promise(() => {});
+      },
+    }),
+  };
+
+  const pBox = await createSandbox(pausedStreamProvider);
+  const pPendingStart = pBox.start("sleep 60", { name: "paused-exists" });
+  await existsHit;
+  await pBox.close();
+  releaseExists();
+  await pPendingStart;
+
+  await using pReattached = await connectSandbox(pausedStreamProvider, pBox.id);
+  await expect(pReattached.process("paused-exists").stop({ graceMs: 0 })).rejects.toMatchObject({
+    code: "outcome_unknown",
+  });
+  expect(pausedStaleStops).toBe(0);
 });
