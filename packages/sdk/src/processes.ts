@@ -1750,6 +1750,8 @@ export function makeProcesses(
                 pinnedLaunchId = launchId;
                 controller?.state("failed");
                 controller?.ready(false);
+              } else {
+                throw new SandboxError("Process start aborted by stop().", { code: "aborted" });
               }
             } else if (result.timedOut || result.exitCode !== 0) {
               if (canUpdatePreClaim()) {
@@ -2729,7 +2731,10 @@ export function makeProcesses(
               return;
             }
 
-            if (launched && ownsController()) controller?.state("running");
+            if (!ownsController())
+              throw new SandboxError("Process start aborted by stop().", { code: "aborted" });
+
+            if (launched) controller?.state("running");
             const end = Date.now() + (options.readyTimeoutMs ?? 60_000);
             let readyCursor: string | undefined;
             let readyTail = "";

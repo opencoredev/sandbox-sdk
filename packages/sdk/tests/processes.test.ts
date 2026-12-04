@@ -3286,6 +3286,7 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
   const bcStartA = bcBoxA.start("sleep 60", {
     name: "badcwd-race",
     cwd: "/definitely-missing-dir",
+    ready: { log: /ready/ },
   });
 
   // Pause A's isStillOwned() AFTER it has already read A's spec.json!
@@ -3295,13 +3296,15 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
   const bcBoxB = await connectSandbox(badCwdRaceProvider, bcBoxA.id);
   const bcStartB = bcBoxB.start("sleep 60", { name: "badcwd-race" });
   await badCwdBHit;
+  await bcBoxB.files.write("/tmp/.sandbox-sdk/procs/badcwd-race/out.log", "Oready\n");
   await bcBoxB.close();
   await bcBoxA.close();
   const bcStartBCheck = expect(bcStartB).rejects.toMatchObject({ code: "outcome_unknown" });
   releaseBadCwdB();
   await bcStartBCheck;
 
-  // Now A's delayed isStillOwned() returns true with A's stale spec.json; B's PID 999955 must survive!
+  // Now A's delayed isStillOwned() returns true with A's stale spec.json; A must reject aborted
+  // (never matching B's readiness log) and B's PID 999955 must survive!
   const bcStartACheck = expect(bcStartA).rejects.toMatchObject({ code: "aborted" });
   releaseBadCwdSpecRead();
   await bcStartACheck;
