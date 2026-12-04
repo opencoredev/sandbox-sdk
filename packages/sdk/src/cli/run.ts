@@ -121,6 +121,7 @@ const COMMAND_FLAGS: Record<Command, ReadonlySet<string>> = {
     "provider",
     "key",
     "id",
+    "network",
     "timeout-ms",
     "secret-env",
     "root",
@@ -172,6 +173,7 @@ Run / exec / mcp options:
 MCP options:
   --key <key>                   Get-or-create key (leaves sandbox running on exit)
   --id <sandbox-id>             Existing sandbox ID
+  --network all|none            Network policy (when creating a new sandbox)
   --root <dir>                  File tool root directory (default: /workspace)
   --allow <t1,t2>               Allowed MCP tool names (comma-separated)
   --deny <t1,t2>                Denied MCP tool names (comma-separated)
@@ -189,7 +191,7 @@ const COMMAND_HELP: Record<Command, string> = {
   list: `Usage: sandbox-sdk list --provider <name> [--label KEY=VALUE]... [--json]\n\nList sandboxes created by Sandbox SDK on the selected provider.\n`,
   run: `Usage: sandbox-sdk run --provider <name> [options] [--] <command...>\n\nOptions must appear before the command; everything after the first command word is passed verbatim.\n\nOptions:\n  --key <key>            Reuse or create a keyed sandbox (leaves it running)\n  --keep                 Close instead of destroying the sandbox on exit\n  --cwd <dir>            Working directory inside the sandbox\n  --timeout-ms <ms>      Command timeout in milliseconds\n  --env KEY=VALUE        Environment variable (repeatable)\n  --secret-env NAME      Inject host env NAME as a redacted secret (repeatable)\n  --network all|none     Network policy\n  --size small|medium|large  Machine size preset\n  --json                 Print machine-readable JSON\n`,
   exec: `Usage: sandbox-sdk exec --provider <name> [options] <sandbox-id> [--] <command...>\n\nOptions must appear before the command; everything after the first command word is passed verbatim.\n\nOptions:\n  --cwd <dir>            Working directory inside the sandbox\n  --timeout-ms <ms>      Command timeout in milliseconds\n  --env KEY=VALUE        Command environment variable (repeatable)\n  --secret-env NAME      Inject host env NAME into command and redact it (repeatable)\n  --json                 Print machine-readable JSON\n`,
-  mcp: `Usage: sandbox-sdk mcp --provider <name> [options]\n\nServe Sandbox SDK tools over MCP stdio (stdout carries JSON-RPC frames only).\n\nOptions:\n  --key <key>            Reuse or create a keyed sandbox\n  --id <sandbox-id>      Connect to an existing sandbox\n  --secret-env NAME      Inject host env NAME as a redacted secret (repeatable)\n  --root <dir>           File tool root directory (default: /workspace)\n  --allow <t1,t2>        Allowed tool names (comma-separated)\n  --deny <t1,t2>         Denied tool names (comma-separated)\n  --timeout-ms <ms>      Default tool run timeout in milliseconds\n`,
+  mcp: `Usage: sandbox-sdk mcp --provider <name> [options]\n\nServe Sandbox SDK tools over MCP stdio (stdout carries JSON-RPC frames only).\n\nOptions:\n  --key <key>            Reuse or create a keyed sandbox\n  --id <sandbox-id>      Connect to an existing sandbox\n  --network all|none     Network policy (when creating a new sandbox)\n  --secret-env NAME      Inject host env NAME as a redacted secret (repeatable)\n  --root <dir>           File tool root directory (default: /workspace)\n  --allow <t1,t2>        Allowed tool names (comma-separated)\n  --deny <t1,t2>         Denied tool names (comma-separated)\n  --timeout-ms <ms>      Default tool run timeout in milliseconds\n`,
 };
 
 function parseArgs(argv: readonly string[]): ParsedArgs {
@@ -1155,8 +1157,17 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
       case "mcp": {
         const existingId = args.values.id;
         const key = args.values.key;
+        const networkRaw = args.values.network;
 
         if (existingId && key) throw new UsageError("Pass either --id or --key to mcp, not both.");
+
+        if (networkRaw !== undefined && networkRaw !== "all" && networkRaw !== "none")
+          throw new UsageError(`--network must be "all" or "none", got "${networkRaw}".`);
+
+        if (existingId && networkRaw !== undefined)
+          throw new UsageError(
+            "Cannot pass --network with --id on mcp; network applies only when creating a sandbox.",
+          );
 
         const secrets = resolveSecretEnv(args.repeated["secret-env"], io.env, redactor);
         const allow = parseToolList(args.values.allow, "allow");
@@ -1171,9 +1182,17 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
             })
           : await createSandbox(provider, {
               key,
+              network: networkRaw,
               secrets: Object.keys(secrets).length ? secrets : undefined,
               signal: io.signal,
             });
+
+        if (networkRaw !== undefined && !box.created) {
+          await box.close().catch(() => {});
+          throw new UsageError(
+            `Cannot enforce --network ${networkRaw} on existing keyed sandbox "${key ?? ""}". Omit --key to create an isolated sandbox or destroy the existing one first.`,
+          );
+        }
 
         const linked = linkSignals(io.signal, io.outputClosed);
 

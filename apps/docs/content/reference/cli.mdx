@@ -91,7 +91,7 @@ sandbox-sdk exec --provider e2b sbx_12345 "ls -la"
 
 - `--key <key>` (`run`, `mcp`): get-or-create a keyed sandbox and leave it running on exit.
 - `--keep` (`run`): call `close()` instead of `destroy()` on exit.
-- `--network all|none` (`run`): sandbox network policy (`all` by default).
+- `--network all|none` (`run`, `mcp`): sandbox network policy (`all` by default; rejected with `--id` or when reusing an existing `--key` sandbox whose policy cannot be verified).
 - `--size small|medium|large` (`run`): machine size preset.
 - `--cwd <dir>` (`run`, `exec`): working directory inside the sandbox (`/workspace` by default).
 - `--env KEY=VALUE` (`run`, `exec`): environment variable passed to the sandbox or command (repeatable).

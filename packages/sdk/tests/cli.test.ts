@@ -1349,5 +1349,50 @@ describe("sandbox-sdk CLI", () => {
     expect(getStderr()).toContain("Cannot enforce --network none");
     expect(ran).toBe(false);
     expect((await provider.list({})).some((s) => s.id === existing.id)).toBe(true);
+
+    // mcp also supports --network none on new sandboxes and fails closed with --id or existing --key.
+    let seenNetwork: unknown;
+
+    const netProvider: Provider = {
+      ...provider,
+      create: async (input) => {
+        seenNetwork = input.network;
+
+        return provider.create(input);
+      },
+    };
+
+    async function* emptyStdin() {}
+
+    const mcpOk = makeIo({
+      stdin: emptyStdin(),
+      providers: { memory: () => netProvider },
+    });
+
+    expect(await runCli(["mcp", "--provider", "memory", "--network", "none"], mcpOk.io)).toBe(0);
+    expect(seenNetwork).toBe("none");
+
+    const mcpWithId = makeIo({ providers: { memory: () => netProvider } });
+
+    expect(
+      await runCli(
+        ["mcp", "--provider", "memory", "--id", existing.id, "--network", "none"],
+        mcpWithId.io,
+      ),
+    ).toBe(2);
+    expect(mcpWithId.getStderr()).toContain("Cannot pass --network with --id");
+
+    const mcpExistingKey = makeIo({
+      stdin: emptyStdin(),
+      providers: { memory: () => netProvider },
+    });
+
+    expect(
+      await runCli(
+        ["mcp", "--provider", "memory", "--key", "shared-net", "--network", "none"],
+        mcpExistingKey.io,
+      ),
+    ).toBe(2);
+    expect(mcpExistingKey.getStderr()).toContain("Cannot enforce --network none");
   });
 });
