@@ -178,7 +178,7 @@ interface SharedProcessState {
   closeSeq: number;
   closedThrough: number;
   pendingCloses: Set<PendingCloseToken>;
-  knownPids: Map<string, { launchId: string; pid: number }>;
+  knownPids: Map<string, { launchId: string; pid: number; gen: number }>;
 }
 
 interface InFlightLaunch {
@@ -309,9 +309,22 @@ export function makeProcesses(
     pruneProcessStateIfIdle(provider, id, shared);
   };
 
-  const rememberKnownPid = (name: string, launchId: string, hook: NativeHook) => {
+  const clearKnownPidBefore = (name: string, gen: number) => {
+    const entry = shared.knownPids.get(name);
+
+    if (!entry || entry.gen >= gen) return;
+    shared.knownPids.delete(name);
+    pruneProcessStateIfIdle(provider, id, shared);
+  };
+
+  const rememberKnownPid = (name: string, launchId: string, gen: number, hook: NativeHook) => {
     if (hook.pid <= 0) return;
-    shared.knownPids.set(name, { launchId, pid: hook.pid });
+
+    if (gen < (activeGeneration.get(name) ?? 0)) return;
+    const existing = shared.knownPids.get(name);
+
+    if (existing && existing.gen > gen) return;
+    shared.knownPids.set(name, { launchId, pid: hook.pid, gen });
     void hook.wait().then(
       () => clearKnownPid(name, launchId),
       () => {},
@@ -558,7 +571,7 @@ export function makeProcesses(
           recordLaunchId = parsed.launchId;
       } catch {}
 
-      if (exit !== null || recordLaunchId !== cached.launchId) {
+      if (exit !== null && recordLaunchId === cached.launchId) {
         clearKnownPid(name, cached.launchId);
       }
     }
@@ -1694,7 +1707,7 @@ export function makeProcesses(
             // The working directory is missing. Its cd error is already the process log.
             if (result.exitCode === recordExit.badCwd) {
               launched = false;
-              clearKnownPid(options.name);
+              clearKnownPidBefore(options.name, gen);
               activeGeneration.set(options.name, gen);
               pinnedLaunchId = launchId;
               controller?.state("failed");
@@ -1710,7 +1723,7 @@ export function makeProcesses(
                 { code: "provider" },
               );
             } else {
-              clearKnownPid(options.name);
+              clearKnownPidBefore(options.name, gen);
               activeGeneration.set(options.name, gen);
               pinnedLaunchId = launchId;
               controller?.state("starting");
@@ -2122,7 +2135,7 @@ export function makeProcesses(
 
                   const rememberDetachedPid = async () => {
                     if (hook.pid <= 0) return;
-                    rememberKnownPid(options.name, launchId, hook);
+                    rememberKnownPid(options.name, launchId, gen, hook);
 
                     const persisted = await exec(
                       writeOwnedPidScript({ dir, launchId, pid: hook.pid }),
@@ -2203,7 +2216,7 @@ export function makeProcesses(
                   try {
                     pidRes = await exec(writeOwnedPidScript({ dir, launchId, pid: hook.pid }));
                   } catch (error) {
-                    rememberKnownPid(options.name, launchId, hook);
+                    rememberKnownPid(options.name, launchId, gen, hook);
                     finishFlight(options.name, flight, undefined);
                     activeFlight = undefined;
                     throw new SandboxError(
@@ -2216,7 +2229,7 @@ export function makeProcesses(
                   }
 
                   if (pidRes.timedOut || (pidRes.exitCode !== 0 && pidRes.exitCode !== 42)) {
-                    rememberKnownPid(options.name, launchId, hook);
+                    rememberKnownPid(options.name, launchId, gen, hook);
                     finishFlight(options.name, flight, undefined);
                     activeFlight = undefined;
                     throw new SandboxError(
@@ -2287,7 +2300,7 @@ export function makeProcesses(
                       );
                     } catch (finalError) {
                       if (detachedNow && hook.pid > 0) {
-                        rememberKnownPid(options.name, launchId, hook);
+                        rememberKnownPid(options.name, launchId, gen, hook);
 
                         const persisted = await exec(
                           writeOwnedPidScript({ dir, launchId, pid: hook.pid }),
@@ -2316,7 +2329,7 @@ export function makeProcesses(
                       (finalRes.exitCode !== 0 && finalRes.exitCode !== 42)
                     ) {
                       if (detachedNow && hook.pid > 0) {
-                        rememberKnownPid(options.name, launchId, hook);
+                        rememberKnownPid(options.name, launchId, gen, hook);
 
                         const persisted = await exec(
                           writeOwnedPidScript({ dir, launchId, pid: hook.pid }),
@@ -2368,7 +2381,7 @@ export function makeProcesses(
 
                       if (launchCloseSeq < shared.closedThrough) {
                         detachedShellHook = true;
-                        rememberKnownPid(options.name, launchId, hook);
+                        rememberKnownPid(options.name, launchId, gen, hook);
                         deleteNativeHook(options.name, hook);
                         throw new SandboxError(
                           "Process start failed while recording PID, and the provider monitor was detached before termination could be confirmed. Check process status or call stop() before retrying.",

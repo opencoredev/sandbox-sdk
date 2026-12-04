@@ -2873,4 +2873,135 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
   expect(
     (await ztReattached.files.read("/tmp/.sandbox-sdk/procs/zero-timedout-stop/pid")).trim(),
   ).toBe("999982");
+
+  // Neither a delayed PID-write rejection from launch A nor a delayed processes() read of launch A
+  // may overwrite or delete launch B's fallback PID.
+  let releaseDelayedRejectA!: () => void;
+
+  const delayedRejectAGate = new Promise<void>((resolve) => {
+    releaseDelayedRejectA = resolve;
+  });
+
+  let delayedRejectAHitResolve!: () => void;
+
+  const delayedRejectAHit = new Promise<void>((resolve) => {
+    delayedRejectAHitResolve = resolve;
+  });
+
+  let releaseStaleRead!: () => void;
+
+  const staleReadGate = new Promise<void>((resolve) => {
+    releaseStaleRead = resolve;
+  });
+
+  let staleReadHitResolve!: () => void;
+
+  const staleReadHit = new Promise<void>((resolve) => {
+    staleReadHitResolve = resolve;
+  });
+
+  let releaseStartB!: () => void;
+
+  const startBGate = new Promise<void>((resolve) => {
+    releaseStartB = resolve;
+  });
+
+  let startBHitResolve!: () => void;
+
+  const startBHit = new Promise<void>((resolve) => {
+    startBHitResolve = resolve;
+  });
+
+  let blockStaleSpecRead = false;
+  let failPidBOnce = true;
+  let raceCalls = 0;
+
+  const fallbackRaceProvider = {
+    ...baseProvider,
+    close: async () => {},
+    files: {
+      ...baseProvider.files,
+      read: async (id: string, path: string) => {
+        const result = await baseProvider.files.read(id, path);
+
+        if (blockStaleSpecRead && path.endsWith("/fallback-race/spec.json")) {
+          blockStaleSpecRead = false;
+          staleReadHitResolve();
+          await staleReadGate;
+        }
+
+        return result;
+      },
+    },
+    exec: async (id: string, input: Parameters<typeof baseProvider.exec>[1]) => {
+      if (input.command.includes("/fallback-race/pid") && input.command.includes("999971")) {
+        delayedRejectAHitResolve();
+        await delayedRejectAGate;
+        throw new SandboxError("delayed A pid write failed", { code: "unavailable" });
+      }
+
+      if (
+        failPidBOnce &&
+        input.command.includes("/fallback-race/pid") &&
+        input.command.includes("999972")
+      ) {
+        failPidBOnce = false;
+        throw new SandboxError("B pid write failed", { code: "unavailable" });
+      }
+
+      return baseProvider.exec(id, input);
+    },
+    startProcess: async () => {
+      raceCalls++;
+
+      if (raceCalls === 2) {
+        startBHitResolve();
+        await startBGate;
+      }
+
+      const pid = raceCalls === 1 ? 999_971 : 999_972;
+
+      return {
+        pid,
+        wait: () => new Promise<{ exitCode: number | null; signal: string | null }>(() => {}),
+        stop: async () => {},
+      };
+    },
+  };
+
+  const frBoxA = await createSandbox(fallbackRaceProvider);
+  const frStartA = frBoxA.start("sleep 60", { name: "fallback-race" });
+  await delayedRejectAHit;
+  await frBoxA.close();
+
+  // Start a stale processes() read on A while A has exited on disk, pause it after reading A's spec.
+  const frBoxReader = await connectSandbox(fallbackRaceProvider, frBoxA.id);
+  await frBoxReader.files.write("/tmp/.sandbox-sdk/procs/fallback-race/exit", "0");
+  blockStaleSpecRead = true;
+  const staleProcessesPromise = frBoxReader.processes();
+  await staleReadHit;
+
+  // Start replacement B, close all handles so B's hook detaches, then fail B's PID write -> B caches 999972.
+  const frBoxB = await connectSandbox(fallbackRaceProvider, frBoxA.id);
+  const frStartB = frBoxB.start("sleep 60", { name: "fallback-race" });
+  await startBHit;
+  await frBoxReader.close();
+  await frBoxB.close();
+  const frStartBCheck = expect(frStartB).rejects.toMatchObject({ code: "outcome_unknown" });
+  releaseStartB();
+  await frStartBCheck;
+
+  // Now both A's delayed PID write rejection AND the stale processes() read complete!
+  const frStartACheck = expect(frStartA).rejects.toMatchObject({ code: "unavailable" });
+  releaseDelayedRejectA();
+  await frStartACheck;
+  releaseStaleRead();
+  await staleProcessesPromise;
+
+  // Reattach and stop B: must still succeed with B's fallback PID 999972!
+  await using frReattached = await connectSandbox(fallbackRaceProvider, frBoxA.id);
+  await frReattached.process("fallback-race").stop({ graceMs: 0 });
+  expect((await frReattached.files.read("/tmp/.sandbox-sdk/procs/fallback-race/pid")).trim()).toBe(
+    "999972",
+  );
 });
