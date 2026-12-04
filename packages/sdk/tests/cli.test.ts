@@ -1840,6 +1840,55 @@ describe("sandbox-sdk CLI", () => {
     expect(parsedBareBearer.result.stdout.startsWith("Bearer   ")).toBe(true);
     expect(parsedBareBearer.result.stdout).toContain("bytes cut]");
 
+    // Interleaved stdout/stderr ordering must be preserved in result.output even when a stream
+    // scrubber temporarily holds an ambiguous keyword prefix like "token".
+    const orderProvider: Provider = {
+      ...base,
+      exec: async (_id, opts) => {
+        opts.onChunk({ stream: "stdout", text: "stdout token" });
+        opts.onChunk({ stream: "stderr", text: "ERR " });
+        opts.onChunk({ stream: "stdout", text: " done\n" });
+
+        return { exitCode: 0, timedOut: false };
+      },
+    };
+
+    const orderRunIo = makeIo({ providers: { memory: () => orderProvider } });
+    expect(await runCli(["run", "--provider", "memory", "--json", "order"], orderRunIo.io)).toBe(0);
+
+    const parsedOrderRun = z
+      .object({
+        result: z.object({ stdout: z.string(), stderr: z.string(), output: z.string() }),
+      })
+      .parse(JSON.parse(orderRunIo.getStdout()));
+
+    expect(parsedOrderRun.result.stdout).toBe("stdout token done\n");
+    expect(parsedOrderRun.result.stderr).toBe("ERR ");
+    expect(parsedOrderRun.result.output).toBe("stdout tokenERR  done\n");
+
+    const splitOrderCredProvider: Provider = {
+      ...base,
+      exec: async (_id, opts) => {
+        opts.onChunk({ stream: "stdout", text: 'token="abc' });
+        opts.onChunk({ stream: "stderr", text: "ERR " });
+        opts.onChunk({ stream: "stdout", text: 'def" ok\n' });
+
+        return { exitCode: 0, timedOut: false };
+      },
+    };
+
+    const splitOrderIo = makeIo({ providers: { memory: () => splitOrderCredProvider } });
+    expect(
+      await runCli(["run", "--provider", "memory", "--json", "split-order"], splitOrderIo.io),
+    ).toBe(0);
+
+    const parsedSplitOrder = z
+      .object({ result: z.object({ stdout: z.string(), output: z.string() }) })
+      .parse(JSON.parse(splitOrderIo.getStdout()));
+
+    expect(parsedSplitOrder.result.stdout).toBe("token=[REDACTED] ok\n");
+    expect(parsedSplitOrder.result.output).toBe("token=[REDACTED]ERR  ok\n");
+
     // Truncated BufferCap head preserves a leading UTF-8 BOM and reports the exact cut count.
     const bomProvider: Provider = {
       ...base,

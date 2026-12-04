@@ -737,6 +737,7 @@ function findPrefixTail(
 interface StreamStage {
   push(text: string): string;
   flush(): string;
+  pending(): string;
 }
 
 function createUrlStage(): StreamStage {
@@ -843,6 +844,9 @@ function createUrlStage(): StreamStage {
       pending = "";
 
       return rest.replace(URL_REPLACE_RE, "[URL REDACTED]");
+    },
+    pending(): string {
+      return pending;
     },
   };
 }
@@ -1079,6 +1083,9 @@ function createBearerStage(): StreamStage {
       pending = "";
 
       return emit(rest);
+    },
+    pending(): string {
+      return pending;
     },
   };
 }
@@ -1432,6 +1439,9 @@ function createKvStage(config: {
 
       return scan(rest, true).emitted;
     },
+    pending(): string {
+      return pending;
+    },
   };
 }
 
@@ -1481,6 +1491,16 @@ function createLineScrubber(scrubSecrets: (text: string) => string) {
 
       return current ? scrubSecrets(current) : "";
     },
+    pending(): string {
+      // Downstream stages hold older text than upstream stages, so reverse order is chronological.
+      let out = "";
+
+      for (let i = stages.length - 1; i >= 0; i--) {
+        out += stages[i]?.pending() ?? "";
+      }
+
+      return out;
+    },
   };
 }
 
@@ -1493,6 +1513,35 @@ interface CollectedJsonOutput {
   truncated: boolean;
 }
 
+type OutputQueueItem =
+  | { kind: "ready"; text: string; cap?: BufferCap }
+  | { kind: "slot"; stream: "stdout" | "stderr"; held: string; resolved?: string };
+
+function commonSuffixAfterMarkers(emitted: string, rawChunk: string): number {
+  if (!emitted || !rawChunk) return 0;
+
+  const redactedIdx = emitted.lastIndexOf("[REDACTED]");
+  const urlIdx = emitted.lastIndexOf("[URL REDACTED]");
+
+  const afterMarker = Math.max(
+    redactedIdx >= 0 ? redactedIdx + "[REDACTED]".length : 0,
+    urlIdx >= 0 ? urlIdx + "[URL REDACTED]".length : 0,
+  );
+
+  const maxSuffix = Math.min(emitted.length - afterMarker, rawChunk.length);
+  let suffixLen = 0;
+
+  while (
+    suffixLen < maxSuffix &&
+    emitted.charCodeAt(emitted.length - 1 - suffixLen) ===
+      rawChunk.charCodeAt(rawChunk.length - 1 - suffixLen)
+  ) {
+    suffixLen++;
+  }
+
+  return suffixLen;
+}
+
 function attachJsonCollector(
   box: SandboxBase<unknown>,
   handle: Parameters<typeof subscribeRunChunks>[0],
@@ -1503,15 +1552,159 @@ function attachJsonCollector(
   const output = new BufferCap(JSON_OUTPUT_MAX_BYTES * 2);
   const stdoutScrubber = createLineScrubber(scrub);
   const stderrScrubber = createLineScrubber(scrub);
+  const outputQueue: OutputQueueItem[] = [];
+  let deferredTruncated = false;
+
+  const appendReady = (text: string) => {
+    if (!text) return;
+
+    if (outputQueue.length === 0) {
+      output.add(text);
+
+      return;
+    }
+
+    const last = outputQueue[outputQueue.length - 1];
+
+    if (last && last.kind === "ready") {
+      if (last.cap) {
+        last.cap.add(text);
+      } else if (Buffer.byteLength(last.text) + Buffer.byteLength(text) > 65_536) {
+        const cap = new BufferCap(JSON_OUTPUT_MAX_BYTES * 2);
+        cap.add(last.text);
+        cap.add(text);
+        last.text = "";
+        last.cap = cap;
+      } else {
+        last.text += text;
+      }
+
+      return;
+    }
+
+    outputQueue.push({ kind: "ready", text });
+  };
+
+  const drainQueue = () => {
+    while (outputQueue.length > 0) {
+      const head = outputQueue[0];
+
+      if (!head) break;
+
+      if (head.kind === "ready") {
+        outputQueue.shift();
+
+        if (head.cap) {
+          if (head.cap.truncated) deferredTruncated = true;
+          output.add(head.cap.text());
+        } else if (head.text) {
+          output.add(head.text);
+        }
+
+        continue;
+      }
+
+      if (head.resolved === undefined) break;
+      outputQueue.shift();
+
+      if (head.resolved) output.add(head.resolved);
+    }
+  };
+
+  const recordCombined = (
+    stream: "stdout" | "stderr",
+    rawChunk: string,
+    emitted: string,
+    newPending: string,
+  ) => {
+    const openSlots: Extract<OutputQueueItem, { kind: "slot" }>[] = [];
+
+    for (const item of outputQueue) {
+      if (item.kind === "slot" && item.stream === stream && item.resolved === undefined) {
+        openSlots.push(item);
+      }
+    }
+
+    let rest = emitted;
+
+    while (openSlots.length > 0 && rest.length > 0) {
+      const slot = openSlots[0];
+
+      if (!slot || !rest.startsWith(slot.held)) break;
+      slot.resolved = slot.held;
+      rest = rest.slice(slot.held.length);
+      openSlots.shift();
+    }
+
+    if (newPending.length === 0) {
+      if (openSlots.length > 0) {
+        const suffixLen = commonSuffixAfterMarkers(rest, rawChunk);
+        const first = openSlots[0];
+
+        if (first) first.resolved = rest.slice(0, rest.length - suffixLen);
+
+        for (let i = 1; i < openSlots.length; i++) {
+          const extra = openSlots[i];
+
+          if (extra) extra.resolved = "";
+        }
+
+        rest = rest.slice(rest.length - suffixLen);
+      }
+
+      appendReady(rest);
+      drainQueue();
+
+      return;
+    }
+
+    if (openSlots.length > 0) {
+      if (rest.length > 0) {
+        const rawPrefix =
+          rawChunk.endsWith(newPending) && newPending.length <= rawChunk.length
+            ? rawChunk.slice(0, rawChunk.length - newPending.length)
+            : rawChunk;
+
+        const suffixLen = commonSuffixAfterMarkers(rest, rawPrefix);
+        const first = openSlots[0];
+
+        if (first) first.resolved = rest.slice(0, rest.length - suffixLen);
+
+        for (let i = 1; i < openSlots.length; i++) {
+          const extra = openSlots[i];
+
+          if (extra) extra.resolved = "";
+        }
+
+        appendReady(rest.slice(rest.length - suffixLen));
+        outputQueue.push({ kind: "slot", stream, held: newPending });
+      } else {
+        let existingLen = 0;
+
+        for (const slot of openSlots) existingLen += slot.held.length;
+
+        if (newPending.length > existingLen) {
+          outputQueue.push({ kind: "slot", stream, held: newPending.slice(existingLen) });
+        }
+      }
+
+      drainQueue();
+
+      return;
+    }
+
+    appendReady(rest);
+    outputQueue.push({ kind: "slot", stream, held: newPending });
+    drainQueue();
+  };
 
   const vtFilter = toolOutputFilter(box, (chunk) => {
-    const streamScrubbed =
-      chunk.stream === "stdout" ? stdoutScrubber.push(chunk.text) : stderrScrubber.push(chunk.text);
+    const scrubber = chunk.stream === "stdout" ? stdoutScrubber : stderrScrubber;
+    const streamScrubbed = scrubber.push(chunk.text);
 
-    if (streamScrubbed) {
-      (chunk.stream === "stdout" ? stdout : stderr).add(streamScrubbed);
-      output.add(streamScrubbed);
-    }
+    if (streamScrubbed) (chunk.stream === "stdout" ? stdout : stderr).add(streamScrubbed);
+
+    recordCombined(chunk.stream, chunk.text, streamScrubbed, scrubber.pending());
   });
 
   const unsubscribe = subscribeRunChunks(handle, (chunk) => {
@@ -1527,17 +1720,15 @@ function attachJsonCollector(
 
       const stdoutTail = stdoutScrubber.flush();
 
-      if (stdoutTail) {
-        stdout.add(stdoutTail);
-        output.add(stdoutTail);
-      }
+      if (stdoutTail) stdout.add(stdoutTail);
+
+      recordCombined("stdout", "", stdoutTail, "");
 
       const stderrTail = stderrScrubber.flush();
 
-      if (stderrTail) {
-        stderr.add(stderrTail);
-        output.add(stderrTail);
-      }
+      if (stderrTail) stderr.add(stderrTail);
+
+      recordCombined("stderr", "", stderrTail, "");
 
       return {
         stdout: stdout.text(),
@@ -1547,6 +1738,7 @@ function attachJsonCollector(
           stdout.truncated ||
           stderr.truncated ||
           output.truncated ||
+          deferredTruncated ||
           vtFilter.truncated ||
           runRedactorTruncated(handle),
       };
