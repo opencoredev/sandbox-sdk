@@ -6,7 +6,7 @@ import { Redactor, scrubCredentials } from "../errors.js";
 import { unconfirmedCleanupCount, waitPendingCleanups } from "../keys.js";
 import { createSandboxMcpServer, serveMcpStdio } from "../mcp.js";
 import type { Provider } from "../provider.js";
-import { streamDroppedBytes } from "../run.js";
+import { BufferCap, streamDroppedBytes, subscribeRunChunks } from "../run.js";
 import { isJsonObject, type JsonObject, type JsonValue } from "../shared/json.js";
 import { isString } from "../shared/narrow.js";
 import { quote } from "../shared/shell.js";
@@ -1423,55 +1423,41 @@ interface CollectedJsonOutput {
   stdout: string;
   stderr: string;
   output: string;
+  truncated: boolean;
 }
 
-async function collectJsonOutput(
+function attachJsonCollector(
   box: SandboxBase<unknown>,
-  handle: AsyncIterable<{ stream: "stdout" | "stderr"; text: string }>,
-): Promise<CollectedJsonOutput> {
-  const parts: Record<"stdout" | "stderr" | "output", string[]> = {
-    stdout: [],
-    stderr: [],
-    output: [],
-  };
-
-  const bytes = { stdout: 0, stderr: 0, output: 0 };
-
-  const appendBounded = (key: "stdout" | "stderr" | "output", text: string) => {
-    if (!text) return;
-    const remaining = JSON_OUTPUT_MAX_BYTES - bytes[key];
-
-    if (remaining <= 0) return;
-
-    const encoded = Buffer.from(text, "utf8");
-
-    if (encoded.length <= remaining) {
-      parts[key].push(text);
-      bytes[key] += encoded.length;
-    } else {
-      let cut = remaining;
-
-      while (cut > 0 && ((encoded[cut] ?? 0) & 0xc0) === 0x80) cut--;
-      parts[key].push(encoded.subarray(0, cut).toString("utf8"));
-      bytes[key] = JSON_OUTPUT_MAX_BYTES;
-    }
-  };
+  handle: Parameters<typeof subscribeRunChunks>[0],
+) {
+  const stdout = new BufferCap(JSON_OUTPUT_MAX_BYTES);
+  const stderr = new BufferCap(JSON_OUTPUT_MAX_BYTES);
+  const output = new BufferCap(JSON_OUTPUT_MAX_BYTES * 2);
 
   const vtFilter = toolOutputFilter(box, (chunk) => {
-    appendBounded(chunk.stream, chunk.text);
-    appendBounded("output", chunk.text);
+    (chunk.stream === "stdout" ? stdout : stderr).add(chunk.text);
+    output.add(chunk.text);
   });
 
-  for await (const chunk of handle) {
+  const unsubscribe = subscribeRunChunks(handle, (chunk) => {
     vtFilter.push(chunk);
-  }
-
-  vtFilter.flush();
+  });
 
   return {
-    stdout: parts.stdout.join(""),
-    stderr: parts.stderr.join(""),
-    output: parts.output.join(""),
+    finish(): CollectedJsonOutput {
+      unsubscribe();
+      vtFilter.flush();
+
+      return {
+        stdout: stdout.text(),
+        stderr: stderr.text(),
+        output: output.text(),
+        truncated: stdout.truncated || stderr.truncated || output.truncated,
+      };
+    },
+    dispose() {
+      unsubscribe();
+    },
   };
 }
 
@@ -1920,16 +1906,23 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
 
           const scrubHandleSecrets = (text: string) => redactor.text(redactToolText(box, text));
           const scrubWithHandle = (text: string) => scrubCredentials(scrubHandleSecrets(text));
-          let jsonOutput: { stdout: string; stderr: string; output: string } | undefined;
+          const jsonCollector = args.flags.json ? attachJsonCollector(box, handle) : undefined;
 
           if (!args.flags.json) {
             if (await streamScrubbedOutput(box, handle, scrubHandleSecrets, io, linked))
               brokenPipe = true;
-          } else {
-            jsonOutput = await collectJsonOutput(box, handle);
           }
 
-          const result = await handle;
+          let result: Awaited<typeof handle>;
+
+          try {
+            result = await handle;
+          } catch (error) {
+            jsonCollector?.dispose();
+            throw error;
+          }
+
+          const jsonOutput = jsonCollector?.finish();
           const abortedBySignal = Boolean(io.signal?.aborted);
 
           if (args.flags.json) {
@@ -1945,7 +1938,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
                 stderr: jsonOutput?.stderr ?? result.stderr,
                 output: jsonOutput?.output ?? result.output,
                 durationMs: result.durationMs,
-                truncated: result.truncated,
+                truncated: result.truncated || Boolean(jsonOutput?.truncated),
                 timedOut: result.timedOut && !abortedBySignal,
                 aborted: abortedBySignal,
                 cwd: result.cwd,
@@ -2032,16 +2025,23 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
 
           const scrubHandleSecrets = (text: string) => redactor.text(redactToolText(box, text));
           const scrubWithHandle = (text: string) => scrubCredentials(scrubHandleSecrets(text));
-          let jsonOutput: { stdout: string; stderr: string; output: string } | undefined;
+          const jsonCollector = args.flags.json ? attachJsonCollector(box, handle) : undefined;
 
           if (!args.flags.json) {
             if (await streamScrubbedOutput(box, handle, scrubHandleSecrets, io, linked))
               brokenPipe = true;
-          } else {
-            jsonOutput = await collectJsonOutput(box, handle);
           }
 
-          const result = await handle;
+          let result: Awaited<typeof handle>;
+
+          try {
+            result = await handle;
+          } catch (error) {
+            jsonCollector?.dispose();
+            throw error;
+          }
+
+          const jsonOutput = jsonCollector?.finish();
           const abortedBySignal = Boolean(io.signal?.aborted);
 
           if (args.flags.json) {
@@ -2055,7 +2055,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
                 stderr: jsonOutput?.stderr ?? result.stderr,
                 output: jsonOutput?.output ?? result.output,
                 durationMs: result.durationMs,
-                truncated: result.truncated,
+                truncated: result.truncated || Boolean(jsonOutput?.truncated),
                 timedOut: result.timedOut && !abortedBySignal,
                 aborted: abortedBySignal,
                 cwd: result.cwd,

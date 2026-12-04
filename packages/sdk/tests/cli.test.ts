@@ -1614,6 +1614,63 @@ describe("sandbox-sdk CLI", () => {
     expect(parsedInterleave.result.stderr).toBe("warning\n");
     expect(parsedInterleave.result.output).toBe("warning\nok\n");
 
+    // JSON mode preserves the full 2 MiB combined output (1 MiB stdout + 1 MiB stderr) even on
+    // synchronous bursts, and preserves head + cut marker + tail when a single stream exceeds 1 MiB.
+    const bigCombinedProvider: Provider = {
+      ...base,
+      exec: async (_id, opts) => {
+        opts.onChunk({ stream: "stdout", text: "A".repeat(600_000) });
+        opts.onChunk({ stream: "stderr", text: "B".repeat(600_000) });
+
+        return { exitCode: 0, timedOut: false };
+      },
+    };
+
+    const bigCombinedIo = makeIo({ providers: { memory: () => bigCombinedProvider } });
+    expect(await runCli(["run", "--provider", "memory", "--json", "big"], bigCombinedIo.io)).toBe(
+      0,
+    );
+
+    const parsedCombined = z
+      .object({
+        result: z.object({
+          stdout: z.string(),
+          stderr: z.string(),
+          output: z.string(),
+          truncated: z.boolean(),
+        }),
+      })
+      .parse(JSON.parse(bigCombinedIo.getStdout()));
+
+    expect(parsedCombined.result.stdout.length).toBe(600_000);
+    expect(parsedCombined.result.stderr.length).toBe(600_000);
+    expect(parsedCombined.result.output.length).toBe(1_200_000);
+    expect(parsedCombined.result.truncated).toBe(false);
+
+    const overCapProvider: Provider = {
+      ...base,
+      exec: async (_id, opts) => {
+        opts.onChunk({
+          stream: "stdout",
+          text: `HEAD-${"x".repeat(1_200_000)}-TAIL`,
+        });
+
+        return { exitCode: 0, timedOut: false };
+      },
+    };
+
+    const overCapIo = makeIo({ providers: { memory: () => overCapProvider } });
+    expect(await runCli(["run", "--provider", "memory", "--json", "over"], overCapIo.io)).toBe(0);
+
+    const parsedOver = z
+      .object({ result: z.object({ stdout: z.string(), truncated: z.boolean() }) })
+      .parse(JSON.parse(overCapIo.getStdout()));
+
+    expect(parsedOver.result.truncated).toBe(true);
+    expect(parsedOver.result.stdout.startsWith("HEAD-")).toBe(true);
+    expect(parsedOver.result.stdout).toContain("bytes cut]");
+    expect(parsedOver.result.stdout.endsWith("-TAIL")).toBe(true);
+
     // Provider SandboxErrors strip VT / OSC 52 escape sequences before writing to stderr.
     const oscErrorProvider: Provider = {
       ...base,

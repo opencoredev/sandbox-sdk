@@ -3398,5 +3398,62 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     const [defSlow, defBusy] = (await deferredPromise) ?? [];
     expect(expectObject(defSlow)).toHaveProperty("result");
     expect(expectObject(defBusy)).toMatchObject({ id: "def-2", error: { code: -32000 } });
+
+    // A wrapper's pre-forward side call cannot steal the stdio admission token from a busy server.
+    const busyServer = createSandboxMcpServer(box, { maxInFlight: 1, maxQueued: 0 });
+    await busyServer.handle({
+      jsonrpc: "2.0",
+      id: "init-side",
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+        clientInfo: { name: "side", version: "1.0.0" },
+      },
+    });
+
+    const directOccupant = busyServer.handle({
+      jsonrpc: "2.0",
+      id: "occ",
+      method: "tools/call",
+      params: { name: "run", arguments: { command: "echo hold" } },
+    });
+
+    let sideCallReply: Awaited<ReturnType<typeof busyServer.handle>> | undefined;
+
+    const sideCallWrapper = {
+      async handle(msg: Parameters<typeof busyServer.handle>[0], ctx?: { signal?: AbortSignal }) {
+        sideCallReply = await busyServer.handle({
+          jsonrpc: "2.0",
+          id: "pre-side",
+          method: "ping",
+        });
+
+        return busyServer.handle(msg, ctx);
+      },
+    };
+
+    const sideOut: string[] = [];
+
+    async function* sideStream() {
+      yield `${JSON.stringify({ jsonrpc: "2.0", id: "admitted", method: "ping" })}\n`;
+    }
+
+    await serveMcpStdio(sideCallWrapper, {
+      input: sideStream(),
+      maxInFlight: 2,
+      maxQueued: 0,
+      write: (line) => {
+        sideOut.push(line);
+      },
+    });
+
+    await directOccupant;
+    expect(expectObject(sideCallReply)).toMatchObject({ id: "pre-side", error: { code: -32000 } });
+    expect(JSON.parse(sideOut[0] ?? "{}")).toEqual({
+      jsonrpc: "2.0",
+      id: "admitted",
+      result: {},
+    });
   });
 });

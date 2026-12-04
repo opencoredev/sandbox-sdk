@@ -206,6 +206,17 @@ export class OutputBus {
   emit(chunk: OutputChunk) {
     for (const listener of this.listeners) listener(chunk);
   }
+  subscribe(listener: (chunk: OutputChunk) => void): () => void {
+    const wrapped = (chunk?: OutputChunk) => {
+      if (chunk) listener(chunk);
+    };
+
+    this.listeners.add(wrapped);
+
+    return () => {
+      this.listeners.delete(wrapped);
+    };
+  }
   fail(error: SandboxError) {
     this.failure = error;
     this.end();
@@ -305,6 +316,14 @@ const runBuses = new WeakMap<RunHandle, OutputBus>();
 /** @internal Bytes evicted from a slow live-stream subscriber queue on this run handle. */
 export function streamDroppedBytes(handle: RunHandle): number {
   return runBuses.get(handle)?.droppedBytes ?? 0;
+}
+
+/** @internal Synchronously observe emitted chunks on a run handle without activating streaming mode. */
+export function subscribeRunChunks(
+  handle: RunHandle,
+  listener: (chunk: OutputChunk) => void,
+): () => void {
+  return runBuses.get(handle)?.subscribe(listener) ?? (() => {});
 }
 
 /** `guard` runs before each command: it throws when the handle is closed and waits for secret recovery. baseEnv is read per command. */

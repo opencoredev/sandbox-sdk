@@ -90,6 +90,7 @@ const serverSingleHandler = new WeakMap<
 >();
 
 interface StdioAdmissionToken {
+  readonly message: JsonValue;
   active: boolean;
   consumed: boolean;
 }
@@ -420,7 +421,7 @@ export function createSandboxMcpServer(
 
     const token = stdioAdmission.getStore();
 
-    if (token && token.active && !token.consumed) {
+    if (token && token.active && !token.consumed && entry === token.message) {
       token.consumed = true;
 
       return handleSingle(entry, context);
@@ -755,7 +756,7 @@ export async function serveMcpStdio(
   }
 
   async function execute(item: TrackedRequest): Promise<McpResponse | undefined> {
-    const token: StdioAdmissionToken = { active: true, consumed: false };
+    const token: StdioAdmissionToken = { message: item.message, active: true, consumed: false };
 
     try {
       if (item.controller.signal.aborted || signal?.aborted) return undefined;
