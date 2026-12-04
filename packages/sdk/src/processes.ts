@@ -178,6 +178,7 @@ interface SharedProcessState {
   closeSeq: number;
   closedThrough: number;
   pendingCloses: Set<PendingCloseToken>;
+  knownPids: Map<string, number>;
 }
 
 interface InFlightLaunch {
@@ -216,6 +217,7 @@ function processStateFor(provider: Provider, sandboxId: string): SharedProcessSt
       closeSeq: 0,
       closedThrough: 0,
       pendingCloses: new Set(),
+      knownPids: new Map(),
     };
     bySandbox.set(sandboxId, state);
   }
@@ -234,6 +236,7 @@ function clearProcessState(
     target.activeGeneration.clear();
     target.inFlightLaunches.clear();
     target.streamOpQueues.clear();
+    target.knownPids.clear();
   };
 
   wipe(state);
@@ -255,7 +258,8 @@ function pruneProcessStateIfIdle(provider: Provider, sandboxId: string, state: S
     state.native.size > 0 ||
     state.inFlightLaunches.size > 0 ||
     state.streamOpQueues.size > 0 ||
-    state.pendingCloses.size > 0
+    state.pendingCloses.size > 0 ||
+    state.knownPids.size > 0
   )
     return;
   clearProcessState(provider, sandboxId, state);
@@ -821,10 +825,14 @@ export function makeProcesses(
         let stoppedHook = false;
         let expectedGen = targetGen;
 
+        const knownPid =
+          targetLaunchId !== undefined ? shared.knownPids.get(targetLaunchId) : undefined;
+
         for (
           let waited = 0;
           !native.get(name) &&
-          (inFlightLaunches.has(name) || (current.exitCode === null && current.pid === 0)) &&
+          (inFlightLaunches.has(name) ||
+            (current.exitCode === null && current.pid === 0 && !(knownPid && knownPid > 0))) &&
           waited < 2000;
         ) {
           if (isReplaced()) return;
@@ -884,7 +892,15 @@ export function makeProcesses(
 
             // On shell-backed providers, keep waiting for the guest supervisor to record its PID
             // before falling through to stopOwnedScript so we never finalize while pid is still 0.
-            if (!streams && current.exitCode === null && current.pid === 0) {
+            const liveKnownPid =
+              targetLaunchId !== undefined ? shared.knownPids.get(targetLaunchId) : undefined;
+
+            if (
+              !streams &&
+              current.exitCode === null &&
+              current.pid === 0 &&
+              !(liveKnownPid && liveKnownPid > 0)
+            ) {
               await delay(50);
               waited += 50;
               current = await info(name);
@@ -910,6 +926,10 @@ export function makeProcesses(
         // Already exited with no native hook: avoid signalling or running a guest shell exec when
         // no redaction files exist, and always verify launchId + generation before mutating state.
         if (!stoppedHook && current.exitCode !== null && !native.get(name)) {
+          if (targetLaunchId !== undefined && shared.knownPids.delete(targetLaunchId)) {
+            pruneProcessStateIfIdle(provider, id, shared);
+          }
+
           if (!streams) {
             const hasRedact =
               (await files.exists(`${dir}/redact.sed`)) ||
@@ -985,17 +1005,31 @@ export function makeProcesses(
           const graceMs = options.graceMs ?? 1000;
           const requirePid = Boolean(provider.startProcess);
 
+          const fallbackPid =
+            targetLaunchId !== undefined ? shared.knownPids.get(targetLaunchId) : undefined;
+
           const stopRes = await runStopScript(
-            stopOwnedScript({ dir, launchId: targetLaunchId, graceMs, requirePid }),
-            `Process stop outcome unknown for ${name}. Termination of PID ${current.pid} could not be confirmed.`,
+            stopOwnedScript({
+              dir,
+              launchId: targetLaunchId,
+              graceMs,
+              requirePid,
+              pid: fallbackPid,
+            }),
+            `Process stop outcome unknown for ${name}. Termination of PID ${fallbackPid ?? current.pid} could not be confirmed.`,
             Math.max(10_000, graceMs + 5_000),
           );
+
+          if (targetLaunchId !== undefined && (stopRes.exitCode === 0 || stopRes.exitCode === 42)) {
+            shared.knownPids.delete(targetLaunchId);
+            pruneProcessStateIfIdle(provider, id, shared);
+          }
 
           if (stopRes.exitCode === 42) return;
 
           if (stopRes.timedOut || stopRes.exitCode !== 0)
             throw new SandboxError(
-              `Process stop outcome unknown for ${name}. Termination of PID ${current.pid} could not be confirmed.`,
+              `Process stop outcome unknown for ${name}. Termination of PID ${fallbackPid ?? current.pid} could not be confirmed.`,
               { code: "outcome_unknown" },
             );
 
@@ -1066,17 +1100,34 @@ export function makeProcesses(
             const graceMs = options.graceMs ?? 1000;
             const requirePid = Boolean(provider.startProcess);
 
+            const fallbackPid =
+              targetLaunchId !== undefined ? shared.knownPids.get(targetLaunchId) : undefined;
+
             const stopRes = await runStopScript(
-              stopOwnedScript({ dir, launchId: targetLaunchId, graceMs, requirePid }),
-              `Process stop outcome unknown for ${name}. Termination of PID ${current.pid} could not be confirmed.`,
+              stopOwnedScript({
+                dir,
+                launchId: targetLaunchId,
+                graceMs,
+                requirePid,
+                pid: fallbackPid,
+              }),
+              `Process stop outcome unknown for ${name}. Termination of PID ${fallbackPid ?? current.pid} could not be confirmed.`,
               Math.max(10_000, graceMs + 5_000),
             );
+
+            if (
+              targetLaunchId !== undefined &&
+              (stopRes.exitCode === 0 || stopRes.exitCode === 42)
+            ) {
+              shared.knownPids.delete(targetLaunchId);
+              pruneProcessStateIfIdle(provider, id, shared);
+            }
 
             if (stopRes.exitCode === 42) return;
 
             if (stopRes.timedOut || stopRes.exitCode !== 0)
               throw new SandboxError(
-                `Process stop outcome unknown for ${name}. Termination of PID ${current.pid} could not be confirmed.`,
+                `Process stop outcome unknown for ${name}. Termination of PID ${fallbackPid ?? current.pid} could not be confirmed.`,
                 { code: "outcome_unknown" },
               );
 
@@ -2038,6 +2089,24 @@ export function makeProcesses(
                 if (hookDetached) {
                   detachedShellHook = true;
 
+                  const rememberDetachedPid = async () => {
+                    if (hook.pid <= 0) return;
+                    shared.knownPids.set(launchId, hook.pid);
+
+                    const persisted = await exec(
+                      writeOwnedPidScript({ dir, launchId, pid: hook.pid }),
+                    ).catch(() => undefined);
+
+                    if (
+                      persisted &&
+                      !persisted.timedOut &&
+                      (persisted.exitCode === 0 || persisted.exitCode === 42)
+                    ) {
+                      shared.knownPids.delete(launchId);
+                      pruneProcessStateIfIdle(provider, id, shared);
+                    }
+                  };
+
                   const runDetachedFlightStop = async (): Promise<never> => {
                     stoppedByFlight = true;
                     let finalRes: Awaited<ReturnType<typeof exec>>;
@@ -2054,12 +2123,7 @@ export function makeProcesses(
                         }),
                       );
                     } catch (finalError) {
-                      if (hook.pid > 0) {
-                        await exec(writeOwnedPidScript({ dir, launchId, pid: hook.pid })).catch(
-                          () => {},
-                        );
-                      }
-
+                      await rememberDetachedPid();
                       finishFlight(options.name, flight, undefined);
                       activeFlight = undefined;
                       throw new SandboxError(
@@ -2071,18 +2135,22 @@ export function makeProcesses(
                       );
                     }
 
-                    finishFlight(options.name, flight, undefined);
-                    activeFlight = undefined;
-
                     if (
                       finalRes.timedOut ||
                       (finalRes.exitCode !== 0 && finalRes.exitCode !== 42)
                     ) {
+                      await rememberDetachedPid();
+                      finishFlight(options.name, flight, undefined);
+                      activeFlight = undefined;
                       throw new SandboxError(
                         "Process stop was requested during launch, and finalizing the stopped process record could not be confirmed. Check process status or call stop() before retrying.",
                         { code: "outcome_unknown" },
                       );
                     }
+
+                    shared.knownPids.delete(launchId);
+                    finishFlight(options.name, flight, undefined);
+                    activeFlight = undefined;
 
                     if (
                       ownsController() ||
@@ -2105,6 +2173,7 @@ export function makeProcesses(
                   try {
                     pidRes = await exec(writeOwnedPidScript({ dir, launchId, pid: hook.pid }));
                   } catch (error) {
+                    if (hook.pid > 0) shared.knownPids.set(launchId, hook.pid);
                     finishFlight(options.name, flight, undefined);
                     activeFlight = undefined;
                     throw new SandboxError(
@@ -2117,6 +2186,7 @@ export function makeProcesses(
                   }
 
                   if (pidRes.timedOut || (pidRes.exitCode !== 0 && pidRes.exitCode !== 42)) {
+                    if (hook.pid > 0) shared.knownPids.set(launchId, hook.pid);
                     finishFlight(options.name, flight, undefined);
                     activeFlight = undefined;
                     throw new SandboxError(
@@ -2187,9 +2257,20 @@ export function makeProcesses(
                       );
                     } catch (finalError) {
                       if (detachedNow && hook.pid > 0) {
-                        await exec(writeOwnedPidScript({ dir, launchId, pid: hook.pid })).catch(
-                          () => {},
-                        );
+                        shared.knownPids.set(launchId, hook.pid);
+
+                        const persisted = await exec(
+                          writeOwnedPidScript({ dir, launchId, pid: hook.pid }),
+                        ).catch(() => undefined);
+
+                        if (
+                          persisted &&
+                          !persisted.timedOut &&
+                          (persisted.exitCode === 0 || persisted.exitCode === 42)
+                        ) {
+                          shared.knownPids.delete(launchId);
+                          pruneProcessStateIfIdle(provider, id, shared);
+                        }
                       }
 
                       throw new SandboxError(
@@ -2205,6 +2286,23 @@ export function makeProcesses(
                       finalRes.timedOut ||
                       (finalRes.exitCode !== 0 && finalRes.exitCode !== 42)
                     ) {
+                      if (detachedNow && hook.pid > 0) {
+                        shared.knownPids.set(launchId, hook.pid);
+
+                        const persisted = await exec(
+                          writeOwnedPidScript({ dir, launchId, pid: hook.pid }),
+                        ).catch(() => undefined);
+
+                        if (
+                          persisted &&
+                          !persisted.timedOut &&
+                          (persisted.exitCode === 0 || persisted.exitCode === 42)
+                        ) {
+                          shared.knownPids.delete(launchId);
+                          pruneProcessStateIfIdle(provider, id, shared);
+                        }
+                      }
+
                       throw new SandboxError(
                         "Process stop was requested during launch, and finalizing the stopped process record could not be confirmed. Check process status or call stop() before retrying.",
                         { code: "outcome_unknown" },
@@ -2242,6 +2340,8 @@ export function makeProcesses(
 
                       if (launchCloseSeq < shared.closedThrough) {
                         detachedShellHook = true;
+
+                        if (hook.pid > 0) shared.knownPids.set(launchId, hook.pid);
                         deleteNativeHook(options.name, hook);
                         throw new SandboxError(
                           "Process start failed while recording PID, and the provider monitor was detached before termination could be confirmed. Check process status or call stop() before retrying.",

@@ -2658,4 +2658,147 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
   expect(
     (await tdReattached.files.read("/tmp/.sandbox-sdk/procs/retry-detached-stop/pid")).trim(),
   ).toBe("999986");
+
+  // Rejected detached PID write retains hook.pid so a subsequent stop() succeeds cleanly.
+  let failDetachedPidWriteOnce = true;
+  let releasePidWriteFlight!: () => void;
+
+  const pidWriteFlightGate = new Promise<void>((resolve) => {
+    releasePidWriteFlight = resolve;
+  });
+
+  let pidWriteFlightHitResolve!: () => void;
+
+  const pidWriteFlightHit = new Promise<void>((resolve) => {
+    pidWriteFlightHitResolve = resolve;
+  });
+
+  const rejectedDetachedPidProvider = {
+    ...baseProvider,
+    close: async () => {},
+    exec: async (id: string, input: Parameters<typeof baseProvider.exec>[1]) => {
+      if (
+        failDetachedPidWriteOnce &&
+        input.command.includes("/rejected-detached-pid/pid") &&
+        input.command.includes("999985")
+      ) {
+        failDetachedPidWriteOnce = false;
+        throw new SandboxError("transient pid write failure", { code: "unavailable" });
+      }
+
+      return baseProvider.exec(id, input);
+    },
+    startProcess: async () => {
+      pidWriteFlightHitResolve();
+      await pidWriteFlightGate;
+
+      return {
+        pid: 999_985,
+        wait: () => new Promise<{ exitCode: number | null; signal: string | null }>(() => {}),
+        stop: async () => {},
+      };
+    },
+  };
+
+  const rdpBox = await createSandbox(rejectedDetachedPidProvider);
+  const rdpStart = rdpBox.start("sleep 60", { name: "rejected-detached-pid" });
+  await pidWriteFlightHit;
+  await rdpBox.close();
+  const rdpStartCheck = expect(rdpStart).rejects.toMatchObject({ code: "outcome_unknown" });
+  releasePidWriteFlight();
+  await rdpStartCheck;
+
+  await using rdpReattached = await connectSandbox(rejectedDetachedPidProvider, rdpBox.id);
+  await rdpReattached.process("rejected-detached-pid").stop({ graceMs: 0 });
+  expect(
+    (await rdpReattached.files.read("/tmp/.sandbox-sdk/procs/rejected-detached-pid/pid")).trim(),
+  ).toBe("999985");
+
+  // Timed-out detached stop retains hook.pid so a subsequent stop() succeeds cleanly.
+  let timeoutDetachedStopOnce = true;
+  let releaseTimeoutFlight!: () => void;
+
+  const timeoutFlightGate = new Promise<void>((resolve) => {
+    releaseTimeoutFlight = resolve;
+  });
+
+  let timeoutFlightHitResolve!: () => void;
+
+  const timeoutFlightHit = new Promise<void>((resolve) => {
+    timeoutFlightHitResolve = resolve;
+  });
+
+  const timeoutDetachedStopProvider = {
+    ...baseProvider,
+    close: async () => {},
+    exec: async (id: string, input: Parameters<typeof baseProvider.exec>[1]) => {
+      if (
+        timeoutDetachedStopOnce &&
+        input.command.includes("/timeout-detached-stop/pid") &&
+        input.command.includes("kill -TERM")
+      ) {
+        timeoutDetachedStopOnce = false;
+
+        return { exitCode: 124, timedOut: true };
+      }
+
+      return baseProvider.exec(id, input);
+    },
+    startProcess: async () => {
+      timeoutFlightHitResolve();
+      await timeoutFlightGate;
+
+      return {
+        pid: 999_984,
+        wait: () => new Promise<{ exitCode: number | null; signal: string | null }>(() => {}),
+        stop: async () => {},
+      };
+    },
+  };
+
+  const toBox = await createSandbox(timeoutDetachedStopProvider);
+  const toStart = toBox.start("sleep 60", { name: "timeout-detached-stop" });
+  await timeoutFlightHit;
+  await toBox.close();
+
+  await using toReattached = await connectSandbox(timeoutDetachedStopProvider, toBox.id);
+  const toStop = toReattached.process("timeout-detached-stop").stop({ graceMs: 0 });
+  const toStartCheck = expect(toStart).rejects.toMatchObject({ code: "outcome_unknown" });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  releaseTimeoutFlight();
+  await toStartCheck;
+  await toStop;
+  expect(
+    (await toReattached.files.read("/tmp/.sandbox-sdk/procs/timeout-detached-stop/pid")).trim(),
+  ).toBe("999984");
+
+  // A grep error (exit >= 2) inside writeOwnedPidScript must fail start() instead of acting like exit 42.
+  let grepErrStopped = false;
+
+  const grepErrorProvider = {
+    ...baseProvider,
+    exec: async (id: string, input: Parameters<typeof baseProvider.exec>[1]) => {
+      if (input.command.includes("/grep-err-pid/pid") && input.command.includes("999983")) {
+        return baseProvider.exec(id, {
+          ...input,
+          command: `grep() { return 2; }; ${input.command}`,
+        });
+      }
+
+      return baseProvider.exec(id, input);
+    },
+    startProcess: async () => ({
+      pid: 999_983,
+      wait: () => new Promise<{ exitCode: number | null; signal: string | null }>(() => {}),
+      stop: async () => {
+        grepErrStopped = true;
+      },
+    }),
+  };
+
+  await using geBox = await createSandbox(grepErrorProvider);
+  await expect(geBox.start("sleep 60", { name: "grep-err-pid" })).rejects.toMatchObject({
+    code: "provider",
+  });
+  expect(grepErrStopped).toBe(true);
 });

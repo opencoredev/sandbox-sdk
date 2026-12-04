@@ -100,10 +100,14 @@ export function stopOwnedScript(input: {
 
   if (input.launchId !== undefined) {
     const token = quote(`"launchId":"${input.launchId}"`);
-    lines.push(`grep -Fq ${token} ${file.spec} || exit 42`);
+    lines.push(
+      `grep -Fq ${token} ${file.spec}; r=$?; [ "$r" -eq 0 ] || { [ "$r" -eq 1 ] && exit 42 || exit 1; }`,
+    );
   } else {
     // Legacy record without launchId: refuse to touch any replacement record that carries one.
-    lines.push(`if grep -Fq ${quote('"launchId":')} ${file.spec}; then exit 42; fi`);
+    lines.push(
+      `grep -Fq ${quote('"launchId":')} ${file.spec}; r=$?; [ "$r" -eq 1 ] || { [ "$r" -eq 0 ] && exit 42 || exit 1; }`,
+    );
   }
 
   if (input.onlyIfExited) {
@@ -147,7 +151,8 @@ export function writeOwnedPidScript(input: { dir: string; launchId: string; pid:
     `[ -f ${file.spec} ] || exit 42`,
     ...lockLines(file.lock),
     `trap ${quote(unlockCommand(file.lock))} EXIT`,
-    `[ -f ${file.spec} ] && grep -Fq ${token} ${file.spec} || exit 42`,
+    `[ -f ${file.spec} ] || exit 42`,
+    `grep -Fq ${token} ${file.spec}; r=$?; [ "$r" -eq 0 ] || { [ "$r" -eq 1 ] && exit 42 || exit 1; }`,
     `[ -f ${file.exit} ] && exit 0`,
     `printf '%s' ${quote(String(input.pid))} > ${file.pid} || exit 1`,
   ].join("; ");
