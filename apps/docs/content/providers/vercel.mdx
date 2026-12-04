@@ -15,34 +15,34 @@ description: Use the Vercel Sandbox SDK (@vercel/sandbox) from TypeScript throug
   <Tab title="npm">
 
 ```bash
-npm install @opencoredev/sandbox-sdk @vercel/sandbox
+npm install @opencoredev/sandbox-sdk @vercel/sandbox@3
 ```
 
   </Tab>
   <Tab title="pnpm">
 
 ```bash
-pnpm add @opencoredev/sandbox-sdk @vercel/sandbox
+pnpm add @opencoredev/sandbox-sdk @vercel/sandbox@3
 ```
 
   </Tab>
   <Tab title="yarn">
 
 ```bash
-yarn add @opencoredev/sandbox-sdk @vercel/sandbox
+yarn add @opencoredev/sandbox-sdk @vercel/sandbox@3
 ```
 
   </Tab>
   <Tab title="bun">
 
 ```bash
-bun add @opencoredev/sandbox-sdk @vercel/sandbox
+bun add @opencoredev/sandbox-sdk @vercel/sandbox@3
 ```
 
   </Tab>
 </Tabs>
 
-The adapter needs `@vercel/sandbox` 3.8 or later. Inside a Vercel deployment it authenticates with OIDC and needs no configuration. Elsewhere, set `VERCEL_TOKEN`, `VERCEL_TEAM_ID`, and `VERCEL_PROJECT_ID`, or run `vercel env pull` to get `VERCEL_OIDC_TOKEN`.
+The adapter needs `@vercel/sandbox` 3.8 or a later 3.x release (`^3.8.0`). Vercel publishes 5.x now, so keep the `@3` in the install command: an unpinned `bun add` or `pnpm add` installs 5.x, outside the supported range. Inside a Vercel deployment it authenticates with OIDC and needs no configuration. Elsewhere, set `VERCEL_TOKEN`, `VERCEL_TEAM_ID`, and `VERCEL_PROJECT_ID`, or run `vercel env pull` to get `VERCEL_OIDC_TOKEN`.
 
 ## Quickstart
 
