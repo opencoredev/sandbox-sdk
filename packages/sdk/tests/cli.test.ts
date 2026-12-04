@@ -1771,6 +1771,75 @@ describe("sandbox-sdk CLI", () => {
     expect(parsedLongCred.result.output).not.toContain("LEAK_TAIL_999");
     expect(parsedLongCred.result.stdout).toContain("token=[REDACTED]");
 
+    // Interleaved stderr quote must not close stdout's quoted credential inside result.output.
+    const interleavedCredProvider: Provider = {
+      ...base,
+      exec: async (_id, opts) => {
+        opts.onChunk({ stream: "stdout", text: `token="${"x".repeat(600_000)}` });
+        opts.onChunk({ stream: "stderr", text: '"' });
+        opts.onChunk({ stream: "stdout", text: `${"y".repeat(600_000)}INTERLEAVED_SUFFIX"\n` });
+
+        return { exitCode: 0, timedOut: false };
+      },
+    };
+
+    const interleavedCredIo = makeIo({ providers: { memory: () => interleavedCredProvider } });
+    expect(
+      await runCli(["run", "--provider", "memory", "--json", "mix-cred"], interleavedCredIo.io),
+    ).toBe(0);
+
+    const parsedInterleavedCred = z
+      .object({ result: z.object({ stdout: z.string(), output: z.string() }) })
+      .parse(JSON.parse(interleavedCredIo.getStdout()));
+
+    expect(parsedInterleavedCred.result.stdout).not.toContain("INTERLEAVED_SUFFIX");
+    expect(parsedInterleavedCred.result.output).not.toContain("INTERLEAVED_SUFFIX");
+
+    // Quoted authorization value must not be double-scrubbed into swallowing trailing log fields.
+    const quotedAuthProvider: Provider = {
+      ...base,
+      exec: async (_id, opts) => {
+        opts.onChunk({ stream: "stdout", text: 'authorization: "fake" request_id=123\n' });
+
+        return { exitCode: 0, timedOut: false };
+      },
+    };
+
+    const quotedAuthIo = makeIo({ providers: { memory: () => quotedAuthProvider } });
+    expect(await runCli(["run", "--provider", "memory", "--json", "auth"], quotedAuthIo.io)).toBe(
+      0,
+    );
+
+    const parsedQuotedAuth = z
+      .object({ result: z.object({ stdout: z.string(), output: z.string() }) })
+      .parse(JSON.parse(quotedAuthIo.getStdout()));
+
+    expect(parsedQuotedAuth.result.stdout).toBe("authorization: [REDACTED] request_id=123\n");
+    expect(parsedQuotedAuth.result.output).toBe("authorization: [REDACTED] request_id=123\n");
+
+    // A bare Bearer label followed by >1 MiB of whitespace must preserve head text and set truncated.
+    const bareBearerProvider: Provider = {
+      ...base,
+      exec: async (_id, opts) => {
+        opts.onChunk({ stream: "stdout", text: `Bearer${" ".repeat(1_200_000)}` });
+
+        return { exitCode: 0, timedOut: false };
+      },
+    };
+
+    const bareBearerIo = makeIo({ providers: { memory: () => bareBearerProvider } });
+    expect(await runCli(["run", "--provider", "memory", "--json", "bare"], bareBearerIo.io)).toBe(
+      0,
+    );
+
+    const parsedBareBearer = z
+      .object({ result: z.object({ stdout: z.string(), truncated: z.boolean() }) })
+      .parse(JSON.parse(bareBearerIo.getStdout()));
+
+    expect(parsedBareBearer.result.truncated).toBe(true);
+    expect(parsedBareBearer.result.stdout.startsWith("Bearer   ")).toBe(true);
+    expect(parsedBareBearer.result.stdout).toContain("bytes cut]");
+
     // Truncated BufferCap head preserves a leading UTF-8 BOM and reports the exact cut count.
     const bomProvider: Provider = {
       ...base,

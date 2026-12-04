@@ -581,13 +581,7 @@ const STREAM_SCRUB_MAX_CARRY = 16_384;
 
 const URL_REPLACE_RE = /https?:\/\/[^\s"'<>]+/gi;
 
-const AUTH_REPLACE_RE =
-  /(\bauthorization["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\r\n;]+)/gi;
-
 const BEARER_REPLACE_RE = /\bBearer\s+\\*["']?[^\s"'\\,;]+(?:\\*["'])?/gi;
-
-const KV_REPLACE_RE =
-  /((?:["']?(?:api[-_]?key|access[-_]?token|token|password|secret)["']?)\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)/gi;
 
 const URL_START_RE = /https?:\/\//iy;
 const AUTH_HEADER_RE = /authorization["']?\s*[:=]\s*/iy;
@@ -881,11 +875,28 @@ function createBearerStage(): StreamStage {
             const ch = input[i] ?? "";
 
             if (swallowPhase === "ws") {
-              if (isWhitespaceChar(ch)) {
-                i++;
-              } else {
-                swallowPhase = "open-quote";
+              const wsStart = i;
+
+              while (i < input.length && isWhitespaceChar(input[i] ?? "")) i++;
+
+              if (i > wsStart) {
+                emitted += input.slice(wsStart, i);
+                prevWord = false;
               }
+
+              if (i === input.length) break;
+
+              const nextCh = input[i] ?? "";
+
+              if (nextCh === "," || nextCh === ";") {
+                swallowPhase = undefined;
+                prevWord = false;
+                break;
+              }
+
+              emitted += "[REDACTED]";
+              prevWord = false;
+              swallowPhase = "open-quote";
             } else if (swallowPhase === "open-quote") {
               if (ch === "\\") {
                 i++;
@@ -1024,10 +1035,17 @@ function createBearerStage(): StreamStage {
           }
 
           if (pending.length > STREAM_SCRUB_MAX_CARRY) {
-            emitted += "Bearer [REDACTED]";
-            pending = "";
-            prevWord = false;
-            swallowPhase = openPhase;
+            if (openPhase === "ws") {
+              emitted += pending;
+              pending = "";
+              prevWord = false;
+              swallowPhase = "ws";
+            } else {
+              emitted += "Bearer [REDACTED]";
+              pending = "";
+              prevWord = false;
+              swallowPhase = openPhase;
+            }
           }
 
           break;
@@ -1071,9 +1089,19 @@ type KvSwallowState =
   | { kind: "quoted"; quote: '"' | "'"; escaped: boolean }
   | { kind: "unquoted" };
 
+type KvOpen =
+  | { kind: "kv-ws"; start: number }
+  | { kind: "quoted"; start: number; prefixEnd: number; quote: '"' | "'"; escaped: boolean }
+  | { kind: "unquoted"; start: number; prefixEnd: number };
+
+interface KvScanResult {
+  emitted: string;
+  rest: string;
+  open?: KvOpen;
+}
+
 function createKvStage(config: {
   headerRe: RegExp;
-  replaceRe: RegExp;
   waitRe: RegExp;
   prefixes: readonly string[];
   allowLeadingQuote: boolean;
@@ -1085,12 +1113,150 @@ function createKvStage(config: {
   let prevWord = false;
   let swallow: KvSwallowState | undefined;
 
-  const emitScrubbed = (chunk: string) => {
-    if (!chunk) return "";
-    const out = applyWithWordContext(chunk, prevWord, config.replaceRe, "$1[REDACTED]");
-    prevWord = isWordChar(chunk[chunk.length - 1]);
+  const scan = (src: string, isFinal: boolean): KvScanResult => {
+    let out = "";
+    let cursor = 0;
+    let lastClosedEnd = 0;
+    let pos = 0;
 
-    return out;
+    while (pos < src.length) {
+      const lead = src[pos] ?? "";
+
+      if (!config.leadChars.includes(lead)) {
+        pos++;
+        continue;
+      }
+
+      const boundaryOk =
+        !config.requireBoundary || (pos === 0 ? !prevWord : !isWordChar(src[pos - 1]));
+
+      if (!boundaryOk) {
+        pos++;
+        continue;
+      }
+
+      const m = matchStickyAt(config.headerRe, src, pos);
+
+      if (!m) {
+        pos++;
+        continue;
+      }
+
+      const valStart = pos + m[0].length;
+
+      if (valStart === src.length) {
+        if (!isFinal) {
+          out += src.slice(cursor, pos);
+
+          if (pos > cursor) prevWord = isWordChar(src[pos - 1]);
+
+          return { emitted: out, rest: src.slice(pos), open: { kind: "kv-ws", start: 0 } };
+        }
+
+        pos = valStart;
+        lastClosedEnd = valStart;
+        continue;
+      }
+
+      const first = src[valStart];
+
+      if (first === '"' || first === "'") {
+        const scanned = scanQuotedValue(src, valStart + 1, first);
+
+        if (scanned.closedAt >= 0) {
+          out += `${src.slice(cursor, valStart)}[REDACTED]`;
+          prevWord = false;
+          cursor = scanned.closedAt;
+          pos = scanned.closedAt;
+          lastClosedEnd = scanned.closedAt;
+          continue;
+        }
+
+        if (!isFinal) {
+          out += src.slice(cursor, pos);
+
+          if (pos > cursor) prevWord = isWordChar(src[pos - 1]);
+
+          return {
+            emitted: out,
+            rest: src.slice(pos),
+            open: {
+              kind: "quoted",
+              start: 0,
+              prefixEnd: valStart - pos,
+              quote: first,
+              escaped: scanned.escaped,
+            },
+          };
+        }
+        // Unclosed quote at EOF falls through to unquoted value matching (matching scrubCredentials).
+      }
+
+      let end = valStart;
+
+      while (end < src.length) {
+        const c = src[end] ?? "";
+
+        if (config.lineMode) {
+          if (c === "\r" || c === "\n" || c === ";") break;
+        } else if (isWhitespaceChar(c) || c === "," || c === ";") {
+          break;
+        }
+
+        end++;
+      }
+
+      if (end === valStart) {
+        pos = valStart;
+        lastClosedEnd = valStart;
+        continue;
+      }
+
+      if (end === src.length && !isFinal) {
+        out += src.slice(cursor, pos);
+
+        if (pos > cursor) prevWord = isWordChar(src[pos - 1]);
+
+        return {
+          emitted: out,
+          rest: src.slice(pos),
+          open: { kind: "unquoted", start: 0, prefixEnd: valStart - pos },
+        };
+      }
+
+      out += `${src.slice(cursor, valStart)}[REDACTED]`;
+      prevWord = false;
+      cursor = end;
+      pos = end;
+      lastClosedEnd = end;
+    }
+
+    if (isFinal) {
+      out += src.slice(cursor);
+
+      if (src.length > cursor) prevWord = isWordChar(src[src.length - 1]);
+
+      return { emitted: out, rest: "" };
+    }
+
+    const holdFrom = findPrefixTail(
+      src,
+      lastClosedEnd,
+      config.prefixes,
+      config.allowLeadingQuote,
+      config.requireBoundary,
+      prevWord,
+      config.waitRe,
+    );
+
+    if (holdFrom > cursor) {
+      out += src.slice(cursor, holdFrom);
+      prevWord = isWordChar(src[holdFrom - 1]);
+    } else if (holdFrom === cursor && cursor > 0) {
+      prevWord = false;
+    }
+
+    return { emitted: out, rest: src.slice(holdFrom) };
   };
 
   return {
@@ -1214,132 +1380,35 @@ function createKvStage(config: {
           input = "";
         }
 
-        let open:
-          | { kind: "kv-ws"; start: number }
-          | { kind: "quoted"; start: number; prefixEnd: number; quote: '"' | "'"; escaped: boolean }
-          | { kind: "unquoted"; start: number; prefixEnd: number }
-          | undefined;
+        const scanned = scan(pending, false);
+        emitted += scanned.emitted;
+        pending = scanned.rest;
 
-        let lastClosedEnd = 0;
-        let pos = 0;
-
-        while (pos < pending.length) {
-          const lead = pending[pos] ?? "";
-
-          if (!config.leadChars.includes(lead)) {
-            pos++;
-            continue;
-          }
-
-          const boundaryOk =
-            !config.requireBoundary || (pos === 0 ? !prevWord : !isWordChar(pending[pos - 1]));
-
-          if (!boundaryOk) {
-            pos++;
-            continue;
-          }
-
-          const m = matchStickyAt(config.headerRe, pending, pos);
-
-          if (!m) {
-            pos++;
-            continue;
-          }
-
-          const valStart = pos + m[0].length;
-
-          if (valStart === pending.length) {
-            open = { kind: "kv-ws", start: pos };
-            break;
-          }
-
-          const first = pending[valStart];
-
-          if (first === '"' || first === "'") {
-            const scanned = scanQuotedValue(pending, valStart + 1, first);
-
-            if (scanned.closedAt < 0) {
-              open = {
-                kind: "quoted",
-                start: pos,
-                prefixEnd: valStart,
-                quote: first,
-                escaped: scanned.escaped,
-              };
-              break;
-            }
-
-            pos = scanned.closedAt;
-            lastClosedEnd = scanned.closedAt;
-            continue;
-          }
-
-          let end = valStart;
-
-          while (end < pending.length) {
-            const c = pending[end] ?? "";
-
-            if (config.lineMode) {
-              if (c === "\r" || c === "\n" || c === ";") break;
-            } else if (isWhitespaceChar(c) || c === "," || c === ";") {
-              break;
-            }
-
-            end++;
-          }
-
-          if (end === pending.length) {
-            open = { kind: "unquoted", start: pos, prefixEnd: valStart };
-            break;
-          }
-
-          pos = end;
-          lastClosedEnd = end;
-        }
-
-        if (open) {
-          if (open.start > 0) {
-            emitted += emitScrubbed(pending.slice(0, open.start));
-            pending = pending.slice(open.start);
-          }
-
+        if (scanned.open) {
           if (pending.length <= STREAM_SCRUB_MAX_CARRY) break;
 
-          if (open.kind === "kv-ws") {
+          if (scanned.open.kind === "kv-ws") {
             emitted += pending;
             pending = "";
             prevWord = false;
             swallow = { kind: "kv-ws" };
-          } else if (open.kind === "quoted") {
-            const headerLen = open.prefixEnd - open.start;
-            emitted += `${pending.slice(0, headerLen)}[REDACTED]`;
+          } else if (scanned.open.kind === "quoted") {
+            emitted += `${pending.slice(0, scanned.open.prefixEnd)}[REDACTED]`;
             pending = "";
             prevWord = false;
-            swallow = { kind: "quoted", quote: open.quote, escaped: open.escaped };
+            swallow = {
+              kind: "quoted",
+              quote: scanned.open.quote,
+              escaped: scanned.open.escaped,
+            };
           } else {
-            const headerLen = open.prefixEnd - open.start;
-            emitted += `${pending.slice(0, headerLen)}[REDACTED]`;
+            emitted += `${pending.slice(0, scanned.open.prefixEnd)}[REDACTED]`;
             pending = "";
             prevWord = false;
             swallow = { kind: "unquoted" };
           }
 
           break;
-        }
-
-        const holdFrom = findPrefixTail(
-          pending,
-          lastClosedEnd,
-          config.prefixes,
-          config.allowLeadingQuote,
-          config.requireBoundary,
-          prevWord,
-          config.waitRe,
-        );
-
-        if (holdFrom > 0) {
-          emitted += emitScrubbed(pending.slice(0, holdFrom));
-          pending = pending.slice(holdFrom);
         }
 
         if (pending.length > STREAM_SCRUB_MAX_CARRY) {
@@ -1361,7 +1430,7 @@ function createKvStage(config: {
       const rest = pending;
       pending = "";
 
-      return emitScrubbed(rest);
+      return scan(rest, true).emitted;
     },
   };
 }
@@ -1371,7 +1440,6 @@ function createLineScrubber(scrubSecrets: (text: string) => string) {
     createUrlStage(),
     createKvStage({
       headerRe: AUTH_HEADER_RE,
-      replaceRe: AUTH_REPLACE_RE,
       waitRe: AUTH_WAIT_RE,
       prefixes: AUTH_PREFIXES,
       allowLeadingQuote: false,
@@ -1382,7 +1450,6 @@ function createLineScrubber(scrubSecrets: (text: string) => string) {
     createBearerStage(),
     createKvStage({
       headerRe: KV_HEADER_RE,
-      replaceRe: KV_REPLACE_RE,
       waitRe: KV_WAIT_RE,
       prefixes: KV_PREFIXES,
       allowLeadingQuote: true,
@@ -1436,17 +1503,15 @@ function attachJsonCollector(
   const output = new BufferCap(JSON_OUTPUT_MAX_BYTES * 2);
   const stdoutScrubber = createLineScrubber(scrub);
   const stderrScrubber = createLineScrubber(scrub);
-  const outputScrubber = createLineScrubber(scrub);
 
   const vtFilter = toolOutputFilter(box, (chunk) => {
     const streamScrubbed =
       chunk.stream === "stdout" ? stdoutScrubber.push(chunk.text) : stderrScrubber.push(chunk.text);
 
-    if (streamScrubbed) (chunk.stream === "stdout" ? stdout : stderr).add(streamScrubbed);
-
-    const combinedScrubbed = outputScrubber.push(chunk.text);
-
-    if (combinedScrubbed) output.add(combinedScrubbed);
+    if (streamScrubbed) {
+      (chunk.stream === "stdout" ? stdout : stderr).add(streamScrubbed);
+      output.add(streamScrubbed);
+    }
   });
 
   const unsubscribe = subscribeRunChunks(handle, (chunk) => {
@@ -1462,15 +1527,17 @@ function attachJsonCollector(
 
       const stdoutTail = stdoutScrubber.flush();
 
-      if (stdoutTail) stdout.add(stdoutTail);
+      if (stdoutTail) {
+        stdout.add(stdoutTail);
+        output.add(stdoutTail);
+      }
 
       const stderrTail = stderrScrubber.flush();
 
-      if (stderrTail) stderr.add(stderrTail);
-
-      const outputTail = outputScrubber.flush();
-
-      if (outputTail) output.add(outputTail);
+      if (stderrTail) {
+        stderr.add(stderrTail);
+        output.add(stderrTail);
+      }
 
       return {
         stdout: stdout.text(),
@@ -1959,30 +2026,30 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
 
           if (args.flags.json) {
             const payload: JsonObject = {
-              provider: box.provider,
-              sandboxId: box.id,
+              provider: scrubWithHandle(box.provider),
+              sandboxId: scrubWithHandle(box.id),
               created: box.created,
               kept: Boolean(args.values.key || args.flags.keep),
               result: {
                 ok: result.ok,
                 exitCode: result.exitCode,
-                stdout: jsonOutput?.stdout ?? result.stdout,
-                stderr: jsonOutput?.stderr ?? result.stderr,
-                output: jsonOutput?.output ?? result.output,
+                stdout: jsonOutput ? jsonOutput.stdout : scrubWithHandle(result.stdout),
+                stderr: jsonOutput ? jsonOutput.stderr : scrubWithHandle(result.stderr),
+                output: jsonOutput ? jsonOutput.output : scrubWithHandle(result.output),
                 durationMs: result.durationMs,
                 truncated: jsonOutput ? jsonOutput.truncated : result.truncated,
                 timedOut: result.timedOut && !abortedBySignal,
                 aborted: abortedBySignal,
-                cwd: result.cwd,
-                command: result.command,
+                cwd: scrubWithHandle(result.cwd),
+                command: scrubWithHandle(result.command),
               },
             };
 
-            if (box.key !== undefined) payload.key = box.key;
+            if (box.key !== undefined) payload.key = scrubWithHandle(box.key);
 
             const wrote = await writeFinalJsonOutput(
               io.stdout,
-              formatRedactedJson(payload, scrubWithHandle),
+              `${JSON.stringify(payload, null, 2)}\n`,
               io.signal,
               abortedBySignal,
             );
@@ -2081,26 +2148,26 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
 
           if (args.flags.json) {
             const payload: JsonObject = {
-              provider: box.provider,
-              sandboxId: box.id,
+              provider: scrubWithHandle(box.provider),
+              sandboxId: scrubWithHandle(box.id),
               result: {
                 ok: result.ok,
                 exitCode: result.exitCode,
-                stdout: jsonOutput?.stdout ?? result.stdout,
-                stderr: jsonOutput?.stderr ?? result.stderr,
-                output: jsonOutput?.output ?? result.output,
+                stdout: jsonOutput ? jsonOutput.stdout : scrubWithHandle(result.stdout),
+                stderr: jsonOutput ? jsonOutput.stderr : scrubWithHandle(result.stderr),
+                output: jsonOutput ? jsonOutput.output : scrubWithHandle(result.output),
                 durationMs: result.durationMs,
                 truncated: jsonOutput ? jsonOutput.truncated : result.truncated,
                 timedOut: result.timedOut && !abortedBySignal,
                 aborted: abortedBySignal,
-                cwd: result.cwd,
-                command: result.command,
+                cwd: scrubWithHandle(result.cwd),
+                command: scrubWithHandle(result.command),
               },
             };
 
             const wrote = await writeFinalJsonOutput(
               io.stdout,
-              formatRedactedJson(payload, scrubWithHandle),
+              `${JSON.stringify(payload, null, 2)}\n`,
               io.signal,
               abortedBySignal,
             );
