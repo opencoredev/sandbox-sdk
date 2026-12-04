@@ -553,11 +553,16 @@ export function makeProcesses(
       }
     };
 
-    const [record, exit, pid] = await Promise.all([
-      files.read(`${dir}/spec.json`),
-      exitCode(dir),
-      readPid(),
-    ]);
+    const [record, rawExit, pid] = streams
+      ? await (async () => {
+          // Read spec.json before exit in stream mode so a replacement cannot be paired with its
+          // predecessor's exit file.
+          const specText = await files.read(`${dir}/spec.json`);
+          const [exitVal, pidVal] = await Promise.all([exitCode(dir), readPid()]);
+
+          return [specText, exitVal, pidVal] as const;
+        })()
+      : await Promise.all([files.read(`${dir}/spec.json`), exitCode(dir), readPid()]);
 
     const spec = parseProcessRecord(record);
     let recordLaunchId: string | undefined;
@@ -568,6 +573,15 @@ export function makeProcesses(
       if (isObject(parsed) && "launchId" in parsed && isString(parsed.launchId))
         recordLaunchId = parsed.launchId;
     } catch {}
+
+    // In stream mode, a launch still in inFlightLaunches has not finished setup/startProcess yet,
+    // so any exit file present belongs to its predecessor rather than this launch.
+    const exit =
+      streams &&
+      recordLaunchId !== undefined &&
+      inFlightLaunches.get(name)?.launchId === recordLaunchId
+        ? null
+        : rawExit;
 
     const cached = shared.knownPids.get(name);
 
@@ -1756,6 +1770,8 @@ export function makeProcesses(
             try {
               await withStreamLock(options.name, async () => {
                 await files.write(`${dir}/spec.json`, spec);
+
+                if (await files.exists(`${dir}/exit`)) await files.remove(`${dir}/exit`);
                 await files.write(`${dir}/restart.json`, restart, { mode: 0o600 });
 
                 const priorBase = (await files.exists(`${dir}/base`))
@@ -1767,8 +1783,6 @@ export function makeProcesses(
                 await files.write(`${dir}/base`, String(priorBase));
 
                 if (await files.exists(`${dir}/pid`)) await files.remove(`${dir}/pid`);
-
-                if (await files.exists(`${dir}/exit`)) await files.remove(`${dir}/exit`);
               });
             } catch (error) {
               finishFlight(options.name, streamFlight, undefined);
@@ -2898,25 +2912,19 @@ export function makeProcesses(
             } catch (error) {
               if (startSignal?.aborted) return await abortOwned();
 
-              let absent = false;
+              let absentOutcome: { v: boolean } | "aborted" | undefined;
 
               if (error instanceof SandboxError) {
                 try {
-                  const absentOutcome = await raceStartAbort(
+                  absentOutcome = await raceStartAbort(
                     isAbsent(error, `${dir}/spec.json`).then((v) => ({ v })),
                   );
-
-                  if (absentOutcome === "aborted" || startSignal?.aborted)
-                    return await abortOwned();
-                  absent = absentOutcome.v;
-                } catch {
-                  if (startSignal?.aborted) return await abortOwned();
-                }
+                } catch {}
               }
 
-              if (startSignal?.aborted) return await abortOwned();
+              if (absentOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
 
-              if (absent)
+              if (absentOutcome?.v)
                 throw new SandboxError("Process start aborted by stop().", { code: "aborted" });
 
               throw new SandboxError(

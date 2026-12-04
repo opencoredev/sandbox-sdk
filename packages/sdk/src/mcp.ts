@@ -509,6 +509,7 @@ interface TrackedRequest {
 
 interface QueuedWork {
   readonly item: TrackedRequest;
+  readonly bytes: number;
   readonly settle: (response: McpResponse | undefined) => Promise<void> | void;
 }
 
@@ -595,6 +596,12 @@ export async function serveMcpStdio(
   const maxQueued = positiveIntOption(options.maxQueued, 256, 0, "maxQueued");
   const maxPendingWrites = maxInFlight + maxQueued;
   const maxInFlightWrites = maxPendingWrites + 16;
+
+  const maxActiveBytes = Math.max(
+    maxBytes,
+    Math.min(16 * 1024 * 1024, (maxInFlight + maxQueued) * maxBytes),
+  );
+
   const externalSignal = options.signal;
   const stopController = new AbortController();
   const signal = stopController.signal;
@@ -626,6 +633,7 @@ export async function serveMcpStdio(
 
   let bufferedChunks: Uint8Array[] = [];
   let bufferedBytes = 0;
+  let activeBytes = 0;
   let pendingHighSurrogate = "";
   let discarding = false;
   let writeChain: Promise<void> = Promise.resolve();
@@ -723,6 +731,7 @@ export async function serveMcpStdio(
 
         if (work && work.item.key === targetKey) {
           queue.splice(i, 1);
+          activeBytes = Math.max(0, activeBytes - work.bytes);
           untrack(work.item);
           void Promise.resolve(work.settle(undefined)).catch(() => {});
         }
@@ -790,6 +799,7 @@ export async function serveMcpStdio(
         .catch(() => {})
         .finally(() => {
           inFlight.delete(task);
+          activeBytes = Math.max(0, activeBytes - work.bytes);
           pump();
         });
 
@@ -797,11 +807,14 @@ export async function serveMcpStdio(
     }
   }
 
-  function enqueueSingle(message: JsonValue): void {
+  function enqueueSingle(message: JsonValue, bytes: number): void {
     // Notifications and valid client responses never receive a JSON-RPC reply, even when busy.
     if (!expectsReply(message)) return;
 
-    if (inFlight.size + queue.length >= maxInFlight + maxQueued) {
+    if (
+      inFlight.size + queue.length >= maxInFlight + maxQueued ||
+      (activeBytes > 0 && activeBytes + bytes > maxActiveBytes)
+    ) {
       const id = isJsonObject(message) && isRequestId(message.id) ? message.id : null;
       void send(jsonRpcError(id, jsonRpcErrorCodes.serverBusy, "Server busy"));
 
@@ -809,9 +822,11 @@ export async function serveMcpStdio(
     }
 
     const item = track(message, false);
+    activeBytes += bytes;
 
     queue.push({
       item,
+      bytes,
       async settle(response) {
         if (response !== undefined) await send(response);
       },
@@ -824,6 +839,7 @@ export async function serveMcpStdio(
     const trimmed = line.replace(/\r$/, "");
 
     if (!trimmed.trim()) return;
+    const lineBytes = Buffer.byteLength(trimmed, "utf8");
     const parsed = parseJsonLine(trimmed);
 
     if (parsed === undefined) {
@@ -842,7 +858,7 @@ export async function serveMcpStdio(
     if (Array.isArray(parsed)) {
       // Empty batches and batches on revisions other than 2025-03-26 go straight to protocol rejection.
       if (parsed.length === 0 || (checkBatchAllowed && !checkBatchAllowed())) {
-        enqueueSingle(parsed);
+        enqueueSingle(parsed, lineBytes);
 
         return;
       }
@@ -880,7 +896,11 @@ export async function serveMcpStdio(
 
       if (activeEntries.length === 0) return;
 
-      const available = Math.max(0, maxInFlight + maxQueued - inFlight.size - queue.length);
+      const available =
+        activeBytes > 0 && activeBytes + lineBytes > maxActiveBytes
+          ? 0
+          : Math.max(0, maxInFlight + maxQueued - inFlight.size - queue.length);
+
       const admittedEntries = activeEntries.slice(0, available);
       const overflowEntries = activeEntries.slice(available);
 
@@ -899,6 +919,9 @@ export async function serveMcpStdio(
       }
 
       const admitted = admittedEntries.map((entry) => track(entry, true));
+      activeBytes += lineBytes;
+      const baseBytes = Math.floor(lineBytes / admitted.length);
+      const remBytes = lineBytes - baseBytes * admitted.length;
 
       const overflowIds = overflowEntries.map((entry) =>
         isJsonObject(entry) && isRequestId(entry.id) ? entry.id : null,
@@ -914,6 +937,7 @@ export async function serveMcpStdio(
 
         queue.push({
           item,
+          bytes: index === 0 ? baseBytes + remBytes : baseBytes,
           async settle(response) {
             collected[index] = response && !Array.isArray(response) ? response : undefined;
             remaining--;
@@ -936,7 +960,7 @@ export async function serveMcpStdio(
       return;
     }
 
-    enqueueSingle(parsed);
+    enqueueSingle(parsed, lineBytes);
   }
 
   type PendingFrame =
@@ -1564,6 +1588,7 @@ export async function serveMcpStdio(
       for (const controller of set) controller.abort();
     }
 
+    for (const work of queue) activeBytes = Math.max(0, activeBytes - work.bytes);
     queue.length = 0;
     clearPendingFrames();
     void nextChunkPromise?.catch(() => {});

@@ -4099,6 +4099,7 @@ test("stream exit during ownership read, shell JSON validation, out-of-order log
 
   expect(wsProc.ready).toBe(true);
   await wsProc.stop({ graceMs: 0 });
+  expect(await jsonBox.files.exists("/tmp/.sandbox-sdk/procs/json-check/exit")).toBe(true);
 
   // 3. Out-of-order execution of overlapping proc.logs(): request A starts first but waits before
   // executing; request B executes while running and holds its reply; process exits 7; A executes
@@ -4270,4 +4271,144 @@ test("stream exit during ownership read, shell JSON validation, out-of-order log
   await cancelCheck;
   releaseCancelStat();
   expect(cancelHookStopped).toBe(true);
+
+  // 5. Stream mode: if abortOwned() fails to stop the hook after aborting during isAbsent(),
+  // start() must surface outcome_unknown rather than swallowing it as aborted.
+  const failStopBase = memory();
+  let armFailStop = false;
+  let pauseFailStat = false;
+  let failStatHit!: () => void;
+  let releaseFailStat!: () => void;
+
+  const failStatPaused = new Promise<void>((resolve) => {
+    failStatHit = resolve;
+  });
+
+  const failStatGate = new Promise<void>((resolve) => {
+    releaseFailStat = resolve;
+  });
+
+  const failStopProvider: Provider = {
+    ...failStopBase,
+    processMode: "stream",
+    files: {
+      ...failStopBase.files,
+      readRange: async (sandboxId, path, range) => {
+        const bytes = await failStopBase.files.readRange!(sandboxId, path, range);
+
+        if (
+          path === "/tmp/.sandbox-sdk/procs/cancel-fail-stop/out.log" &&
+          new TextDecoder().decode(bytes).includes("ready")
+        )
+          armFailStop = true;
+
+        return bytes;
+      },
+      read: async (sandboxId, path) => {
+        if (armFailStop && path === "/tmp/.sandbox-sdk/procs/cancel-fail-stop/spec.json") {
+          armFailStop = false;
+          pauseFailStat = true;
+          throw new SandboxError("transient read", { code: "provider" });
+        }
+
+        return failStopBase.files.read(sandboxId, path);
+      },
+      stat: async (sandboxId, path) => {
+        if (pauseFailStat && path === "/tmp/.sandbox-sdk/procs/cancel-fail-stop/spec.json") {
+          pauseFailStat = false;
+          failStatHit();
+          await failStatGate;
+        }
+
+        return failStopBase.files.stat(sandboxId, path);
+      },
+    },
+    startProcess: async (_sandboxId, input) => {
+      input.onChunk({ stream: "stdout", text: "ready\n" });
+
+      return {
+        pid: 3003,
+        wait: () => new Promise<{ exitCode: number | null; signal: string | null }>(() => {}),
+        stop: async () => {
+          throw new Error("stop transport down");
+        },
+      };
+    },
+  };
+
+  await using failStopBox = await createSandbox(failStopProvider);
+  const failAc = new AbortController();
+
+  const failStopStart = failStopBox.start("sleep 60", {
+    name: "cancel-fail-stop",
+    ready: { log: /ready/ },
+    readyTimeoutMs: 5_000,
+    signal: failAc.signal,
+  });
+
+  await failStatPaused;
+  const failStopCheck = expect(failStopStart).rejects.toMatchObject({ code: "outcome_unknown" });
+  failAc.abort();
+  await failStopCheck;
+  releaseFailStat();
+
+  // 6. Stream mode: concurrent logs() during a same-name replacement must not pair replacement
+  // B's spec.json with predecessor A's exit file and permanently reject running status for B.
+  const tearBase = memory();
+  let tearLaunches = 0;
+  let releaseExitRemove!: () => void;
+  let exitRemoveHit!: () => void;
+  let pauseExitRemove = false;
+
+  const exitRemoveGate = new Promise<void>((resolve) => {
+    releaseExitRemove = resolve;
+  });
+
+  const exitRemovePaused = new Promise<void>((resolve) => {
+    exitRemoveHit = resolve;
+  });
+
+  const tearProvider: Provider = {
+    ...tearBase,
+    processMode: "stream",
+    files: {
+      ...tearBase.files,
+      remove: async (sandboxId, path, options) => {
+        if (pauseExitRemove && path === "/tmp/.sandbox-sdk/procs/stream-tear/exit") {
+          pauseExitRemove = false;
+          exitRemoveHit();
+          await exitRemoveGate;
+        }
+
+        return tearBase.files.remove(sandboxId, path, options);
+      },
+    },
+    startProcess: async () => {
+      tearLaunches++;
+
+      return {
+        pid: 4000 + tearLaunches,
+        wait: () => new Promise<{ exitCode: number | null; signal: string | null }>(() => {}),
+        stop: async () => {},
+      };
+    },
+  };
+
+  await using tearBox = await createSandbox(tearProvider);
+  const tearA = await tearBox.start("sleep 60", { name: "stream-tear" });
+  await tearA.stop({ graceMs: 0 });
+
+  pauseExitRemove = true;
+  const tearBStart = tearBox.start("sleep 60", { name: "stream-tear" });
+  await exitRemovePaused;
+
+  // Concurrent logs() while B has written spec.json but not yet removed A's exit file.
+  const midLogs = tearBox.process("stream-tear").logs();
+  releaseExitRemove();
+  const tearB = await tearBStart;
+  await midLogs;
+
+  expect(tearB.status).toBe("running");
+  await tearB.logs();
+  expect(tearB.status).toBe("running");
 }, 30_000);

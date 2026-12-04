@@ -71,6 +71,12 @@ function unlockCommand(lock: string): string {
   return `rm ${lock}/"$lock_me" 2>/dev/null && rmdir ${lock}`;
 }
 
+function launchIdPattern(launchId: string): string {
+  const escaped = launchId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+  return quote(`(^|[^\\\\])"launchId"[[:space:]]*:[[:space:]]*"${escaped}"`);
+}
+
 /** Atomically stop a shell-launched process under the guest record lock. When `launchId` is
  * given, exits with 42 if spec.json no longer carries that launch so a delayed stop can never
  * signal or write an exit file into a replacement launch. */
@@ -99,14 +105,13 @@ export function stopOwnedScript(input: {
   ];
 
   if (input.launchId !== undefined) {
-    const token = quote(`"launchId":"${input.launchId}"`);
     lines.push(
-      `grep -Fq ${token} ${file.spec}; r=$?; [ "$r" -eq 0 ] || { [ "$r" -eq 1 ] && exit 42 || exit 1; }`,
+      `grep -Eq ${launchIdPattern(input.launchId)} ${file.spec}; r=$?; [ "$r" -eq 0 ] || { [ "$r" -eq 1 ] && exit 42 || exit 1; }`,
     );
   } else {
     // Legacy record without launchId: refuse to touch any replacement record that carries one.
     lines.push(
-      `grep -Fq ${quote('"launchId":')} ${file.spec}; r=$?; [ "$r" -eq 1 ] || { [ "$r" -eq 0 ] && exit 42 || exit 1; }`,
+      `grep -Eq ${quote('(^|[^\\\\])"launchId"[[:space:]]*:')} ${file.spec}; r=$?; [ "$r" -eq 1 ] || { [ "$r" -eq 0 ] && exit 42 || exit 1; }`,
     );
   }
 
@@ -146,14 +151,13 @@ export function stopOwnedScript(input: {
  * spec.json still carries `launchId` and no exit file has been recorded yet. */
 export function writeOwnedPidScript(input: { dir: string; launchId: string; pid: number }): string {
   const file = records(input.dir);
-  const token = quote(`"launchId":"${input.launchId}"`);
 
   return [
     `[ -f ${file.spec} ] || exit 42`,
     ...lockLines(file.lock),
     `trap ${quote(unlockCommand(file.lock))} EXIT`,
     `[ -f ${file.spec} ] || exit 42`,
-    `grep -Fq ${token} ${file.spec}; r=$?; [ "$r" -eq 0 ] || { [ "$r" -eq 1 ] && exit 42 || exit 1; }`,
+    `grep -Eq ${launchIdPattern(input.launchId)} ${file.spec}; r=$?; [ "$r" -eq 0 ] || { [ "$r" -eq 1 ] && exit 42 || exit 1; }`,
     `[ -f ${file.exit} ] && exit 0`,
     `printf '%s' ${quote(String(input.pid))} > ${file.pid} || exit 1`,
   ].join("; ");
