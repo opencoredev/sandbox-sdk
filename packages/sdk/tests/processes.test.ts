@@ -2281,4 +2281,112 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
   const neInfo = (await neBox.processes()).find((item) => item.name === "normal-exit-stream");
   expect(neInfo?.exitCode).toBe(0);
   expect(neProc.status).toBe("exited");
+
+  // A detached shell launch stopped while in flight must write its PID at most once (before
+  // finishFlight), so a replacement launch's PID can never be overwritten after stop() returns.
+  let singlePidWrites = 0;
+  let releaseSingleFlight!: () => void;
+
+  const singleFlightGate = new Promise<void>((resolve) => {
+    releaseSingleFlight = resolve;
+  });
+
+  let singleFlightEntered!: () => void;
+
+  const singleFlightHit = new Promise<void>((resolve) => {
+    singleFlightEntered = resolve;
+  });
+
+  const singlePidProvider = {
+    ...baseProvider,
+    close: async () => {},
+    files: {
+      ...baseProvider.files,
+      write: async (id: string, path: string, data: Uint8Array, options?: { mode?: number }) => {
+        if (path.endsWith("/single-pid-write/pid")) singlePidWrites++;
+
+        return baseProvider.files.write(id, path, data, options);
+      },
+    },
+    startProcess: async () => {
+      singleFlightEntered();
+      await singleFlightGate;
+
+      return {
+        pid: 999_991,
+        wait: () => new Promise<{ exitCode: number | null; signal: string | null }>(() => {}),
+        stop: async () => {},
+      };
+    },
+  };
+
+  const spBox = await createSandbox(singlePidProvider);
+  const spStart = spBox.start("sleep 60", { name: "single-pid-write" });
+  await singleFlightHit;
+  await spBox.close();
+
+  await using spReattached = await connectSandbox(singlePidProvider, spBox.id);
+  const spStop = spReattached.process("single-pid-write").stop({ graceMs: 0 });
+  const spStartCheck = expect(spStart).rejects.toMatchObject({ code: "aborted" });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  releaseSingleFlight();
+  await spStartCheck;
+  await spStop;
+  expect(singlePidWrites).toBe(1);
+
+  // restart() must balance activeStarts so a concurrent launch's live hook survives close+reconnect.
+  let releasePeerStart!: () => void;
+
+  const peerStartGate = new Promise<void>((resolve) => {
+    releasePeerStart = resolve;
+  });
+
+  let peerStartEntered!: () => void;
+
+  const peerStartHit = new Promise<void>((resolve) => {
+    peerStartEntered = resolve;
+  });
+
+  let peerStopped = false;
+  let restartCalls = 0;
+
+  const restartBalanceProvider = {
+    ...baseMem,
+    startProcess: async (_id: string, input: { command: string }) => {
+      if (input.command === "peer-cmd") {
+        peerStartEntered();
+        await peerStartGate;
+
+        return {
+          pid: 999_990,
+          wait: () => new Promise<{ exitCode: number | null; signal: string | null }>(() => {}),
+          stop: async () => {
+            peerStopped = true;
+          },
+        };
+      }
+
+      restartCalls++;
+
+      return {
+        pid: 999_980 + restartCalls,
+        wait: () => new Promise<{ exitCode: number | null; signal: string | null }>(() => {}),
+        stop: async () => {},
+      };
+    },
+  };
+
+  const rbBox = await createSandbox(restartBalanceProvider);
+  const rbMain = await rbBox.start("main-cmd", { name: "rb-main" });
+  const rbPeer = rbBox.start("peer-cmd", { name: "rb-peer" });
+  await peerStartHit;
+  await rbMain.restart();
+  await rbMain.stop({ graceMs: 0 });
+  await rbBox.close();
+  releasePeerStart();
+  await rbPeer;
+
+  await using rbReattached = await connectSandbox(restartBalanceProvider, rbBox.id);
+  await rbReattached.process("rb-peer").stop({ graceMs: 0 });
+  expect(peerStopped).toBe(true);
 });

@@ -1449,856 +1449,922 @@ export function makeProcesses(
             throw error;
           }
         }
-      } catch (error) {
-        shared.activeStarts = Math.max(0, shared.activeStarts - 1);
-        pruneProcessStateIfIdle(provider, id, shared);
-        throw error;
-      }
 
-      const handle = process(options.name);
-      const controller = controllers.get(options.name);
+        const handle = process(options.name);
+        const controller = controllers.get(options.name);
 
-      const port =
-        options.ready && "port" in options.ready
-          ? options.ready.port
-          : options.ready && "http" in options.ready
-            ? options.ready.http.port
-            : undefined;
+        const port =
+          options.ready && "port" in options.ready
+            ? options.ready.port
+            : options.ready && "http" in options.ready
+              ? options.ready.http.port
+              : undefined;
 
-      let pinnedLaunchId: string | undefined;
+        let pinnedLaunchId: string | undefined;
 
-      const launch = async (startSignal?: AbortSignal) => {
-        try {
-          await launchInner(startSignal, launchCloseSeq);
-        } finally {
-          shared.activeStarts = Math.max(0, shared.activeStarts - 1);
-          pruneProcessStateIfIdle(provider, id, shared);
-        }
-      };
+        const launch = async (startSignal?: AbortSignal, closeSeq = shared.closeSeq) => {
+          shared.activeStarts++;
 
-      const launchInner = async (startSignal: AbortSignal | undefined, launchCloseSeq: number) => {
-        const priorGen = activeGeneration.get(options.name);
-        const gen = nextGen();
-        const launchId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-        const ownsController = () => activeGeneration.get(options.name) === gen;
-
-        const canUpdatePreClaim = () =>
-          ownsController() ||
-          (activeGeneration.get(options.name) === priorGen &&
-            handle.status !== "running" &&
-            handle.status !== "starting");
-
-        const spec = JSON.stringify({
-          launchId,
-          command: redactor.text(command),
-          cwd: pathOf(options.cwd),
-          env: Object.fromEntries(
-            Object.entries(options.env ?? {}).map(([key, value]) => [key, redactor.text(value)]),
-          ),
-          startedAt: Date.now(),
-          port,
-          readiness:
-            options.ready &&
-            ("log" in options.ready
-              ? { log: options.ready.log.source, flags: options.ready.log.flags }
-              : options.ready),
-          readyTimeoutMs: options.readyTimeoutMs,
-        });
-
-        const restart = JSON.stringify({
-          command,
-          cwd: pathOf(options.cwd),
-          env: options.env,
-          readiness:
-            options.ready &&
-            ("log" in options.ready
-              ? { log: options.ready.log.source, flags: options.ready.log.flags }
-              : options.ready),
-          readyTimeoutMs: options.readyTimeoutMs,
-        });
-
-        const sedPath = `${dir}/redact.sed`;
-        // false when setup found no working directory and recorded the failure itself.
-        let launched = true;
-        // An exit seen while launching, so start() does not report a finished command as running.
-        let early: number | undefined;
-        let hookFailed = false;
-        // A native hook reports its exit from its own stream, so waiting on it costs no provider call.
-        let hookExit: Promise<unknown> | undefined;
-        let exitRecorded: Promise<void> | undefined;
-        let ownedHook: Awaited<ReturnType<NonNullable<Provider["startProcess"]>>> | undefined;
-
-        const isStillOwned = async (): Promise<boolean> => {
           try {
-            const raw = await files.read(`${dir}/spec.json`);
-            const parsed = JSON.parse(raw);
-
-            return isObject(parsed) && "launchId" in parsed && parsed.launchId === launchId;
-          } catch {
-            return false;
+            await launchInner(startSignal, closeSeq);
+          } finally {
+            shared.activeStarts = Math.max(0, shared.activeStarts - 1);
+            pruneProcessStateIfIdle(provider, id, shared);
           }
         };
 
-        let streamFlight: InFlightLaunch | undefined;
+        const launchInner = async (
+          startSignal: AbortSignal | undefined,
+          launchCloseSeq: number,
+        ) => {
+          const priorGen = activeGeneration.get(options.name);
+          const gen = nextGen();
+          const launchId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+          const ownsController = () => activeGeneration.get(options.name) === gen;
 
-        if (streams && provider.startProcess) {
-          activeGeneration.set(options.name, gen);
-          pinnedLaunchId = launchId;
-          controller?.state("starting");
-          controller?.ready(false);
-          streamFlight = beginFlight(options.name, launchId, gen, launchCloseSeq);
+          const canUpdatePreClaim = () =>
+            ownsController() ||
+            (activeGeneration.get(options.name) === priorGen &&
+              handle.status !== "running" &&
+              handle.status !== "starting");
 
-          try {
-            await withStreamLock(options.name, async () => {
-              await files.write(`${dir}/spec.json`, spec);
-              await files.write(`${dir}/restart.json`, restart, { mode: 0o600 });
+          const spec = JSON.stringify({
+            launchId,
+            command: redactor.text(command),
+            cwd: pathOf(options.cwd),
+            env: Object.fromEntries(
+              Object.entries(options.env ?? {}).map(([key, value]) => [key, redactor.text(value)]),
+            ),
+            startedAt: Date.now(),
+            port,
+            readiness:
+              options.ready &&
+              ("log" in options.ready
+                ? { log: options.ready.log.source, flags: options.ready.log.flags }
+                : options.ready),
+            readyTimeoutMs: options.readyTimeoutMs,
+          });
 
-              const priorBase = (await files.exists(`${dir}/base`))
-                ? Number(await files.read(`${dir}/base`)) +
-                  (await files.stat(`${dir}/out.log`)).size
-                : 0;
+          const restart = JSON.stringify({
+            command,
+            cwd: pathOf(options.cwd),
+            env: options.env,
+            readiness:
+              options.ready &&
+              ("log" in options.ready
+                ? { log: options.ready.log.source, flags: options.ready.log.flags }
+                : options.ready),
+            readyTimeoutMs: options.readyTimeoutMs,
+          });
 
-              await files.write(`${dir}/out.log`, "");
-              await files.write(`${dir}/base`, String(priorBase));
+          const sedPath = `${dir}/redact.sed`;
+          // false when setup found no working directory and recorded the failure itself.
+          let launched = true;
+          // An exit seen while launching, so start() does not report a finished command as running.
+          let early: number | undefined;
+          let hookFailed = false;
+          // A native hook reports its exit from its own stream, so waiting on it costs no provider call.
+          let hookExit: Promise<unknown> | undefined;
+          let exitRecorded: Promise<void> | undefined;
+          let ownedHook: Awaited<ReturnType<NonNullable<Provider["startProcess"]>>> | undefined;
 
-              if (await files.exists(`${dir}/pid`)) await files.remove(`${dir}/pid`);
+          const isStillOwned = async (): Promise<boolean> => {
+            try {
+              const raw = await files.read(`${dir}/spec.json`);
+              const parsed = JSON.parse(raw);
 
-              if (await files.exists(`${dir}/exit`)) await files.remove(`${dir}/exit`);
-            });
-          } catch (error) {
-            finishFlight(options.name, streamFlight, undefined);
-            streamFlight = undefined;
-
-            if (ownsController()) {
-              controller?.state("failed");
-              controller?.ready(false);
+              return isObject(parsed) && "launchId" in parsed && parsed.launchId === launchId;
+            } catch {
+              return false;
             }
+          };
 
-            if (await isStillOwned()) {
-              await provider.files
-                .remove(id, `${dir}/spec.json`, { recursive: false })
-                .catch(() => {});
-            }
+          let streamFlight: InFlightLaunch | undefined;
 
-            if (startSignal?.aborted)
-              throw new SandboxError("Process start aborted.", { code: "aborted" });
-            throw error;
-          }
-        } else {
-          let result: Awaited<ReturnType<typeof exec>>;
-
-          try {
-            result = await exec(
-              recordSetupScript({ dir, cwd: pathOf(options.cwd) }),
-              {},
-              Buffer.from(spec).toString("base64") +
-                "\n" +
-                Buffer.from(restart).toString("base64") +
-                "\n",
-            );
-          } catch (error) {
-            if (canUpdatePreClaim()) {
-              controller?.state("failed");
-              controller?.ready(false);
-            }
-
-            if (startSignal?.aborted)
-              throw new SandboxError("Process start aborted.", { code: "aborted" });
-            throw error;
-          }
-
-          if (result.exitCode === recordExit.running)
-            invalid(`Process ${options.name} is already running`);
-
-          // The working directory is missing. Its cd error is already the process log.
-          if (result.exitCode === recordExit.badCwd) {
-            launched = false;
-            activeGeneration.set(options.name, gen);
-            pinnedLaunchId = launchId;
-            controller?.state("failed");
-            controller?.ready(false);
-          } else if (result.timedOut || result.exitCode !== 0) {
-            if (canUpdatePreClaim()) {
-              controller?.state("failed");
-              controller?.ready(false);
-            }
-
-            throw new SandboxError(
-              "Process setup failed. Could not prepare durable records. Check that /tmp is writable and retry.",
-              { code: "provider" },
-            );
-          } else {
+          if (streams && provider.startProcess) {
             activeGeneration.set(options.name, gen);
             pinnedLaunchId = launchId;
             controller?.state("starting");
             controller?.ready(false);
-          }
-        }
-
-        // Launch runs directly via start()'s pinned handle or from restart.json via process(name).
-
-        if (startSignal?.aborted) {
-          if (streamFlight) {
-            finishFlight(options.name, streamFlight, undefined);
-            streamFlight = undefined;
-          }
-
-          if (launched && (await isStillOwned())) {
-            controller?.state("failed");
-            await provider.files
-              .remove(id, `${dir}/spec.json`, { recursive: false })
-              .catch(() => {});
-          }
-
-          throw new SandboxError("Process start aborted.", { code: "aborted" });
-        }
-
-        if (launched && streams && provider.startProcess) {
-          let writing: Promise<void> | undefined;
-          let queued: string[] = [];
-          let queuedBytes = 0;
-          let discarded = 0;
-
-          const drain = () =>
-            (writing ??= (async () => {
-              while (queued.length || discarded) {
-                if (!ownsController()) {
-                  queued = [];
-                  queuedBytes = 0;
-                  discarded = 0;
-
-                  return;
-                }
-
-                const records = queued;
-                queued = [];
-                queuedBytes = 0;
-                const lost = discarded;
-                discarded = 0;
-
-                const stillOwned = await withStreamLock(options.name, async () => {
-                  if (!ownsController() || !(await isStillOwned())) return false;
-
-                  let before = await files.read(`${dir}/out.log`, { as: "bytes" });
-                  let base = Number(await files.read(`${dir}/base`));
-
-                  if (lost) {
-                    base += before.length + lost;
-                    before = new Uint8Array();
-                  }
-
-                  let combined = Buffer.concat([before, Buffer.from(records.join(""))]);
-
-                  if (combined.length > 10_485_760) {
-                    const cut = combined.indexOf(10, combined.length - 5_242_880) + 1;
-                    base += cut;
-                    combined = combined.subarray(cut);
-                  }
-
-                  await files.write(`${dir}/base`, String(base));
-                  await files.write(`${dir}/out.log`, combined);
-
-                  return true;
-                });
-
-                if (!stillOwned) {
-                  queued = [];
-                  queuedBytes = 0;
-                  discarded = 0;
-
-                  return;
-                }
-              }
-            })().finally(() => {
-              writing = undefined;
-            }));
-
-          const filter = chunkRedactor(redactor, (chunk) => {
-            if (!ownsController()) return;
-
-            for (const record of encodeChunk(chunk)) {
-              queued.push(record);
-              queuedBytes += Buffer.byteLength(record);
-
-              while (queuedBytes > 1_048_576 && queued.length > 1) {
-                const removed = queued.shift() ?? "";
-                queuedBytes -= Buffer.byteLength(removed);
-                discarded += Buffer.byteLength(removed);
-              }
-            }
-
-            // A log write failure has no caller to reach; the process reports it as failed.
-            void drain().catch(() => {
-              if (ownsController()) controller?.state("failed");
-            });
-          });
-
-          let hook: Awaited<ReturnType<NonNullable<Provider["startProcess"]>>>;
-          const flight = streamFlight ?? beginFlight(options.name, launchId, gen, launchCloseSeq);
-          streamFlight = undefined;
-
-          if (flight.stopRequested) {
-            finishFlight(options.name, flight, undefined);
-
-            await withStreamLock(options.name, async () => {
-              if (await isStillOwned()) {
-                if (!(await files.exists(`${dir}/exit`)))
-                  await files.write(`${dir}/exit`, "143").catch(() => {});
-              }
-
-              if (
-                ownsController() ||
-                (flight.postStopGen !== undefined &&
-                  activeGeneration.get(options.name) === flight.postStopGen)
-              ) {
-                controller?.state("exited");
-                controller?.ready(false);
-              }
-            });
-
-            throw new SandboxError("Process start aborted by stop().", { code: "aborted" });
-          }
-
-          try {
-            hook = await provider.startProcess(id, {
-              command,
-              cwd: pathOf(options.cwd),
-              env: { ...env, ...options.env, ...defaults },
-              onChunk: (chunk) => {
-                if (ownsController()) filter.push(chunk);
-              },
-            });
-          } catch (error) {
-            finishFlight(options.name, flight, undefined);
-
-            if (ownsController()) controller?.state("failed");
-
-            if (await isStillOwned()) {
-              await provider.files
-                .remove(id, `${dir}/spec.json`, { recursive: false })
-                .catch(() => {});
-            }
-
-            if (startSignal?.aborted)
-              throw new SandboxError("Process start aborted.", { code: "aborted" });
-            throw error;
-          }
-
-          let streamHookDetached = launchCloseSeq < shared.closedThrough;
-
-          if (streamHookDetached) {
-            finishFlight(options.name, flight, undefined);
-          } else {
-            ownedHook = hook;
-            native.set(options.name, { hook, launchId, closeSeq: launchCloseSeq });
-            finishFlight(options.name, flight, hook);
-          }
-
-          if (flight.stopRequested) {
-            if (launchCloseSeq < shared.closeSeq) {
-              await awaitPendingClosesAfter(launchCloseSeq);
-              streamHookDetached = launchCloseSeq < shared.closedThrough;
-            }
-
-            if (streamHookDetached) {
-              deleteNativeHook(options.name, hook);
-              throw new SandboxError(
-                `Process stop outcome unknown for ${options.name}. The provider monitor was detached before termination could be confirmed. Check process status or destroy the sandbox.`,
-                { code: "outcome_unknown" },
-              );
-            }
+            streamFlight = beginFlight(options.name, launchId, gen, launchCloseSeq);
 
             try {
-              await stopFlightHook(options.name, flight, hook);
-            } catch (stopError) {
-              throw new SandboxError(
-                "Process stop was requested during launch, and stopping the arrived process failed. Check process status or call stop() before retrying.",
-                { code: "outcome_unknown", cause: redactor.error(stopError, provider.name, id) },
-              );
-            }
-
-            await withStreamLock(options.name, async () => {
-              if (await isStillOwned()) {
-                if (!(await files.exists(`${dir}/exit`)))
-                  await files.write(`${dir}/exit`, "143").catch(() => {});
-              }
-
-              if (
-                ownsController() ||
-                (flight.postStopGen !== undefined &&
-                  activeGeneration.get(options.name) === flight.postStopGen)
-              ) {
-                controller?.state("exited");
-                controller?.ready(false);
-              }
-            });
-
-            throw new SandboxError("Process start aborted by stop().", { code: "aborted" });
-          }
-
-          try {
-            await files.write(`${dir}/pid`, String(hook.pid));
-          } catch (error) {
-            await awaitPendingClosesAfter(launchCloseSeq);
-
-            if (streamHookDetached || launchCloseSeq < shared.closedThrough) {
-              deleteNativeHook(options.name, hook);
-              throw new SandboxError(
-                "Process start failed while recording PID, and the provider monitor was detached before termination could be confirmed. Check process status or destroy the sandbox.",
-                { code: "outcome_unknown", cause: redactor.error(error, provider.name, id) },
-              );
-            }
-
-            try {
-              await hook.stop({ graceMs: 0 });
-            } catch (stopError) {
-              // Keep the process record and native stop handle intact when termination cannot be confirmed,
-              // so a retry cannot launch a second copy under the same name.
-              throw new SandboxError(
-                "Process start failed while recording PID, and stopping the launched process also failed. Check process status or call stop() before retrying.",
-                { code: "outcome_unknown", cause: redactor.error(stopError, provider.name, id) },
-              );
-            }
-
-            deleteNativeHook(options.name, hook);
-
-            if (ownsController()) controller?.state("failed");
-
-            if (await isStillOwned()) {
-              await provider.files
-                .remove(id, `${dir}/spec.json`, { recursive: false })
-                .catch(() => {});
-            }
-
-            if (startSignal?.aborted)
-              throw new SandboxError("Process start aborted.", { code: "aborted" });
-            throw error;
-          }
-
-          const exited = hook.wait();
-          // Only a race signal for start(); the chain below records a failed wait.
-          hookExit = exited.then(
-            (result) => {
-              early = result.exitCode ?? 137;
-            },
-            () => {
-              hookFailed = true;
-            },
-          );
-          exitRecorded = exited
-            .then(async (result) => {
-              early = result.exitCode ?? 137;
-
-              if (!ownsController()) return;
-
-              filter.flush();
-              await drain();
-
               await withStreamLock(options.name, async () => {
-                if (!ownsController() || !(await isStillOwned())) return;
+                await files.write(`${dir}/spec.json`, spec);
+                await files.write(`${dir}/restart.json`, restart, { mode: 0o600 });
 
-                await files.write(`${dir}/exit`, String(result.exitCode ?? 137));
+                const priorBase = (await files.exists(`${dir}/base`))
+                  ? Number(await files.read(`${dir}/base`)) +
+                    (await files.stat(`${dir}/out.log`)).size
+                  : 0;
 
-                deleteNativeHook(options.name, hook);
+                await files.write(`${dir}/out.log`, "");
+                await files.write(`${dir}/base`, String(priorBase));
 
-                if (ownsController())
-                  controller?.state(result.exitCode === 0 ? "exited" : "failed");
+                if (await files.exists(`${dir}/pid`)) await files.remove(`${dir}/pid`);
+
+                if (await files.exists(`${dir}/exit`)) await files.remove(`${dir}/exit`);
               });
-            })
-            .catch(() => {
-              // Monitor wait() rejection does not prove the process exited; keep the durable
-              // record and native stop hook intact until stop() confirms termination.
-              hookFailed = true;
-            });
-        } else if (launched) {
-          // No resident daemon: a detached process group writes durable records itself.
-          // Keep the in-sandbox sed/awk scripts on the registered values only, so derived
-          // encodings do not widen guest chunk-boundary holdback; the host redactor still
-          // scrubs all derived printed forms when logs are read back.
-          const guestSecrets = redactor.registeredSecrets;
-          const maxLineBytes = maxSecretLineBytes(guestSecrets);
-          const maxLeftBytes = maxLeftMarkerBytes(guestSecrets);
-          const secretsPath = maxLineBytes > 512 ? `${dir}/redact.txt` : undefined;
+            } catch (error) {
+              finishFlight(options.name, streamFlight, undefined);
+              streamFlight = undefined;
 
-          const wrapper = supervisorScript({
-            dir,
-            cwd: pathOf(options.cwd),
-            command,
-            sedPath,
-            holdBytes: maxLineBytes > 512 ? maxLineBytes + maxLeftBytes + 16 : 0,
-            secretsPath,
-          });
+              if (ownsController()) {
+                controller?.state("failed");
+                controller?.ready(false);
+              }
 
-          // Set while the launch call is in flight, whose lost reply may hide a running supervisor.
-          let launching = false;
-          let stoppedByFlight = false;
-          let detachedShellHook = false;
-          let activeFlight: InFlightLaunch | undefined;
+              if (await isStillOwned()) {
+                await provider.files
+                  .remove(id, `${dir}/spec.json`, { recursive: false })
+                  .catch(() => {});
+              }
 
-          try {
-            if (provider.startProcess) {
-              activeFlight = beginFlight(options.name, launchId, gen, launchCloseSeq);
+              if (startSignal?.aborted)
+                throw new SandboxError("Process start aborted.", { code: "aborted" });
+              throw error;
+            }
+          } else {
+            let result: Awaited<ReturnType<typeof exec>>;
+
+            try {
+              result = await exec(
+                recordSetupScript({ dir, cwd: pathOf(options.cwd) }),
+                {},
+                Buffer.from(spec).toString("base64") +
+                  "\n" +
+                  Buffer.from(restart).toString("base64") +
+                  "\n",
+              );
+            } catch (error) {
+              if (canUpdatePreClaim()) {
+                controller?.state("failed");
+                controller?.ready(false);
+              }
+
+              if (startSignal?.aborted)
+                throw new SandboxError("Process start aborted.", { code: "aborted" });
+              throw error;
             }
 
-            const sed = redactionSedScript(guestSecrets);
+            if (result.exitCode === recordExit.running)
+              invalid(`Process ${options.name} is already running`);
 
-            if (!provider.files.writeSupportsMode) {
-              await files.write(sedPath, sed, { mode: 0o600 });
-
-              if (secretsPath) {
-                await files.write(secretsPath, secretLinesText(guestSecrets), { mode: 0o600 });
+            // The working directory is missing. Its cd error is already the process log.
+            if (result.exitCode === recordExit.badCwd) {
+              launched = false;
+              activeGeneration.set(options.name, gen);
+              pinnedLaunchId = launchId;
+              controller?.state("failed");
+              controller?.ready(false);
+            } else if (result.timedOut || result.exitCode !== 0) {
+              if (canUpdatePreClaim()) {
+                controller?.state("failed");
+                controller?.ready(false);
               }
+
+              throw new SandboxError(
+                "Process setup failed. Could not prepare durable records. Check that /tmp is writable and retry.",
+                { code: "provider" },
+              );
             } else {
-              await provider.files.write(id, sedPath, new TextEncoder().encode(sed), {
-                mode: 0o600,
-              });
+              activeGeneration.set(options.name, gen);
+              pinnedLaunchId = launchId;
+              controller?.state("starting");
+              controller?.ready(false);
+            }
+          }
 
-              if (secretsPath) {
-                await provider.files.write(
-                  id,
-                  secretsPath,
-                  new TextEncoder().encode(secretLinesText(guestSecrets)),
-                  { mode: 0o600 },
-                );
-              }
+          // Launch runs directly via start()'s pinned handle or from restart.json via process(name).
+
+          if (startSignal?.aborted) {
+            if (streamFlight) {
+              finishFlight(options.name, streamFlight, undefined);
+              streamFlight = undefined;
             }
 
-            launching = true;
+            if (launched && (await isStillOwned())) {
+              controller?.state("failed");
+              await provider.files
+                .remove(id, `${dir}/spec.json`, { recursive: false })
+                .catch(() => {});
+            }
 
-            if (provider.startProcess && activeFlight) {
-              const flight = activeFlight;
+            throw new SandboxError("Process start aborted.", { code: "aborted" });
+          }
 
-              if (flight.stopRequested) {
-                stoppedByFlight = true;
+          if (launched && streams && provider.startProcess) {
+            let writing: Promise<void> | undefined;
+            let queued: string[] = [];
+            let queuedBytes = 0;
+            let discarded = 0;
 
-                let preRes: Awaited<ReturnType<typeof exec>>;
-
-                try {
-                  preRes = await exec(
-                    stopOwnedScript({ dir, launchId, graceMs: 0, signalPid: false }),
-                  );
-                } catch (preError) {
-                  finishFlight(options.name, flight, undefined);
-                  activeFlight = undefined;
-                  throw new SandboxError(
-                    "Process stop was requested before launch, and finalizing the stopped process record failed. Check process status or call stop() before retrying.",
-                    {
-                      code: "outcome_unknown",
-                      cause: redactor.error(preError, provider.name, id),
-                    },
-                  );
-                }
-
-                finishFlight(options.name, flight, undefined);
-                activeFlight = undefined;
-
-                if (preRes.timedOut || (preRes.exitCode !== 0 && preRes.exitCode !== 42)) {
-                  throw new SandboxError(
-                    "Process stop was requested before launch, and finalizing the stopped process record could not be confirmed. Check process status or call stop() before retrying.",
-                    { code: "outcome_unknown" },
-                  );
-                }
-
-                if (
-                  ownsController() ||
-                  (flight.postStopGen !== undefined &&
-                    activeGeneration.get(options.name) === flight.postStopGen)
-                ) {
-                  controller?.state("exited");
-                  controller?.ready(false);
-                }
-
-                throw new SandboxError("Process start aborted by stop().", { code: "aborted" });
-              }
-
-              let hook: NativeHook;
-
-              try {
-                hook = await provider.startProcess(id, {
-                  command: wrapper,
-                  cwd: "/workspace",
-                  env: { ...env, ...options.env, ...defaults },
-                  onChunk() {},
-                });
-              } catch (launchError) {
-                finishFlight(options.name, flight, undefined);
-                activeFlight = undefined;
-                throw launchError;
-              }
-
-              launching = false;
-
-              // Record hook.pid before completing the flight so a stop() after close() always
-              // sees the real PID rather than 0.
-              if (!flight.stopRequested) {
-                try {
-                  await files.write(`${dir}/pid`, String(hook.pid));
-                } catch (error) {
-                  await awaitPendingClosesAfter(launchCloseSeq);
-
-                  if (launchCloseSeq < shared.closedThrough) {
-                    detachedShellHook = true;
-                    finishFlight(options.name, flight, undefined);
-                    activeFlight = undefined;
-                    throw new SandboxError(
-                      "Process start failed while recording PID, and the provider monitor was detached before termination could be confirmed. Check process status or call stop() before retrying.",
-                      { code: "outcome_unknown", cause: redactor.error(error, provider.name, id) },
-                    );
-                  }
-
-                  try {
-                    await hook.stop({ graceMs: 0 });
-                  } catch (stopError) {
-                    // Keep the process record and native stop handle intact when termination cannot be confirmed.
-                    ownedHook = hook;
-                    native.set(options.name, { hook, launchId, closeSeq: launchCloseSeq });
-                    finishFlight(options.name, flight, hook);
-                    activeFlight = undefined;
-                    throw new SandboxError(
-                      "Process start failed while recording PID, and stopping the launched process also failed. Check process status or call stop() before retrying.",
-                      {
-                        code: "outcome_unknown",
-                        cause: redactor.error(stopError, provider.name, id),
-                      },
-                    );
-                  }
-
-                  finishFlight(options.name, flight, undefined);
-                  activeFlight = undefined;
-
-                  if (ownsController()) controller?.state("failed");
-
-                  if (startSignal?.aborted)
-                    throw new SandboxError("Process start aborted.", { code: "aborted" });
-                  throw error;
-                }
-              }
-
-              let hookDetached = launchCloseSeq < shared.closedThrough;
-
-              if (hookDetached) {
-                detachedShellHook = true;
-
-                if (flight.stopRequested && hook.pid > 0) {
-                  await files.write(`${dir}/pid`, String(hook.pid)).catch(() => {});
-                }
-
-                finishFlight(options.name, flight, undefined);
-              } else {
-                ownedHook = hook;
-                native.set(options.name, { hook, launchId, closeSeq: launchCloseSeq });
-                finishFlight(options.name, flight, hook);
-              }
-
-              activeFlight = undefined;
-
-              if (flight.stopRequested) {
-                stoppedByFlight = true;
-
-                if (launchCloseSeq < shared.closeSeq) {
-                  await awaitPendingClosesAfter(launchCloseSeq);
-                  hookDetached = launchCloseSeq < shared.closedThrough;
-                }
-
-                if (hookDetached) {
-                  detachedShellHook = true;
-                  deleteNativeHook(options.name, hook);
-
-                  if (hook.pid > 0) {
-                    await files.write(`${dir}/pid`, String(hook.pid)).catch(() => {});
-                  }
-                } else {
-                  try {
-                    await stopFlightHook(options.name, flight, hook);
-                  } catch (stopError) {
-                    throw new SandboxError(
-                      "Process stop was requested during launch, and stopping the arrived process failed. Check process status or call stop() before retrying.",
-                      {
-                        code: "outcome_unknown",
-                        cause: redactor.error(stopError, provider.name, id),
-                      },
-                    );
-                  }
-                }
-
-                let finalRes: Awaited<ReturnType<typeof exec>>;
-
-                try {
-                  finalRes = await exec(
-                    stopOwnedScript({
-                      dir,
-                      launchId,
-                      graceMs: hookDetached ? flight.stopGraceMs : 0,
-                      signalPid: hookDetached,
-                      requirePid: hookDetached,
-                    }),
-                  );
-                } catch (finalError) {
-                  throw new SandboxError(
-                    "Process stop was requested during launch, and finalizing the stopped process record failed. Check process status or call stop() before retrying.",
-                    {
-                      code: "outcome_unknown",
-                      cause: redactor.error(finalError, provider.name, id),
-                    },
-                  );
-                }
-
-                if (finalRes.timedOut || (finalRes.exitCode !== 0 && finalRes.exitCode !== 42)) {
-                  throw new SandboxError(
-                    "Process stop was requested during launch, and finalizing the stopped process record could not be confirmed. Check process status or call stop() before retrying.",
-                    { code: "outcome_unknown" },
-                  );
-                }
-
-                if (
-                  ownsController() ||
-                  (flight.postStopGen !== undefined &&
-                    activeGeneration.get(options.name) === flight.postStopGen)
-                ) {
-                  controller?.state("exited");
-                  controller?.ready(false);
-                }
-
-                throw new SandboxError("Process start aborted by stop().", { code: "aborted" });
-              }
-
-              const exited = hook.wait().then((result) => {
-                early = result.exitCode ?? 137;
-
-                return result;
-              });
-
-              // Only a race signal for start(); the chain below records a failed wait.
-              hookExit = exited.catch(() => {
-                hookFailed = true;
-              });
-              exitRecorded = exited
-                .then(async (result) => {
-                  if (!ownsController()) return;
-
-                  const recRes = await exec(
-                    stopOwnedScript({
-                      dir,
-                      launchId,
-                      graceMs: 0,
-                      signalPid: false,
-                      exitCode: result.exitCode ?? 137,
-                      keepRedact: true,
-                    }),
-                  );
-
-                  if (recRes.timedOut || (recRes.exitCode !== 0 && recRes.exitCode !== 42)) {
-                    hookFailed = true;
+            const drain = () =>
+              (writing ??= (async () => {
+                while (queued.length || discarded) {
+                  if (!ownsController()) {
+                    queued = [];
+                    queuedBytes = 0;
+                    discarded = 0;
 
                     return;
                   }
 
-                  deleteNativeHook(options.name, hook);
-                })
-                .catch(() => {
-                  // Monitor wait() rejection does not prove the process exited; keep the durable
-                  // record and native stop hook intact until stop() confirms termination.
-                  hookFailed = true;
-                });
-            } else {
-              // Without readiness, wait up to ~100 ms in the guest for a command that exits at once.
-              let wire = "";
+                  const records = queued;
+                  queued = [];
+                  queuedBytes = 0;
+                  const lost = discarded;
+                  discarded = 0;
 
-              const launchResult = await exec(
-                detachedLaunchScript({ dir, supervisor: wrapper, waitForExit: !options.ready }),
-                options.env,
-                undefined,
-                (text) => {
-                  wire += text;
+                  const stillOwned = await withStreamLock(options.name, async () => {
+                    if (!ownsController() || !(await isStillOwned())) return false;
+
+                    let before = await files.read(`${dir}/out.log`, { as: "bytes" });
+                    let base = Number(await files.read(`${dir}/base`));
+
+                    if (lost) {
+                      base += before.length + lost;
+                      before = new Uint8Array();
+                    }
+
+                    let combined = Buffer.concat([before, Buffer.from(records.join(""))]);
+
+                    if (combined.length > 10_485_760) {
+                      const cut = combined.indexOf(10, combined.length - 5_242_880) + 1;
+                      base += cut;
+                      combined = combined.subarray(cut);
+                    }
+
+                    await files.write(`${dir}/base`, String(base));
+                    await files.write(`${dir}/out.log`, combined);
+
+                    return true;
+                  });
+
+                  if (!stillOwned) {
+                    queued = [];
+                    queuedBytes = 0;
+                    discarded = 0;
+
+                    return;
+                  }
+                }
+              })().finally(() => {
+                writing = undefined;
+              }));
+
+            const filter = chunkRedactor(redactor, (chunk) => {
+              if (!ownsController()) return;
+
+              for (const record of encodeChunk(chunk)) {
+                queued.push(record);
+                queuedBytes += Buffer.byteLength(record);
+
+                while (queuedBytes > 1_048_576 && queued.length > 1) {
+                  const removed = queued.shift() ?? "";
+                  queuedBytes -= Buffer.byteLength(removed);
+                  discarded += Buffer.byteLength(removed);
+                }
+              }
+
+              // A log write failure has no caller to reach; the process reports it as failed.
+              void drain().catch(() => {
+                if (ownsController()) controller?.state("failed");
+              });
+            });
+
+            let hook: Awaited<ReturnType<NonNullable<Provider["startProcess"]>>>;
+            const flight = streamFlight ?? beginFlight(options.name, launchId, gen, launchCloseSeq);
+            streamFlight = undefined;
+
+            if (flight.stopRequested) {
+              finishFlight(options.name, flight, undefined);
+
+              await withStreamLock(options.name, async () => {
+                if (await isStillOwned()) {
+                  if (!(await files.exists(`${dir}/exit`)))
+                    await files.write(`${dir}/exit`, "143").catch(() => {});
+                }
+
+                if (
+                  ownsController() ||
+                  (flight.postStopGen !== undefined &&
+                    activeGeneration.get(options.name) === flight.postStopGen)
+                ) {
+                  controller?.state("exited");
+                  controller?.ready(false);
+                }
+              });
+
+              throw new SandboxError("Process start aborted by stop().", { code: "aborted" });
+            }
+
+            try {
+              hook = await provider.startProcess(id, {
+                command,
+                cwd: pathOf(options.cwd),
+                env: { ...env, ...options.env, ...defaults },
+                onChunk: (chunk) => {
+                  if (ownsController()) filter.push(chunk);
                 },
-              );
+              });
+            } catch (error) {
+              finishFlight(options.name, flight, undefined);
 
-              if (launchResult.timedOut || launchResult.exitCode !== 0) {
+              if (ownsController()) controller?.state("failed");
+
+              if (await isStillOwned()) {
+                await provider.files
+                  .remove(id, `${dir}/spec.json`, { recursive: false })
+                  .catch(() => {});
+              }
+
+              if (startSignal?.aborted)
+                throw new SandboxError("Process start aborted.", { code: "aborted" });
+              throw error;
+            }
+
+            let streamHookDetached = launchCloseSeq < shared.closedThrough;
+
+            if (streamHookDetached) {
+              finishFlight(options.name, flight, undefined);
+            } else {
+              ownedHook = hook;
+              native.set(options.name, { hook, launchId, closeSeq: launchCloseSeq });
+              finishFlight(options.name, flight, hook);
+            }
+
+            if (flight.stopRequested) {
+              if (launchCloseSeq < shared.closeSeq) {
+                await awaitPendingClosesAfter(launchCloseSeq);
+                streamHookDetached = launchCloseSeq < shared.closedThrough;
+              }
+
+              if (streamHookDetached) {
+                deleteNativeHook(options.name, hook);
                 throw new SandboxError(
-                  "Process launch failed. Could not start the background supervisor.",
-                  { code: "provider" },
+                  `Process stop outcome unknown for ${options.name}. The provider monitor was detached before termination could be confirmed. Check process status or destroy the sandbox.`,
+                  { code: "outcome_unknown" },
                 );
               }
 
-              if (/^\d+$/.test(wire.trim())) early = Number(wire.trim());
-            }
-          } catch (error) {
-            if (activeFlight) finishFlight(options.name, activeFlight, undefined);
-
-            if (stoppedByFlight) throw error;
-
-            // The supervisor or native hook may still be running, so keep its records and stop
-            // handle intact: a retry reports it as running and box.process(name).stop() still works.
-            if (
-              (launching || ownedHook || detachedShellHook) &&
-              error instanceof SandboxError &&
-              error.code === "outcome_unknown"
-            )
-              throw error;
-
-            if (ownedHook) deleteNativeHook(options.name, ownedHook);
-
-            if (ownsController()) controller?.state("failed");
-
-            if (ownsController() && (await isStillOwned())) {
-              await provider.files.remove(id, sedPath, { recursive: false }).catch(() => {});
-
-              if (secretsPath) {
-                await provider.files.remove(id, secretsPath, { recursive: false }).catch(() => {});
-              }
-
-              await provider.files
-                .remove(id, `${dir}/spec.json`, { recursive: false })
-                .catch(() => {});
-            }
-
-            if (startSignal?.aborted)
-              throw new SandboxError("Process start aborted.", { code: "aborted" });
-            throw error;
-          }
-        }
-
-        let abortCleaned = false;
-
-        const abortOwned = async (): Promise<never> => {
-          if (launched && !abortCleaned) {
-            abortCleaned = true;
-
-            let activeOwnedHook = ownedHook;
-
-            if (activeOwnedHook && launchCloseSeq < shared.closeSeq) {
-              await awaitPendingClosesAfter(launchCloseSeq);
-
-              if (launchCloseSeq < shared.closedThrough) {
-                deleteNativeHook(options.name, activeOwnedHook);
-                activeOwnedHook = undefined;
-              }
-            }
-
-            if (activeOwnedHook) {
               try {
-                await activeOwnedHook.stop({ graceMs: 1000 });
+                await stopFlightHook(options.name, flight, hook);
               } catch (stopError) {
-                // Stop could not confirm the provider process terminated; keep the process record intact
-                // so retries cannot launch a duplicate and callers see outcome_unknown.
                 throw new SandboxError(
-                  "Process start aborted, but stopping the launched process failed. Check process status or call stop() before retrying.",
+                  "Process stop was requested during launch, and stopping the arrived process failed. Check process status or call stop() before retrying.",
                   { code: "outcome_unknown", cause: redactor.error(stopError, provider.name, id) },
                 );
               }
 
-              deleteNativeHook(options.name, activeOwnedHook);
+              await withStreamLock(options.name, async () => {
+                if (await isStillOwned()) {
+                  if (!(await files.exists(`${dir}/exit`)))
+                    await files.write(`${dir}/exit`, "143").catch(() => {});
+                }
 
-              if (!streams) {
-                let finalResult: Awaited<ReturnType<typeof exec>>;
+                if (
+                  ownsController() ||
+                  (flight.postStopGen !== undefined &&
+                    activeGeneration.get(options.name) === flight.postStopGen)
+                ) {
+                  controller?.state("exited");
+                  controller?.ready(false);
+                }
+              });
+
+              throw new SandboxError("Process start aborted by stop().", { code: "aborted" });
+            }
+
+            try {
+              await files.write(`${dir}/pid`, String(hook.pid));
+            } catch (error) {
+              await awaitPendingClosesAfter(launchCloseSeq);
+
+              if (streamHookDetached || launchCloseSeq < shared.closedThrough) {
+                deleteNativeHook(options.name, hook);
+                throw new SandboxError(
+                  "Process start failed while recording PID, and the provider monitor was detached before termination could be confirmed. Check process status or destroy the sandbox.",
+                  { code: "outcome_unknown", cause: redactor.error(error, provider.name, id) },
+                );
+              }
+
+              try {
+                await hook.stop({ graceMs: 0 });
+              } catch (stopError) {
+                // Keep the process record and native stop handle intact when termination cannot be confirmed,
+                // so a retry cannot launch a second copy under the same name.
+                throw new SandboxError(
+                  "Process start failed while recording PID, and stopping the launched process also failed. Check process status or call stop() before retrying.",
+                  { code: "outcome_unknown", cause: redactor.error(stopError, provider.name, id) },
+                );
+              }
+
+              deleteNativeHook(options.name, hook);
+
+              if (ownsController()) controller?.state("failed");
+
+              if (await isStillOwned()) {
+                await provider.files
+                  .remove(id, `${dir}/spec.json`, { recursive: false })
+                  .catch(() => {});
+              }
+
+              if (startSignal?.aborted)
+                throw new SandboxError("Process start aborted.", { code: "aborted" });
+              throw error;
+            }
+
+            const exited = hook.wait();
+            // Only a race signal for start(); the chain below records a failed wait.
+            hookExit = exited.then(
+              (result) => {
+                early = result.exitCode ?? 137;
+              },
+              () => {
+                hookFailed = true;
+              },
+            );
+            exitRecorded = exited
+              .then(async (result) => {
+                early = result.exitCode ?? 137;
+
+                if (!ownsController()) return;
+
+                filter.flush();
+                await drain();
+
+                await withStreamLock(options.name, async () => {
+                  if (!ownsController() || !(await isStillOwned())) return;
+
+                  await files.write(`${dir}/exit`, String(result.exitCode ?? 137));
+
+                  deleteNativeHook(options.name, hook);
+
+                  if (ownsController())
+                    controller?.state(result.exitCode === 0 ? "exited" : "failed");
+                });
+              })
+              .catch(() => {
+                // Monitor wait() rejection does not prove the process exited; keep the durable
+                // record and native stop hook intact until stop() confirms termination.
+                hookFailed = true;
+              });
+          } else if (launched) {
+            // No resident daemon: a detached process group writes durable records itself.
+            // Keep the in-sandbox sed/awk scripts on the registered values only, so derived
+            // encodings do not widen guest chunk-boundary holdback; the host redactor still
+            // scrubs all derived printed forms when logs are read back.
+            const guestSecrets = redactor.registeredSecrets;
+            const maxLineBytes = maxSecretLineBytes(guestSecrets);
+            const maxLeftBytes = maxLeftMarkerBytes(guestSecrets);
+            const secretsPath = maxLineBytes > 512 ? `${dir}/redact.txt` : undefined;
+
+            const wrapper = supervisorScript({
+              dir,
+              cwd: pathOf(options.cwd),
+              command,
+              sedPath,
+              holdBytes: maxLineBytes > 512 ? maxLineBytes + maxLeftBytes + 16 : 0,
+              secretsPath,
+            });
+
+            // Set while the launch call is in flight, whose lost reply may hide a running supervisor.
+            let launching = false;
+            let stoppedByFlight = false;
+            let detachedShellHook = false;
+            let activeFlight: InFlightLaunch | undefined;
+
+            try {
+              if (provider.startProcess) {
+                activeFlight = beginFlight(options.name, launchId, gen, launchCloseSeq);
+              }
+
+              const sed = redactionSedScript(guestSecrets);
+
+              if (!provider.files.writeSupportsMode) {
+                await files.write(sedPath, sed, { mode: 0o600 });
+
+                if (secretsPath) {
+                  await files.write(secretsPath, secretLinesText(guestSecrets), { mode: 0o600 });
+                }
+              } else {
+                await provider.files.write(id, sedPath, new TextEncoder().encode(sed), {
+                  mode: 0o600,
+                });
+
+                if (secretsPath) {
+                  await provider.files.write(
+                    id,
+                    secretsPath,
+                    new TextEncoder().encode(secretLinesText(guestSecrets)),
+                    { mode: 0o600 },
+                  );
+                }
+              }
+
+              launching = true;
+
+              if (provider.startProcess && activeFlight) {
+                const flight = activeFlight;
+
+                if (flight.stopRequested) {
+                  stoppedByFlight = true;
+
+                  let preRes: Awaited<ReturnType<typeof exec>>;
+
+                  try {
+                    preRes = await exec(
+                      stopOwnedScript({ dir, launchId, graceMs: 0, signalPid: false }),
+                    );
+                  } catch (preError) {
+                    finishFlight(options.name, flight, undefined);
+                    activeFlight = undefined;
+                    throw new SandboxError(
+                      "Process stop was requested before launch, and finalizing the stopped process record failed. Check process status or call stop() before retrying.",
+                      {
+                        code: "outcome_unknown",
+                        cause: redactor.error(preError, provider.name, id),
+                      },
+                    );
+                  }
+
+                  finishFlight(options.name, flight, undefined);
+                  activeFlight = undefined;
+
+                  if (preRes.timedOut || (preRes.exitCode !== 0 && preRes.exitCode !== 42)) {
+                    throw new SandboxError(
+                      "Process stop was requested before launch, and finalizing the stopped process record could not be confirmed. Check process status or call stop() before retrying.",
+                      { code: "outcome_unknown" },
+                    );
+                  }
+
+                  if (
+                    ownsController() ||
+                    (flight.postStopGen !== undefined &&
+                      activeGeneration.get(options.name) === flight.postStopGen)
+                  ) {
+                    controller?.state("exited");
+                    controller?.ready(false);
+                  }
+
+                  throw new SandboxError("Process start aborted by stop().", { code: "aborted" });
+                }
+
+                let hook: NativeHook;
 
                 try {
-                  finalResult = await exec(
-                    stopOwnedScript({ dir, launchId, graceMs: 0, signalPid: false }),
+                  hook = await provider.startProcess(id, {
+                    command: wrapper,
+                    cwd: "/workspace",
+                    env: { ...env, ...options.env, ...defaults },
+                    onChunk() {},
+                  });
+                } catch (launchError) {
+                  finishFlight(options.name, flight, undefined);
+                  activeFlight = undefined;
+                  throw launchError;
+                }
+
+                launching = false;
+
+                // Record hook.pid once before completing the flight so a stop() after close() always
+                // sees the real PID rather than 0, and never overwrites a replacement launch's PID.
+                if (!flight.stopRequested) {
+                  try {
+                    await files.write(`${dir}/pid`, String(hook.pid));
+                  } catch (error) {
+                    await awaitPendingClosesAfter(launchCloseSeq);
+
+                    if (launchCloseSeq < shared.closedThrough) {
+                      detachedShellHook = true;
+                      finishFlight(options.name, flight, undefined);
+                      activeFlight = undefined;
+                      throw new SandboxError(
+                        "Process start failed while recording PID, and the provider monitor was detached before termination could be confirmed. Check process status or call stop() before retrying.",
+                        {
+                          code: "outcome_unknown",
+                          cause: redactor.error(error, provider.name, id),
+                        },
+                      );
+                    }
+
+                    try {
+                      await hook.stop({ graceMs: 0 });
+                    } catch (stopError) {
+                      // Keep the process record and native stop handle intact when termination cannot be confirmed.
+                      ownedHook = hook;
+                      native.set(options.name, { hook, launchId, closeSeq: launchCloseSeq });
+                      finishFlight(options.name, flight, hook);
+                      activeFlight = undefined;
+                      throw new SandboxError(
+                        "Process start failed while recording PID, and stopping the launched process also failed. Check process status or call stop() before retrying.",
+                        {
+                          code: "outcome_unknown",
+                          cause: redactor.error(stopError, provider.name, id),
+                        },
+                      );
+                    }
+
+                    finishFlight(options.name, flight, undefined);
+                    activeFlight = undefined;
+
+                    if (ownsController()) controller?.state("failed");
+
+                    if (startSignal?.aborted)
+                      throw new SandboxError("Process start aborted.", { code: "aborted" });
+                    throw error;
+                  }
+                } else if (hook.pid > 0) {
+                  await files.write(`${dir}/pid`, String(hook.pid)).catch(() => {});
+                }
+
+                let hookDetached = launchCloseSeq < shared.closedThrough;
+
+                if (hookDetached) {
+                  detachedShellHook = true;
+                  finishFlight(options.name, flight, undefined);
+                } else {
+                  ownedHook = hook;
+                  native.set(options.name, { hook, launchId, closeSeq: launchCloseSeq });
+                  finishFlight(options.name, flight, hook);
+                }
+
+                activeFlight = undefined;
+
+                if (flight.stopRequested) {
+                  stoppedByFlight = true;
+
+                  if (launchCloseSeq < shared.closeSeq) {
+                    await awaitPendingClosesAfter(launchCloseSeq);
+                    hookDetached = launchCloseSeq < shared.closedThrough;
+                  }
+
+                  if (hookDetached) {
+                    detachedShellHook = true;
+                    deleteNativeHook(options.name, hook);
+                  } else {
+                    try {
+                      await stopFlightHook(options.name, flight, hook);
+                    } catch (stopError) {
+                      throw new SandboxError(
+                        "Process stop was requested during launch, and stopping the arrived process failed. Check process status or call stop() before retrying.",
+                        {
+                          code: "outcome_unknown",
+                          cause: redactor.error(stopError, provider.name, id),
+                        },
+                      );
+                    }
+                  }
+
+                  let finalRes: Awaited<ReturnType<typeof exec>>;
+
+                  try {
+                    finalRes = await exec(
+                      stopOwnedScript({
+                        dir,
+                        launchId,
+                        graceMs: hookDetached ? flight.stopGraceMs : 0,
+                        signalPid: hookDetached,
+                        requirePid: hookDetached,
+                      }),
+                    );
+                  } catch (finalError) {
+                    throw new SandboxError(
+                      "Process stop was requested during launch, and finalizing the stopped process record failed. Check process status or call stop() before retrying.",
+                      {
+                        code: "outcome_unknown",
+                        cause: redactor.error(finalError, provider.name, id),
+                      },
+                    );
+                  }
+
+                  if (finalRes.timedOut || (finalRes.exitCode !== 0 && finalRes.exitCode !== 42)) {
+                    throw new SandboxError(
+                      "Process stop was requested during launch, and finalizing the stopped process record could not be confirmed. Check process status or call stop() before retrying.",
+                      { code: "outcome_unknown" },
+                    );
+                  }
+
+                  if (
+                    ownsController() ||
+                    (flight.postStopGen !== undefined &&
+                      activeGeneration.get(options.name) === flight.postStopGen)
+                  ) {
+                    controller?.state("exited");
+                    controller?.ready(false);
+                  }
+
+                  throw new SandboxError("Process start aborted by stop().", { code: "aborted" });
+                }
+
+                const exited = hook.wait().then((result) => {
+                  early = result.exitCode ?? 137;
+
+                  return result;
+                });
+
+                // Only a race signal for start(); the chain below records a failed wait.
+                hookExit = exited.catch(() => {
+                  hookFailed = true;
+                });
+                exitRecorded = exited
+                  .then(async (result) => {
+                    if (!ownsController()) return;
+
+                    const recRes = await exec(
+                      stopOwnedScript({
+                        dir,
+                        launchId,
+                        graceMs: 0,
+                        signalPid: false,
+                        exitCode: result.exitCode ?? 137,
+                        keepRedact: true,
+                      }),
+                    );
+
+                    if (recRes.timedOut || (recRes.exitCode !== 0 && recRes.exitCode !== 42)) {
+                      hookFailed = true;
+
+                      return;
+                    }
+
+                    deleteNativeHook(options.name, hook);
+                  })
+                  .catch(() => {
+                    // Monitor wait() rejection does not prove the process exited; keep the durable
+                    // record and native stop hook intact until stop() confirms termination.
+                    hookFailed = true;
+                  });
+              } else {
+                // Without readiness, wait up to ~100 ms in the guest for a command that exits at once.
+                let wire = "";
+
+                const launchResult = await exec(
+                  detachedLaunchScript({ dir, supervisor: wrapper, waitForExit: !options.ready }),
+                  options.env,
+                  undefined,
+                  (text) => {
+                    wire += text;
+                  },
+                );
+
+                if (launchResult.timedOut || launchResult.exitCode !== 0) {
+                  throw new SandboxError(
+                    "Process launch failed. Could not start the background supervisor.",
+                    { code: "provider" },
+                  );
+                }
+
+                if (/^\d+$/.test(wire.trim())) early = Number(wire.trim());
+              }
+            } catch (error) {
+              if (activeFlight) finishFlight(options.name, activeFlight, undefined);
+
+              if (stoppedByFlight) throw error;
+
+              // The supervisor or native hook may still be running, so keep its records and stop
+              // handle intact: a retry reports it as running and box.process(name).stop() still works.
+              if (
+                (launching || ownedHook || detachedShellHook) &&
+                error instanceof SandboxError &&
+                error.code === "outcome_unknown"
+              )
+                throw error;
+
+              if (ownedHook) deleteNativeHook(options.name, ownedHook);
+
+              if (ownsController()) controller?.state("failed");
+
+              if (ownsController() && (await isStillOwned())) {
+                await provider.files.remove(id, sedPath, { recursive: false }).catch(() => {});
+
+                if (secretsPath) {
+                  await provider.files
+                    .remove(id, secretsPath, { recursive: false })
+                    .catch(() => {});
+                }
+
+                await provider.files
+                  .remove(id, `${dir}/spec.json`, { recursive: false })
+                  .catch(() => {});
+              }
+
+              if (startSignal?.aborted)
+                throw new SandboxError("Process start aborted.", { code: "aborted" });
+              throw error;
+            }
+          }
+
+          let abortCleaned = false;
+
+          const abortOwned = async (): Promise<never> => {
+            if (launched && !abortCleaned) {
+              abortCleaned = true;
+
+              let activeOwnedHook = ownedHook;
+
+              if (activeOwnedHook && launchCloseSeq < shared.closeSeq) {
+                await awaitPendingClosesAfter(launchCloseSeq);
+
+                if (launchCloseSeq < shared.closedThrough) {
+                  deleteNativeHook(options.name, activeOwnedHook);
+                  activeOwnedHook = undefined;
+                }
+              }
+
+              if (activeOwnedHook) {
+                try {
+                  await activeOwnedHook.stop({ graceMs: 1000 });
+                } catch (stopError) {
+                  // Stop could not confirm the provider process terminated; keep the process record intact
+                  // so retries cannot launch a duplicate and callers see outcome_unknown.
+                  throw new SandboxError(
+                    "Process start aborted, but stopping the launched process failed. Check process status or call stop() before retrying.",
+                    {
+                      code: "outcome_unknown",
+                      cause: redactor.error(stopError, provider.name, id),
+                    },
+                  );
+                }
+
+                deleteNativeHook(options.name, activeOwnedHook);
+
+                if (!streams) {
+                  let finalResult: Awaited<ReturnType<typeof exec>>;
+
+                  try {
+                    finalResult = await exec(
+                      stopOwnedScript({ dir, launchId, graceMs: 0, signalPid: false }),
+                    );
+                  } catch (stopError) {
+                    throw new SandboxError(
+                      "Process start aborted, but finalizing the stopped process record failed. Check process status or call stop() before retrying.",
+                      {
+                        code: "outcome_unknown",
+                        cause: redactor.error(stopError, provider.name, id),
+                      },
+                    );
+                  }
+
+                  if (
+                    finalResult.timedOut ||
+                    (finalResult.exitCode !== 0 && finalResult.exitCode !== 42)
+                  ) {
+                    throw new SandboxError(
+                      "Process start aborted, but finalizing the stopped process record could not be confirmed. Check process status or call stop() before retrying.",
+                      { code: "outcome_unknown" },
+                    );
+                  }
+
+                  if (ownsController()) {
+                    controller?.state("exited");
+                    controller?.ready(false);
+                    activeGeneration.set(options.name, nextGen());
+                  }
+                } else {
+                  await withStreamLock(options.name, async () => {
+                    if (await isStillOwned()) {
+                      if (!(await files.exists(`${dir}/exit`)))
+                        await files.write(`${dir}/exit`, "143").catch(() => {});
+                      await provider.files
+                        .remove(id, `${dir}/redact.sed`, { recursive: false })
+                        .catch(() => {});
+                      await provider.files
+                        .remove(id, `${dir}/redact.txt`, { recursive: false })
+                        .catch(() => {});
+                    }
+
+                    // Check in-memory generation synchronously with no await before mutating the handle.
+                    if (ownsController()) {
+                      controller?.state("exited");
+                      controller?.ready(false);
+                      activeGeneration.set(options.name, nextGen());
+                    }
+                  });
+                }
+              } else if (streams) {
+                throw new SandboxError(
+                  `Process start aborted, but no active native monitor is available to stop ${options.name}. Check process status or destroy the sandbox.`,
+                  { code: "outcome_unknown" },
+                );
+              } else {
+                // Atomically verify launchId and stop under the guest record lock so a
+                // replacement started after this launch exited can never be signalled.
+                let stopResult: Awaited<ReturnType<typeof exec>>;
+
+                try {
+                  stopResult = await exec(
+                    stopOwnedScript({
+                      dir,
+                      launchId,
+                      graceMs: 1000,
+                      requirePid: Boolean(provider.startProcess),
+                    }),
                   );
                 } catch (stopError) {
                   throw new SandboxError(
-                    "Process start aborted, but finalizing the stopped process record failed. Check process status or call stop() before retrying.",
+                    "Process start aborted, but stopping the launched process failed. Check process status or call stop() before retrying.",
                     {
                       code: "outcome_unknown",
                       cause: redactor.error(stopError, provider.name, id),
@@ -2307,333 +2373,280 @@ export function makeProcesses(
                 }
 
                 if (
-                  finalResult.timedOut ||
-                  (finalResult.exitCode !== 0 && finalResult.exitCode !== 42)
+                  stopResult.timedOut ||
+                  (stopResult.exitCode !== 0 && stopResult.exitCode !== 42)
                 ) {
                   throw new SandboxError(
-                    "Process start aborted, but finalizing the stopped process record could not be confirmed. Check process status or call stop() before retrying.",
+                    "Process start aborted, but stopping the launched process could not be confirmed. Check process status or call stop() before retrying.",
                     { code: "outcome_unknown" },
                   );
                 }
 
+                // Update the shared handle ONLY if no newer launch has taken ownership in memory.
                 if (ownsController()) {
                   controller?.state("exited");
                   controller?.ready(false);
-                  activeGeneration.set(options.name, nextGen());
                 }
-              } else {
-                await withStreamLock(options.name, async () => {
-                  if (await isStillOwned()) {
-                    if (!(await files.exists(`${dir}/exit`)))
-                      await files.write(`${dir}/exit`, "143").catch(() => {});
-                    await provider.files
-                      .remove(id, `${dir}/redact.sed`, { recursive: false })
-                      .catch(() => {});
-                    await provider.files
-                      .remove(id, `${dir}/redact.txt`, { recursive: false })
-                      .catch(() => {});
-                  }
-
-                  // Check in-memory generation synchronously with no await before mutating the handle.
-                  if (ownsController()) {
-                    controller?.state("exited");
-                    controller?.ready(false);
-                    activeGeneration.set(options.name, nextGen());
-                  }
-                });
-              }
-            } else if (streams) {
-              throw new SandboxError(
-                `Process start aborted, but no active native monitor is available to stop ${options.name}. Check process status or destroy the sandbox.`,
-                { code: "outcome_unknown" },
-              );
-            } else {
-              // Atomically verify launchId and stop under the guest record lock so a
-              // replacement started after this launch exited can never be signalled.
-              let stopResult: Awaited<ReturnType<typeof exec>>;
-
-              try {
-                stopResult = await exec(
-                  stopOwnedScript({
-                    dir,
-                    launchId,
-                    graceMs: 1000,
-                    requirePid: Boolean(provider.startProcess),
-                  }),
-                );
-              } catch (stopError) {
-                throw new SandboxError(
-                  "Process start aborted, but stopping the launched process failed. Check process status or call stop() before retrying.",
-                  { code: "outcome_unknown", cause: redactor.error(stopError, provider.name, id) },
-                );
-              }
-
-              if (
-                stopResult.timedOut ||
-                (stopResult.exitCode !== 0 && stopResult.exitCode !== 42)
-              ) {
-                throw new SandboxError(
-                  "Process start aborted, but stopping the launched process could not be confirmed. Check process status or call stop() before retrying.",
-                  { code: "outcome_unknown" },
-                );
-              }
-
-              // Update the shared handle ONLY if no newer launch has taken ownership in memory.
-              if (ownsController()) {
-                controller?.state("exited");
-                controller?.ready(false);
               }
             }
-          }
 
-          throw new SandboxError("Process start aborted.", { code: "aborted" });
-        };
+            throw new SandboxError("Process start aborted.", { code: "aborted" });
+          };
 
-        const raceStartAbort = async <T>(promise: Promise<T>): Promise<T | "aborted"> => {
-          if (!startSignal) return promise;
+          const raceStartAbort = async <T>(promise: Promise<T>): Promise<T | "aborted"> => {
+            if (!startSignal) return promise;
 
-          if (startSignal.aborted) return "aborted";
+            if (startSignal.aborted) return "aborted";
 
-          let onAbort: (() => void) | undefined;
+            let onAbort: (() => void) | undefined;
 
-          const aborted = new Promise<"aborted">((resolve) => {
-            onAbort = () => resolve("aborted");
-            startSignal.addEventListener("abort", onAbort, { once: true });
-          });
+            const aborted = new Promise<"aborted">((resolve) => {
+              onAbort = () => resolve("aborted");
+              startSignal.addEventListener("abort", onAbort, { once: true });
+            });
+
+            try {
+              return await Promise.race([promise, aborted]);
+            } finally {
+              if (onAbort) startSignal.removeEventListener("abort", onAbort);
+            }
+          };
 
           try {
-            return await Promise.race([promise, aborted]);
-          } finally {
-            if (onAbort) startSignal.removeEventListener("abort", onAbort);
-          }
-        };
-
-        try {
-          if (startSignal?.aborted) return await abortOwned();
-
-          if (!options.ready) {
-            // Native hooks get the same ~100 ms window the shell launcher checks in the guest.
-            if (early === undefined && hookExit)
-              await raceStartAbort(Promise.race([hookExit, delay(100)]));
-
             if (startSignal?.aborted) return await abortOwned();
 
-            if (!ownsController())
-              throw new SandboxError("Process start aborted by stop().", { code: "aborted" });
-            const code = launched ? early : 1;
-            controller?.state(code === undefined ? "running" : code === 0 ? "exited" : "failed");
-            controller?.ready(code === undefined || code === 0);
+            if (!options.ready) {
+              // Native hooks get the same ~100 ms window the shell launcher checks in the guest.
+              if (early === undefined && hookExit)
+                await raceStartAbort(Promise.race([hookExit, delay(100)]));
 
-            return;
-          }
+              if (startSignal?.aborted) return await abortOwned();
 
-          if (launched && ownsController()) controller?.state("running");
-          const end = Date.now() + (options.readyTimeoutMs ?? 60_000);
-          let readyCursor: string | undefined;
-          let readyTail = "";
-          let exited = false;
-          const lastLines = () => readyTail.replace(/\n$/, "").split("\n").slice(-50).join("\n");
+              if (!ownsController())
+                throw new SandboxError("Process start aborted by stop().", { code: "aborted" });
+              const code = launched ? early : 1;
+              controller?.state(code === undefined ? "running" : code === 0 ? "exited" : "failed");
+              controller?.ready(code === undefined || code === 0);
 
-          do {
-            if (startSignal?.aborted) return await abortOwned();
-
-            if (early !== undefined && exitRecorded) {
-              const recOutcome = await raceStartAbort(exitRecorded);
-
-              if (recOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
+              return;
             }
 
-            const pageOutcome = await raceStartAbort(
-              handle.logs({ after: readyCursor, maxBytes: 1_048_576 }),
-            );
+            if (launched && ownsController()) controller?.state("running");
+            const end = Date.now() + (options.readyTimeoutMs ?? 60_000);
+            let readyCursor: string | undefined;
+            let readyTail = "";
+            let exited = false;
+            const lastLines = () => readyTail.replace(/\n$/, "").split("\n").slice(-50).join("\n");
 
-            if (pageOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
-            const page = pageOutcome;
-            readyCursor = page.nextCursor;
-            readyTail = Buffer.from(readyTail + page.text)
-              .subarray(-262_144)
-              .toString();
+            do {
+              if (startSignal?.aborted) return await abortOwned();
 
-            const exitedOutcome = await raceStartAbort(files.exists(`${dir}/exit`));
-
-            if (exitedOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
-            exited = exitedOutcome || early !== undefined;
-
-            if (exited && page.truncated) continue;
-
-            if (exited) {
-              if (exitRecorded) {
+              if (early !== undefined && exitRecorded) {
                 const recOutcome = await raceStartAbort(exitRecorded);
 
                 if (recOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
               }
 
-              // Drain any log bytes flushed by exitRecorded after the earlier page read.
-              let finalPage: { text: string; nextCursor: string; truncated: boolean };
-
-              do {
-                const drainOutcome = await raceStartAbort(
-                  handle.logs({ after: readyCursor, maxBytes: 1_048_576 }),
-                );
-
-                if (drainOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
-                finalPage = drainOutcome;
-                readyCursor = finalPage.nextCursor;
-
-                if (finalPage.text) {
-                  readyTail = Buffer.from(readyTail + finalPage.text)
-                    .subarray(-262_144)
-                    .toString();
-                }
-              } while (finalPage.truncated);
-
-              const infoOutcome = await raceStartAbort(info(options.name));
-
-              if (infoOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
-              controller?.state(infoOutcome.status);
-              throw new SandboxError(
-                `Process exited before readiness. Exit ${infoOutcome.exitCode}. Check the last logs: ${lastLines()}`,
-                { code: "process_exited" },
+              const pageOutcome = await raceStartAbort(
+                handle.logs({ after: readyCursor, maxBytes: 1_048_576 }),
               );
-            }
 
-            if ("log" in options.ready) {
-              options.ready.log.lastIndex = 0;
+              if (pageOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
+              const page = pageOutcome;
+              readyCursor = page.nextCursor;
+              readyTail = Buffer.from(readyTail + page.text)
+                .subarray(-262_144)
+                .toString();
 
-              if (options.ready.log.test(readyTail)) {
-                controller?.ready(true);
+              const exitedOutcome = await raceStartAbort(files.exists(`${dir}/exit`));
 
-                return;
-              }
-            } else if (port) {
-              try {
-                // Placeholder previews are never served, so issuing the URL is the readiness signal.
-                const previewOutcome = await raceStartAbort(
-                  preview(
-                    port,
-                    provider.previewMode === "placeholder"
-                      ? {}
-                      : {
-                          path: "http" in options.ready ? options.ready.http.path : undefined,
-                          waitMs: Math.max(1, Math.min(5000, end - Date.now())),
-                        },
-                  ),
-                );
+              if (exitedOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
+              exited = exitedOutcome || early !== undefined;
 
-                if (previewOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
+              if (exited && page.truncated) continue;
 
-                // Re-check native exit before publishing readiness so an immediate boot crash is
-                // never masked by a placeholder preview or an exit arriving during the port probe.
-                if (
-                  early === undefined &&
-                  !hookFailed &&
-                  hookExit &&
-                  provider.previewMode === "placeholder"
-                ) {
-                  const settleOutcome = await raceStartAbort(Promise.race([hookExit, delay(50)]));
+              if (exited) {
+                if (exitRecorded) {
+                  const recOutcome = await raceStartAbort(exitRecorded);
 
-                  if (settleOutcome === "aborted" || startSignal?.aborted)
-                    return await abortOwned();
+                  if (recOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
                 }
 
-                const lateExitOutcome = await raceStartAbort(files.exists(`${dir}/exit`));
+                // Drain any log bytes flushed by exitRecorded after the earlier page read.
+                let finalPage: { text: string; nextCursor: string; truncated: boolean };
 
-                if (lateExitOutcome === "aborted" || startSignal?.aborted)
-                  return await abortOwned();
-
-                if (hookFailed && early === undefined && !lateExitOutcome) {
-                  throw new SandboxError(
-                    `Process readiness outcome unknown for ${options.name}. The provider monitor failed before readiness was confirmed. Check process status or call stop().`,
-                    { code: "outcome_unknown" },
+                do {
+                  const drainOutcome = await raceStartAbort(
+                    handle.logs({ after: readyCursor, maxBytes: 1_048_576 }),
                   );
-                }
 
-                if (early !== undefined || lateExitOutcome) {
-                  exited = true;
-                  continue;
-                }
+                  if (drainOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
+                  finalPage = drainOutcome;
+                  readyCursor = finalPage.nextCursor;
 
-                const access = previewOutcome;
-                controller?.access(access.url);
-                controller?.ready(true);
+                  if (finalPage.text) {
+                    readyTail = Buffer.from(readyTail + finalPage.text)
+                      .subarray(-262_144)
+                      .toString();
+                  }
+                } while (finalPage.truncated);
 
-                return;
-              } catch (error) {
-                if (startSignal?.aborted) return await abortOwned();
+                const infoOutcome = await raceStartAbort(info(options.name));
 
-                if (!(error instanceof SandboxError) || error.code !== "port_not_ready")
-                  throw error;
+                if (infoOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
+                controller?.state(infoOutcome.status);
+                throw new SandboxError(
+                  `Process exited before readiness. Exit ${infoOutcome.exitCode}. Check the last logs: ${lastLines()}`,
+                  { code: "process_exited" },
+                );
               }
-            }
 
-            if (Date.now() >= end) break;
-            await raceStartAbort(delay(25));
-          } while (exited || Date.now() <= end);
+              if ("log" in options.ready) {
+                options.ready.log.lastIndex = 0;
 
-          if (startSignal?.aborted) return await abortOwned();
+                if (options.ready.log.test(readyTail)) {
+                  controller?.ready(true);
 
-          throw new SandboxError(
-            `Process is still running but readiness timed out. No readiness signal arrived. Inspect logs: ${lastLines()}`,
-            { code: "timeout" },
-          );
-        } catch (error) {
-          if (
-            error instanceof SandboxError &&
-            (error.code === "aborted" || error.code === "outcome_unknown")
-          )
+                  return;
+                }
+              } else if (port) {
+                try {
+                  // Placeholder previews are never served, so issuing the URL is the readiness signal.
+                  const previewOutcome = await raceStartAbort(
+                    preview(
+                      port,
+                      provider.previewMode === "placeholder"
+                        ? {}
+                        : {
+                            path: "http" in options.ready ? options.ready.http.path : undefined,
+                            waitMs: Math.max(1, Math.min(5000, end - Date.now())),
+                          },
+                    ),
+                  );
+
+                  if (previewOutcome === "aborted" || startSignal?.aborted)
+                    return await abortOwned();
+
+                  // Re-check native exit before publishing readiness so an immediate boot crash is
+                  // never masked by a placeholder preview or an exit arriving during the port probe.
+                  if (
+                    early === undefined &&
+                    !hookFailed &&
+                    hookExit &&
+                    provider.previewMode === "placeholder"
+                  ) {
+                    const settleOutcome = await raceStartAbort(Promise.race([hookExit, delay(50)]));
+
+                    if (settleOutcome === "aborted" || startSignal?.aborted)
+                      return await abortOwned();
+                  }
+
+                  const lateExitOutcome = await raceStartAbort(files.exists(`${dir}/exit`));
+
+                  if (lateExitOutcome === "aborted" || startSignal?.aborted)
+                    return await abortOwned();
+
+                  if (hookFailed && early === undefined && !lateExitOutcome) {
+                    throw new SandboxError(
+                      `Process readiness outcome unknown for ${options.name}. The provider monitor failed before readiness was confirmed. Check process status or call stop().`,
+                      { code: "outcome_unknown" },
+                    );
+                  }
+
+                  if (early !== undefined || lateExitOutcome) {
+                    exited = true;
+                    continue;
+                  }
+
+                  const access = previewOutcome;
+                  controller?.access(access.url);
+                  controller?.ready(true);
+
+                  return;
+                } catch (error) {
+                  if (startSignal?.aborted) return await abortOwned();
+
+                  if (!(error instanceof SandboxError) || error.code !== "port_not_ready")
+                    throw error;
+                }
+              }
+
+              if (Date.now() >= end) break;
+              await raceStartAbort(delay(25));
+            } while (exited || Date.now() <= end);
+
+            if (startSignal?.aborted) return await abortOwned();
+
+            throw new SandboxError(
+              `Process is still running but readiness timed out. No readiness signal arrived. Inspect logs: ${lastLines()}`,
+              { code: "timeout" },
+            );
+          } catch (error) {
+            if (
+              error instanceof SandboxError &&
+              (error.code === "aborted" || error.code === "outcome_unknown")
+            )
+              throw error;
+
+            if (startSignal?.aborted) return await abortOwned();
             throw error;
+          }
+        };
 
-          if (startSignal?.aborted) return await abortOwned();
-          throw error;
-        }
-      };
+        await launch(options.signal, launchCloseSeq);
 
-      await launch(options.signal);
+        // Pin the handle returned by start() to its claimed launchId so a delayed stop() never
+        // kills a replacement started under the same name, while box.process(name) stays live.
+        return {
+          name: handle.name,
+          get status() {
+            return handle.status;
+          },
+          get url() {
+            return handle.url;
+          },
+          get ready() {
+            return handle.ready;
+          },
+          logs: (logOptions) => handle.logs(logOptions),
+          lines: (lineOptions) => handle.lines(lineOptions),
+          wait: (waitOptions) => handle.wait(waitOptions),
+          stop: (stopOptions) =>
+            controller
+              ? controller.stopLaunch(stopOptions, pinnedLaunchId)
+              : handle.stop(stopOptions),
+          restart: () =>
+            safe(async () => {
+              if (controller) await controller.stopLaunch({}, pinnedLaunchId);
+              else await handle.stop();
 
-      // Pin the handle returned by start() to its claimed launchId so a delayed stop() never
-      // kills a replacement started under the same name, while box.process(name) stays live.
-      return {
-        name: handle.name,
-        get status() {
-          return handle.status;
-        },
-        get url() {
-          return handle.url;
-        },
-        get ready() {
-          return handle.ready;
-        },
-        logs: (logOptions) => handle.logs(logOptions),
-        lines: (lineOptions) => handle.lines(lineOptions),
-        wait: (waitOptions) => handle.wait(waitOptions),
-        stop: (stopOptions) =>
-          controller
-            ? controller.stopLaunch(stopOptions, pinnedLaunchId)
-            : handle.stop(stopOptions),
-        restart: () =>
-          safe(async () => {
-            if (controller) await controller.stopLaunch({}, pinnedLaunchId);
-            else await handle.stop();
+              if (streams && provider.startProcess) {
+                const release = reserveStreamName(provider, id, options.name);
 
-            if (streams && provider.startProcess) {
-              const release = reserveStreamName(provider, id, options.name);
+                if (!release) invalid(`Process ${options.name} is already running`);
+                const restartCloseSeq = shared.closeSeq;
+                shared.activeStarts++;
 
-              if (!release) invalid(`Process ${options.name} is already running`);
+                try {
+                  if (
+                    (await files.exists(`${dir}/spec.json`)) &&
+                    !(await files.exists(`${dir}/exit`))
+                  )
+                    invalid(`Process ${options.name} is already running`);
 
-              try {
-                if (
-                  (await files.exists(`${dir}/spec.json`)) &&
-                  !(await files.exists(`${dir}/exit`))
-                )
-                  invalid(`Process ${options.name} is already running`);
-
-                await launch();
-              } finally {
-                release();
-              }
-            } else await launch();
-          }),
-      };
+                  await launch(undefined, restartCloseSeq);
+                } finally {
+                  shared.activeStarts = Math.max(0, shared.activeStarts - 1);
+                  pruneProcessStateIfIdle(provider, id, shared);
+                  release();
+                }
+              } else await launch(undefined, shared.closeSeq);
+            }),
+        };
+      } finally {
+        shared.activeStarts = Math.max(0, shared.activeStarts - 1);
+        pruneProcessStateIfIdle(provider, id, shared);
+      }
     });
   }
 
