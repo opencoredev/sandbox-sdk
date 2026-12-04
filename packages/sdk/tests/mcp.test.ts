@@ -3178,4 +3178,53 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     expect(staleHookStops).toBe(0);
     await baseDisposeProv.destroy(dBox1.id);
   });
+
+  test("server.handle bounds concurrency and queue depth across 2025-03-26 batches and direct HTTP calls", async () => {
+    const base = memory();
+    let activeExecs = 0;
+    let maxObservedExecs = 0;
+
+    const slowProvider: Provider = {
+      ...base,
+      exec: async (id, input) => {
+        activeExecs++;
+        maxObservedExecs = Math.max(maxObservedExecs, activeExecs);
+        await new Promise((r) => setTimeout(r, 40));
+
+        try {
+          return await base.exec(id, input);
+        } finally {
+          activeExecs--;
+        }
+      },
+    };
+
+    await using box = await createSandbox(slowProvider);
+    const server = createSandboxMcpServer(box, { maxInFlight: 2, maxQueued: 1 });
+
+    await server.handle({
+      jsonrpc: "2.0",
+      id: 0,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "http-embed", version: "1.0.0" },
+      },
+    });
+
+    const batch = Array.from({ length: 5 }, (_, idx) => ({
+      jsonrpc: "2.0",
+      id: idx + 1,
+      method: "tools/call",
+      params: { name: "run", arguments: { command: `echo ${idx + 1}` } },
+    }));
+
+    const replies = expectObjectArray(await server.handle(batch));
+    expect(replies).toHaveLength(5);
+    expect(maxObservedExecs).toBeLessThanOrEqual(2);
+    expect(replies.slice(0, 3).every((entry) => "result" in entry)).toBe(true);
+    expect(replies[3]).toMatchObject({ id: 4, error: { code: -32000 } });
+    expect(replies[4]).toMatchObject({ id: 5, error: { code: -32000 } });
+  });
 });

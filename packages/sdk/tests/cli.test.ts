@@ -1441,6 +1441,8 @@ describe("sandbox-sdk CLI", () => {
       exec: async (_id, opts) => {
         opts.onChunk({ stream: "stdout", text: `${prefix16k} Authorization: Bearer ` });
         opts.onChunk({ stream: "stdout", text: "carry-split-secret-999\n" });
+        opts.onChunk({ stream: "stdout", text: "token=Bearer " });
+        opts.onChunk({ stream: "stdout", text: "kv-bearer-secret-888\n" });
         opts.onChunk({ stream: "stdout", text: 'password="line1-secret\n' });
         opts.onChunk({ stream: "stdout", text: 'line2-secret"\n' });
         opts.onChunk({ stream: "stdout", text: `Bearer ${hugeToken} ok\n` });

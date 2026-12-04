@@ -40,6 +40,10 @@ export interface SandboxMcpOptions extends SandboxToolsOptions {
   readonly version?: string;
   /** Guidance sent to MCP clients during `initialize`. */
   readonly instructions?: string;
+  /** Maximum concurrent requests in flight on `server.handle` (counted per request, including batch members). Default: 16. */
+  readonly maxInFlight?: number;
+  /** Maximum queued requests on `server.handle` before answering with `-32000` Server busy. Default: 256. */
+  readonly maxQueued?: number;
 }
 
 export interface McpRequestContext {
@@ -371,6 +375,80 @@ export function createSandboxMcpServer(
     }
   }
 
+  const rawMaxInFlight = options.maxInFlight ?? 16;
+  const rawMaxQueued = options.maxQueued ?? 256;
+
+  if (!Number.isSafeInteger(rawMaxInFlight) || rawMaxInFlight < 1)
+    invalid("maxInFlight must be a positive integer");
+
+  if (!Number.isSafeInteger(rawMaxQueued) || rawMaxQueued < 0)
+    invalid("maxQueued must be a non-negative integer");
+
+  const maxInFlight = rawMaxInFlight;
+  const maxQueued = rawMaxQueued;
+  let inFlightCount = 0;
+
+  interface HandleWaiter {
+    wake: () => void;
+  }
+
+  const waitQueue: HandleWaiter[] = [];
+
+  const releaseSlot = () => {
+    const next = waitQueue.shift();
+
+    if (next) next.wake();
+    else inFlightCount = Math.max(0, inFlightCount - 1);
+  };
+
+  const runBounded = async (
+    entry: JsonValue,
+    context: McpRequestContext,
+  ): Promise<JsonObject | undefined> => {
+    if (!expectsReply(entry)) return undefined;
+
+    if (inFlightCount >= maxInFlight) {
+      if (waitQueue.length >= maxQueued) {
+        const id = isJsonObject(entry) && isRequestId(entry.id) ? entry.id : null;
+
+        return jsonRpcError(id, jsonRpcErrorCodes.serverBusy, "Server busy");
+      }
+
+      if (context.signal?.aborted) return undefined;
+
+      const acquired = await new Promise<boolean>((resolve) => {
+        const signal = context.signal;
+
+        const onAbort = () => {
+          const idx = waitQueue.indexOf(waiter);
+
+          if (idx >= 0) waitQueue.splice(idx, 1);
+          resolve(false);
+        };
+
+        const waiter: HandleWaiter = {
+          wake() {
+            signal?.removeEventListener("abort", onAbort);
+            resolve(true);
+          },
+        };
+
+        waitQueue.push(waiter);
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+
+      if (!acquired) return undefined;
+    } else {
+      inFlightCount++;
+    }
+
+    try {
+      return await handleSingle(entry, context);
+    } finally {
+      releaseSlot();
+    }
+  };
+
   const server: SandboxMcpServer = {
     async handle(message, context = {}) {
       if (Array.isArray(message)) {
@@ -386,13 +464,13 @@ export function createSandboxMcpServer(
           return jsonRpcError(null, jsonRpcErrorCodes.invalidRequest, "Empty JSON-RPC batch");
 
         const responses = (
-          await Promise.all(message.map((entry) => handleSingle(entry, context)))
+          await Promise.all(message.map((entry) => runBounded(entry, context)))
         ).filter((entry): entry is JsonObject => entry !== undefined);
 
         return responses.length > 0 ? responses : undefined;
       }
 
-      return handleSingle(message, context);
+      return runBounded(message, context);
     },
   };
 
@@ -662,7 +740,7 @@ export async function serveMcpStdio(
       if (item.controller.signal.aborted || signal?.aborted) return undefined;
 
       const response =
-        item.singleOnly && singleHandler
+        singleHandler && (item.singleOnly || !Array.isArray(item.message))
           ? await singleHandler(item.message, { signal: item.controller.signal })
           : await server.handle(item.message, { signal: item.controller.signal });
 
