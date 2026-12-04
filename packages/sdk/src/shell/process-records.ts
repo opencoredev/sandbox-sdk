@@ -40,7 +40,7 @@ function lockLines(lock: string): string[] {
     `lock_me=$$`,
     `read -r lock_me _ 2>/dev/null < /proc/self/stat`,
     `lock_idle=0`,
-    `until mkdir ${lock} 2>/dev/null && : > ${lock}/"$lock_me" 2>/dev/null && { lock_only=1; for lock_entry in ${lock}/*; do [ "$lock_entry" = ${lock}/"$lock_me" ] || lock_only=0; done; [ "$lock_only" = 1 ] || { rm -f ${lock}/"$lock_me" 2>/dev/null; false; }; }`,
+    `until mkdir ${lock} 2>/dev/null && : > ${lock}/"$lock_me"`,
     // A glob, not ls, so the wait loop forks nothing but sleep.
     `do lock_owner=`,
     `for lock_entry in ${lock}/*`,
@@ -69,120 +69,6 @@ function lockLines(lock: string): string[] {
 /** Release a lock taken by {@link lockLines} in the same shell. */
 function unlockCommand(lock: string): string {
   return `rm ${lock}/"$lock_me" 2>/dev/null && rmdir ${lock}`;
-}
-
-function launchIdPattern(launchId: string): string {
-  const escaped = launchId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
-  return quote(`(^|[^\\\\])"launchId"[[:space:]]*:[[:space:]]*"${escaped}"`);
-}
-
-/** Atomically stop a shell-launched process under the guest record lock. When `launchId` is
- * given, exits with 42 if spec.json no longer carries that launch so a delayed stop can never
- * signal or write an exit file into a replacement launch. */
-export function stopOwnedScript(input: {
-  dir: string;
-  launchId?: string;
-  graceMs: number;
-  signalPid?: boolean;
-  onlyIfExited?: boolean;
-  requirePid?: boolean;
-  pid?: number;
-  exitCode?: number;
-  keepRedact?: boolean;
-}): string {
-  const file = records(input.dir);
-  const sed = quote(`${input.dir}/redact.sed`);
-  const txt = quote(`${input.dir}/redact.txt`);
-  const steps = Math.max(1, Math.ceil(input.graceMs / 50));
-  const code = quote(String(input.exitCode ?? 143));
-
-  const lines = [
-    `[ -f ${file.spec} ] || exit 0`,
-    ...lockLines(file.lock),
-    `trap ${quote(unlockCommand(file.lock))} EXIT`,
-    `[ -f ${file.spec} ] || exit 0`,
-  ];
-
-  if (input.launchId !== undefined) {
-    lines.push(
-      `[ -r ${file.spec} ] || exit 1`,
-      `spec_norm=$(tr '\\n\\r\\t' '   ' < ${file.spec}) || exit 1`,
-      `printf '%s\\n' "$spec_norm" | grep -Eq ${launchIdPattern(input.launchId)}; r=$?; [ "$r" -eq 0 ] || { [ "$r" -eq 1 ] && exit 42 || exit 1; }`,
-    );
-  } else {
-    // Legacy record without launchId: refuse to touch any replacement record that carries one.
-    lines.push(
-      `[ -r ${file.spec} ] || exit 1`,
-      `spec_norm=$(tr '\\n\\r\\t' '   ' < ${file.spec}) || exit 1`,
-      `printf '%s\\n' "$spec_norm" | grep -Eq ${quote('(^|[^\\\\])"launchId"[[:space:]]*:')}; r=$?; [ "$r" -eq 1 ] || { [ "$r" -eq 0 ] && exit 42 || exit 1; }`,
-    );
-  }
-
-  if (input.onlyIfExited) {
-    // 43 distinguishes "same launch is still running" from 42 ("launchId was replaced").
-    lines.push(`[ -f ${file.exit} ] || exit 43`);
-  }
-
-  const cleanRedact = input.keepRedact ? "" : `rm -f ${sed} ${txt}; `;
-
-  lines.push(`if [ -f ${file.exit} ]; then ${cleanRedact}exit 0; fi`);
-
-  if (input.signalPid !== false) {
-    const missingPidAction = input.requirePid ? "else exit 1; " : "";
-
-    const fallbackPid =
-      input.pid !== undefined && Number.isSafeInteger(input.pid) && input.pid > 0
-        ? `if [ -z "$p" ] || ! [ "$p" -gt 0 ] 2>/dev/null; then p=${input.pid}; printf '%s' "$p" > ${file.pid} 2>/dev/null || true; fi; `
-        : "";
-
-    lines.push(
-      `p=$(cat ${file.pid} 2>/dev/null || echo 0)`,
-      `${fallbackPid}if [ -n "$p" ] && [ "$p" -gt 0 ] 2>/dev/null; then command -v kill >/dev/null 2>&1 || exit 127; kill -TERM -"$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null || true; i=0; while (kill -0 -"$p" 2>/dev/null || kill -0 "$p" 2>/dev/null) && [ "$i" -lt ${steps} ]; do sleep .05; i=$((i+1)); done; kill -KILL -"$p" 2>/dev/null || kill -KILL "$p" 2>/dev/null || true; (kill -0 -"$p" 2>/dev/null || kill -0 "$p" 2>/dev/null) && exit 1 || true; ${missingPidAction}fi`,
-    );
-  }
-
-  lines.push(`([ -f ${file.exit} ] || printf '%s' ${code} > ${file.exit}) || exit 1`);
-
-  if (!input.keepRedact) {
-    lines.push(`rm -f ${sed} ${txt}`);
-  }
-
-  return lines.join("; ");
-}
-
-/** Atomically record a shell-launched process PID under the guest record lock only while
- * spec.json still carries `launchId` and no exit file has been recorded yet. */
-export function writeOwnedPidScript(input: { dir: string; launchId: string; pid: number }): string {
-  const file = records(input.dir);
-
-  return [
-    `[ -f ${file.spec} ] || exit 42`,
-    ...lockLines(file.lock),
-    `trap ${quote(unlockCommand(file.lock))} EXIT`,
-    `[ -f ${file.spec} ] || exit 42`,
-    `[ -r ${file.spec} ] || exit 1`,
-    `spec_norm=$(tr '\\n\\r\\t' '   ' < ${file.spec}) || exit 1`,
-    `printf '%s\\n' "$spec_norm" | grep -Eq ${launchIdPattern(input.launchId)}; r=$?; [ "$r" -eq 0 ] || { [ "$r" -eq 1 ] && exit 42 || exit 1; }`,
-    `[ -f ${file.exit} ] && exit 0`,
-    `printf '%s' ${quote(String(input.pid))} > ${file.pid} || exit 1`,
-  ].join("; ");
-}
-
-/** Atomically print spec.json, a NUL, and `exited` or `running` under the guest record lock.
- * Exits 42 when spec.json is missing; exits 1 on read/lock failure. JSON validation runs in TS. */
-export function checkOwnedStateScript(input: { dir: string }): string {
-  const file = records(input.dir);
-
-  return [
-    `[ -f ${file.spec} ] || exit 42`,
-    ...lockLines(file.lock),
-    `trap ${quote(unlockCommand(file.lock))} EXIT`,
-    `[ -f ${file.spec} ] || exit 42`,
-    `cat ${file.spec} || exit 1`,
-    `printf '\\000'`,
-    `if [ -f ${file.exit} ]; then printf 'exited'; else printf 'running'; fi`,
-  ].join("; ");
 }
 
 /** Print spec.json, a NUL, a `base start size status` header line, then a base64 log window.

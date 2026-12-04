@@ -78,10 +78,6 @@ export function redactToolText(box: SandboxBase<unknown>, text: string) {
   return redactorOf(box).text(stripVtSequences(text));
 }
 
-export function redactHandleText(box: SandboxBase<unknown>, text: string) {
-  return redactorOf(box).text(text);
-}
-
 /** ANSI sequences and secrets can both cross transport boundaries. Normalize before redacting. */
 export function toolOutputFilter(box: SandboxBase<unknown>, emit: (chunk: OutputChunk) => void) {
   const states: Record<OutputChunk["stream"], VtState> = { stdout: "plain", stderr: "plain" };
@@ -99,9 +95,6 @@ export function toolOutputFilter(box: SandboxBase<unknown>, emit: (chunk: Output
     flush() {
       filter.flush();
       interleaved.flush();
-    },
-    get truncated() {
-      return filter.truncated || interleaved.truncated;
     },
   };
 }
