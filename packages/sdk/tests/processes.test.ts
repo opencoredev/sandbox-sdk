@@ -2913,6 +2913,12 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
     staleReadHitResolve = resolve;
   });
 
+  let staleExitDoneResolve!: () => void;
+
+  const staleExitDone = new Promise<void>((resolve) => {
+    staleExitDoneResolve = resolve;
+  });
+
   let releaseTornSpecRead!: () => void;
 
   const tornSpecGate = new Promise<void>((resolve) => {
@@ -2944,6 +2950,7 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
   });
 
   let blockStaleSpecRead = false;
+  let watchStaleExitRead = false;
   let blockTornSpecBeforeRead = false;
   let watchTornExitRead = false;
   let failPidBOnce = true;
@@ -2963,7 +2970,10 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
 
         const result = await baseProvider.files.read(id, path);
 
-        if (watchTornExitRead && path.endsWith("/fallback-race/exit")) {
+        if (watchStaleExitRead && path.endsWith("/fallback-race/exit")) {
+          watchStaleExitRead = false;
+          staleExitDoneResolve();
+        } else if (watchTornExitRead && path.endsWith("/fallback-race/exit")) {
           watchTornExitRead = false;
           tornExitDoneResolve();
         }
@@ -3033,8 +3043,9 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
   const frBoxReader = await connectSandbox(fallbackRaceProvider, frBoxA.id);
   await frBoxReader.files.write("/tmp/.sandbox-sdk/procs/fallback-race/exit", "0");
   blockStaleSpecRead = true;
+  watchStaleExitRead = true;
   const staleProcessesPromise = frBoxReader.processes();
-  await staleReadHit;
+  await Promise.all([staleReadHit, staleExitDone]);
 
   blockTornSpecBeforeRead = true;
   watchTornExitRead = true;
@@ -3065,5 +3076,138 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
   await frReattached.process("fallback-race").stop({ graceMs: 0 });
   expect((await frReattached.files.read("/tmp/.sandbox-sdk/procs/fallback-race/pid")).trim()).toBe(
     "999972",
+  );
+
+  // A call stalled before recordSetupScript reaches the guest must allocate its generation
+  // after setup succeeds, so it still caches its own fallback PID after an intervening launch exits.
+  let releaseStalledSetup!: () => void;
+
+  const stalledSetupGate = new Promise<void>((resolve) => {
+    releaseStalledSetup = resolve;
+  });
+
+  let stalledSetupHitResolve!: () => void;
+
+  const stalledSetupHit = new Promise<void>((resolve) => {
+    stalledSetupHitResolve = resolve;
+  });
+
+  let releaseSetupOrderStartA!: () => void;
+
+  const setupOrderStartAGate = new Promise<void>((resolve) => {
+    releaseSetupOrderStartA = resolve;
+  });
+
+  let setupOrderStartAHitResolve!: () => void;
+
+  const setupOrderStartAHit = new Promise<void>((resolve) => {
+    setupOrderStartAHitResolve = resolve;
+  });
+
+  let releaseSetupOrderStartB!: () => void;
+
+  const setupOrderStartBGate = new Promise<void>((resolve) => {
+    releaseSetupOrderStartB = resolve;
+  });
+
+  let setupOrderStartBHitResolve!: () => void;
+
+  const setupOrderStartBHit = new Promise<void>((resolve) => {
+    setupOrderStartBHitResolve = resolve;
+  });
+
+  let setupOrderStarts = 0;
+  let blockFirstSetup = true;
+  let failSetupPidBOnce = true;
+  let failSetupPidAOnce = true;
+
+  const setupOrderProvider = {
+    ...baseProvider,
+    close: async () => {},
+    exec: async (id: string, input: Parameters<typeof baseProvider.exec>[1]) => {
+      if (
+        blockFirstSetup &&
+        input.command.includes("/setup-order/spec.json") &&
+        input.command.includes("base64 -d")
+      ) {
+        blockFirstSetup = false;
+        stalledSetupHitResolve();
+        await stalledSetupGate;
+      }
+
+      if (
+        failSetupPidBOnce &&
+        input.command.includes("/setup-order/pid") &&
+        input.command.includes("999961")
+      ) {
+        failSetupPidBOnce = false;
+        throw new SandboxError("B pid write failed", { code: "unavailable" });
+      }
+
+      if (
+        failSetupPidAOnce &&
+        input.command.includes("/setup-order/pid") &&
+        input.command.includes("999962")
+      ) {
+        failSetupPidAOnce = false;
+        throw new SandboxError("A pid write failed", { code: "unavailable" });
+      }
+
+      return baseProvider.exec(id, input);
+    },
+    startProcess: async () => {
+      setupOrderStarts++;
+
+      if (setupOrderStarts === 1) {
+        setupOrderStartBHitResolve();
+        await setupOrderStartBGate;
+
+        return {
+          pid: 999_961,
+          wait: () => new Promise<{ exitCode: number | null; signal: string | null }>(() => {}),
+          stop: async () => {},
+        };
+      }
+
+      setupOrderStartAHitResolve();
+      await setupOrderStartAGate;
+
+      return {
+        pid: 999_962,
+        wait: () => new Promise<{ exitCode: number | null; signal: string | null }>(() => {}),
+        stop: async () => {},
+      };
+    },
+  };
+
+  const soBoxA = await createSandbox(setupOrderProvider);
+  const soStartA = soBoxA.start("sleep 60", { name: "setup-order" });
+  await stalledSetupHit;
+
+  // Launch B overtakes A, detaches, fails PID write (caches 999961), and exits on guest.
+  const soBoxB = await connectSandbox(setupOrderProvider, soBoxA.id);
+  const soStartB = soBoxB.start("sleep 60", { name: "setup-order" });
+  await setupOrderStartBHit;
+  await soBoxB.close();
+  await soBoxA.close();
+  const soStartBCheck = expect(soStartB).rejects.toMatchObject({ code: "outcome_unknown" });
+  releaseSetupOrderStartB();
+  await soStartBCheck;
+
+  const soBoxExit = await connectSandbox(setupOrderProvider, soBoxA.id);
+  await soBoxExit.files.write("/tmp/.sandbox-sdk/procs/setup-order/exit", "0");
+  await soBoxExit.close();
+
+  // Now A resumes setup, takes ownership, detaches, fails PID write -> must cache A's 999962.
+  const soStartACheck = expect(soStartA).rejects.toMatchObject({ code: "outcome_unknown" });
+  releaseStalledSetup();
+  await setupOrderStartAHit;
+  releaseSetupOrderStartA();
+  await soStartACheck;
+
+  await using soReattached = await connectSandbox(setupOrderProvider, soBoxA.id);
+  await soReattached.process("setup-order").stop({ graceMs: 0 });
+  expect((await soReattached.files.read("/tmp/.sandbox-sdk/procs/setup-order/pid")).trim()).toBe(
+    "999962",
   );
 });

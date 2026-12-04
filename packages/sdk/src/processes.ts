@@ -1606,9 +1606,9 @@ export function makeProcesses(
           launchCloseSeq: number,
         ) => {
           const priorGen = activeGeneration.get(options.name);
-          const gen = nextGen();
+          let gen = 0;
           const launchId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-          const ownsController = () => activeGeneration.get(options.name) === gen;
+          const ownsController = () => gen > 0 && activeGeneration.get(options.name) === gen;
 
           const canUpdatePreClaim = () =>
             ownsController() ||
@@ -1670,6 +1670,7 @@ export function makeProcesses(
           let streamFlight: InFlightLaunch | undefined;
 
           if (streams && provider.startProcess) {
+            gen = nextGen();
             activeGeneration.set(options.name, gen);
             pinnedLaunchId = launchId;
             controller?.state("starting");
@@ -1741,6 +1742,7 @@ export function makeProcesses(
             // The working directory is missing. Its cd error is already the process log.
             if (result.exitCode === recordExit.badCwd) {
               launched = false;
+              gen = nextGen();
               clearKnownPidBefore(options.name, gen);
               activeGeneration.set(options.name, gen);
               pinnedLaunchId = launchId;
@@ -1757,6 +1759,7 @@ export function makeProcesses(
                 { code: "provider" },
               );
             } else {
+              gen = nextGen();
               clearKnownPidBefore(options.name, gen);
               activeGeneration.set(options.name, gen);
               pinnedLaunchId = launchId;
