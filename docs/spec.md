@@ -155,7 +155,7 @@ const diff = await box.files.changes({ since: "start" });      // { added, modif
 ```
 
 - Relative paths resolve against `/workspace`.
-- `append`, `copy`, `move`, and `chmod` reject stable symlinks and overlapping directory trees, use `dir_fd` + `O_NOFOLLOW` on POSIX guests when available (falling back to serialized per-handle read-modify-write for `append` and rollback-guarded tree copy/remove on RPC-only providers), and map partial post-mutation cleanup failures to `outcome_unknown`.
+- `append`, `copy`, `move`, and `chmod` reject symlinks and overlapping directory trees, use atomic guest helpers on POSIX guests (serialized per-handle read-modify-write for `append` on RPC-only providers), and map failures after a guest helper started to `outcome_unknown`.
 - `watch` uses the adapter's native file events when it has the `files.watch` primitive (E2B's envd WatchDir) and polls `list` otherwise. A native watch that reports `unsupported` falls back to polling; any other failure goes to `onError` and the watch restarts after a second.
 - `edit` fails with `edit_not_found` or `edit_not_unique`, including the line numbers of the matches.
 - `changes` compares against `box.files.mark()` for a named checkpoint, or against a snapshot taken at create time when the sandbox was created with `trackChanges: true` (off by default, so creating a sandbox costs no extra round trips). It works on any provider by using git internally on a hidden index.
