@@ -2028,16 +2028,25 @@ export function makeProcesses(
 
                 launching = false;
 
-                // Record hook.pid once before completing the flight so a stop() after close() always
-                // sees the real PID rather than 0, and never overwrites a replacement launch's PID.
-                if (!flight.stopRequested) {
-                  try {
-                    await files.write(`${dir}/pid`, String(hook.pid));
-                  } catch (error) {
-                    await awaitPendingClosesAfter(launchCloseSeq);
+                if (flight.stopRequested && launchCloseSeq < shared.closeSeq) {
+                  await awaitPendingClosesAfter(launchCloseSeq);
+                }
 
-                    if (launchCloseSeq < shared.closedThrough) {
-                      detachedShellHook = true;
+                const hookDetached = launchCloseSeq < shared.closedThrough;
+
+                if (hookDetached) {
+                  detachedShellHook = true;
+
+                  if (flight.stopRequested) {
+                    if (hook.pid > 0) {
+                      await files.write(`${dir}/pid`, String(hook.pid)).catch(() => {});
+                    }
+
+                    finishFlight(options.name, flight, undefined);
+                  } else {
+                    try {
+                      await files.write(`${dir}/pid`, String(hook.pid));
+                    } catch (error) {
                       finishFlight(options.name, flight, undefined);
                       activeFlight = undefined;
                       throw new SandboxError(
@@ -2049,42 +2058,11 @@ export function makeProcesses(
                       );
                     }
 
-                    try {
-                      await hook.stop({ graceMs: 0 });
-                    } catch (stopError) {
-                      // Keep the process record and native stop handle intact when termination cannot be confirmed.
-                      ownedHook = hook;
-                      native.set(options.name, { hook, launchId, closeSeq: launchCloseSeq });
-                      finishFlight(options.name, flight, hook);
-                      activeFlight = undefined;
-                      throw new SandboxError(
-                        "Process start failed while recording PID, and stopping the launched process also failed. Check process status or call stop() before retrying.",
-                        {
-                          code: "outcome_unknown",
-                          cause: redactor.error(stopError, provider.name, id),
-                        },
-                      );
-                    }
-
                     finishFlight(options.name, flight, undefined);
-                    activeFlight = undefined;
-
-                    if (ownsController()) controller?.state("failed");
-
-                    if (startSignal?.aborted)
-                      throw new SandboxError("Process start aborted.", { code: "aborted" });
-                    throw error;
                   }
-                } else if (hook.pid > 0) {
-                  await files.write(`${dir}/pid`, String(hook.pid)).catch(() => {});
-                }
-
-                let hookDetached = launchCloseSeq < shared.closedThrough;
-
-                if (hookDetached) {
-                  detachedShellHook = true;
-                  finishFlight(options.name, flight, undefined);
                 } else {
+                  // Live hook: publish native entry and complete the flight immediately so a stalled
+                  // PID write never blocks stop() from invoking the live hook.
                   ownedHook = hook;
                   native.set(options.name, { hook, launchId, closeSeq: launchCloseSeq });
                   finishFlight(options.name, flight, hook);
@@ -2095,15 +2073,7 @@ export function makeProcesses(
                 if (flight.stopRequested) {
                   stoppedByFlight = true;
 
-                  if (launchCloseSeq < shared.closeSeq) {
-                    await awaitPendingClosesAfter(launchCloseSeq);
-                    hookDetached = launchCloseSeq < shared.closedThrough;
-                  }
-
-                  if (hookDetached) {
-                    detachedShellHook = true;
-                    deleteNativeHook(options.name, hook);
-                  } else {
+                  if (!hookDetached) {
                     try {
                       await stopFlightHook(options.name, flight, hook);
                     } catch (stopError) {
@@ -2156,6 +2126,49 @@ export function makeProcesses(
                   }
 
                   throw new SandboxError("Process start aborted by stop().", { code: "aborted" });
+                }
+
+                if (!hookDetached && ownsController()) {
+                  try {
+                    await files.write(`${dir}/pid`, String(hook.pid));
+                  } catch (error) {
+                    if (!ownsController()) throw error;
+
+                    await awaitPendingClosesAfter(launchCloseSeq);
+
+                    if (launchCloseSeq < shared.closedThrough) {
+                      detachedShellHook = true;
+                      deleteNativeHook(options.name, hook);
+                      throw new SandboxError(
+                        "Process start failed while recording PID, and the provider monitor was detached before termination could be confirmed. Check process status or call stop() before retrying.",
+                        {
+                          code: "outcome_unknown",
+                          cause: redactor.error(error, provider.name, id),
+                        },
+                      );
+                    }
+
+                    try {
+                      await hook.stop({ graceMs: 0 });
+                    } catch (stopError) {
+                      // Keep the process record and native stop handle intact when termination cannot be confirmed.
+                      throw new SandboxError(
+                        "Process start failed while recording PID, and stopping the launched process also failed. Check process status or call stop() before retrying.",
+                        {
+                          code: "outcome_unknown",
+                          cause: redactor.error(stopError, provider.name, id),
+                        },
+                      );
+                    }
+
+                    deleteNativeHook(options.name, hook);
+
+                    if (ownsController()) controller?.state("failed");
+
+                    if (startSignal?.aborted)
+                      throw new SandboxError("Process start aborted.", { code: "aborted" });
+                    throw error;
+                  }
                 }
 
                 const exited = hook.wait().then((result) => {

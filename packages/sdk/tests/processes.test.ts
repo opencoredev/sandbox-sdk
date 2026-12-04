@@ -2334,29 +2334,40 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
   await spStop;
   expect(singlePidWrites).toBe(1);
 
-  // restart() must balance activeStarts so a concurrent launch's live hook survives close+reconnect.
-  let releasePeerStart!: () => void;
+  // restart() must balance activeStarts so a concurrent launch paused in initial spec lookup
+  // keeps its live hook across close+reconnect.
+  let releasePeerStat!: () => void;
 
-  const peerStartGate = new Promise<void>((resolve) => {
-    releasePeerStart = resolve;
+  const peerStatGate = new Promise<void>((resolve) => {
+    releasePeerStat = resolve;
   });
 
-  let peerStartEntered!: () => void;
+  let peerStatEntered!: () => void;
 
-  const peerStartHit = new Promise<void>((resolve) => {
-    peerStartEntered = resolve;
+  const peerStatHit = new Promise<void>((resolve) => {
+    peerStatEntered = resolve;
   });
 
+  let blockPeerStat = true;
   let peerStopped = false;
   let restartCalls = 0;
 
   const restartBalanceProvider = {
     ...baseMem,
+    files: {
+      ...baseMem.files,
+      stat: async (id: string, path: string) => {
+        if (blockPeerStat && path.endsWith("/rb-peer/spec.json")) {
+          blockPeerStat = false;
+          peerStatEntered();
+          await peerStatGate;
+        }
+
+        return baseMem.files.stat(id, path);
+      },
+    },
     startProcess: async (_id: string, input: { command: string }) => {
       if (input.command === "peer-cmd") {
-        peerStartEntered();
-        await peerStartGate;
-
         return {
           pid: 999_990,
           wait: () => new Promise<{ exitCode: number | null; signal: string | null }>(() => {}),
@@ -2379,14 +2390,63 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
   const rbBox = await createSandbox(restartBalanceProvider);
   const rbMain = await rbBox.start("main-cmd", { name: "rb-main" });
   const rbPeer = rbBox.start("peer-cmd", { name: "rb-peer" });
-  await peerStartHit;
+  await peerStatHit;
   await rbMain.restart();
   await rbMain.stop({ graceMs: 0 });
   await rbBox.close();
-  releasePeerStart();
+  releasePeerStat();
   await rbPeer;
 
   await using rbReattached = await connectSandbox(restartBalanceProvider, rbBox.id);
   await rbReattached.process("rb-peer").stop({ graceMs: 0 });
   expect(peerStopped).toBe(true);
+
+  // A stalled PID write on a live shell startProcess hook must not block stop() from invoking
+  // the live hook immediately.
+  let releaseStalledPid!: () => void;
+
+  const stalledPidGate = new Promise<void>((resolve) => {
+    releaseStalledPid = resolve;
+  });
+
+  let stalledPidHitResolve!: () => void;
+
+  const stalledPidHit = new Promise<void>((resolve) => {
+    stalledPidHitResolve = resolve;
+  });
+
+  let stalledLiveStopped = false;
+  let blockStalledPid = true;
+
+  const stalledPidProvider = {
+    ...baseProvider,
+    files: {
+      ...baseProvider.files,
+      write: async (id: string, path: string, data: Uint8Array, options?: { mode?: number }) => {
+        if (blockStalledPid && path.endsWith("/stalled-pid-live/pid")) {
+          blockStalledPid = false;
+          stalledPidHitResolve();
+          await stalledPidGate;
+        }
+
+        return baseProvider.files.write(id, path, data, options);
+      },
+    },
+    startProcess: async () => ({
+      pid: 999_989,
+      wait: () => new Promise<{ exitCode: number | null; signal: string | null }>(() => {}),
+      stop: async () => {
+        stalledLiveStopped = true;
+      },
+    }),
+  };
+
+  await using stBox = await createSandbox(stalledPidProvider);
+  const stStart = stBox.start("sleep 60", { name: "stalled-pid-live" });
+  await stalledPidHit;
+  await stBox.process("stalled-pid-live").stop({ graceMs: 0 });
+  expect(stalledLiveStopped).toBe(true);
+  const stStartCheck = expect(stStart).rejects.toMatchObject({ code: "aborted" });
+  releaseStalledPid();
+  await stStartCheck;
 });
