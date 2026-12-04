@@ -472,7 +472,6 @@ export function makeProcesses(
     let status: ProcessInfo["status"] = "starting";
     let url: string | undefined;
     let ready = false;
-    let launch: (() => Promise<void>) | undefined;
 
     async function readEvents(options: { after?: string; maxBytes?: number } = {}) {
       const position = parseLineCursor(options.after).offset;
@@ -615,11 +614,9 @@ export function makeProcesses(
 
         const targetLaunchId =
           pinnedLaunchId ??
-          (streams
-            ? (inFlightLaunches.get(name)?.launchId ??
-              native.get(name)?.launchId ??
-              (await readRecordLaunchId()))
-            : undefined);
+          inFlightLaunches.get(name)?.launchId ??
+          native.get(name)?.launchId ??
+          (await readRecordLaunchId());
 
         const targetGen = activeGeneration.get(name);
 
@@ -710,26 +707,9 @@ export function makeProcesses(
 
         if (isReplaced()) return;
 
-        status = current.status;
-
-        if (!stoppedHook && current.exitCode !== null && !native.get(name)) {
-          if (!streams && targetLaunchId !== undefined) {
-            if ((await readRecordLaunchId()) !== targetLaunchId) return;
-          }
-
-          await provider.files
-            .remove(id, `${dir}/redact.sed`, { recursive: false })
-            .catch(() => {});
-          await provider.files
-            .remove(id, `${dir}/redact.txt`, { recursive: false })
-            .catch(() => {});
-          ready = false;
-
-          return;
-        }
-
-        // Shell-backed providers hold the guest record lock across the launchId check, signal,
-        // termination confirmation, and exit write so concurrent restarts can never be clobbered.
+        // Shell-backed providers without a native hook always run under the guest record lock
+        // (including when already exited) so redaction cleanup, signalling, and exit writes can
+        // never race with a concurrent replacement.
         if (!stoppedHook && !streams && !native.get(name) && !inFlightLaunches.has(name)) {
           const graceMs = options.graceMs ?? 1000;
 
@@ -750,9 +730,31 @@ export function makeProcesses(
             );
 
           if (activeGeneration.get(name) === targetGen) {
-            status = "exited";
+            status = current.exitCode !== null ? current.status : "exited";
             ready = false;
           }
+
+          return;
+        }
+
+        if (!stoppedHook && current.exitCode !== null && !native.get(name)) {
+          await withStreamLock(name, async () => {
+            const liveLaunchId = await readRecordLaunchId();
+
+            if (targetLaunchId !== undefined && liveLaunchId !== targetLaunchId) return;
+
+            await provider.files
+              .remove(id, `${dir}/redact.sed`, { recursive: false })
+              .catch(() => {});
+            await provider.files
+              .remove(id, `${dir}/redact.txt`, { recursive: false })
+              .catch(() => {});
+
+            if (activeGeneration.get(name) === targetGen) {
+              status = current.status;
+              ready = false;
+            }
+          });
 
           return;
         }
@@ -921,25 +923,9 @@ export function makeProcesses(
       restart: () =>
         safe(async () => {
           await handle.stop();
-
-          if (!launch) {
-            const current = await info(name);
-            const record = parseRestartRecord(await files.read(`${dir}/restart.json`), name);
-            await start(record.command ?? current.command, record.options);
-          } else if (streams && provider.startProcess) {
-            const release = reserveStreamName(provider, id, name);
-
-            if (!release) invalid(`Process ${name} is already running`);
-
-            try {
-              if ((await files.exists(`${dir}/spec.json`)) && !(await files.exists(`${dir}/exit`)))
-                invalid(`Process ${name} is already running`);
-
-              await launch();
-            } finally {
-              release();
-            }
-          } else await launch();
+          const current = await info(name);
+          const record = parseRestartRecord(await files.read(`${dir}/restart.json`), name);
+          await start(record.command ?? current.command, record.options);
         }),
       wait: (options = {}) => {
         const timeoutMs = options.timeoutMs ?? defaultWaitTimeoutMs;
@@ -1059,9 +1045,6 @@ export function makeProcesses(
       ready(value) {
         ready = value;
       },
-      launch(value) {
-        launch = value;
-      },
       stopLaunch(options, pinnedLaunchId) {
         return stopFor(options, pinnedLaunchId);
       },
@@ -1076,7 +1059,6 @@ export function makeProcesses(
       state(status: ProcessInfo["status"]): void;
       access(url: string): void;
       ready(value: boolean): void;
-      launch(fn: () => Promise<void>): void;
       stopLaunch(options: { graceMs?: number } | undefined, pinnedLaunchId?: string): Promise<void>;
     }
   >();
@@ -1295,7 +1277,7 @@ export function makeProcesses(
           }
         }
 
-        controller?.launch(() => launch(undefined));
+        // Launch runs directly via start()'s pinned handle or from restart.json via process(name).
 
         if (startSignal?.aborted) {
           if (streamFlight) {

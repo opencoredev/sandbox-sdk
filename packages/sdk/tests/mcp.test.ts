@@ -2817,6 +2817,13 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     const afterNameStop = (await shBox2.processes()).find((entry) => entry.name === "sh-svc");
     expect(afterNameStop?.status).not.toBe("running");
     expect(afterNameStop?.exitCode).toBe(143);
+
+    // Name-based restart() reads live restart.json rather than a stale command from memory.
+    const sh3 = await shBox2.start("echo fresh-cmd", { name: "sh-svc" });
+    await sh3.wait({ timeoutMs: 5000 });
+    await shBox1.process("sh-svc").restart();
+    const afterNameRestart = (await shBox2.processes()).find((entry) => entry.name === "sh-svc");
+    expect(afterNameRestart?.command).toBe("echo fresh-cmd");
     void sh2;
 
     // Partial batch admission: admit the members that fit and mark only overflow as Server busy.
