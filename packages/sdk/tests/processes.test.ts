@@ -1879,4 +1879,102 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
   await using fReattached = await connectSandbox(flightCloseProvider, fBox.id);
   await fReattached.process("inflight-close").stop({ graceMs: 0 });
   expect(flightStaleStops).toBe(0);
+
+  // Shell launch resolving AFTER the last close() completes must not falsely reject with
+  // "aborted by stop()" and must not install a detached hook for a subsequent reattach.
+  let releaseAfterStart!: () => void;
+
+  const afterStartGate = new Promise<void>((resolve) => {
+    releaseAfterStart = resolve;
+  });
+
+  let afterEntered!: () => void;
+
+  const afterStarted = new Promise<void>((resolve) => {
+    afterEntered = resolve;
+  });
+
+  let afterDetached = false;
+  let afterStaleStops = 0;
+
+  const afterCloseProvider = {
+    ...baseProvider,
+    close: async () => {
+      afterDetached = true;
+    },
+    startProcess: async () => {
+      afterEntered();
+      await afterStartGate;
+
+      return {
+        pid: 999_996,
+        wait: () => new Promise<{ exitCode: number | null; signal: string | null }>(() => {}),
+        stop: async () => {
+          afterStaleStops++;
+
+          if (afterDetached) await new Promise(() => {});
+        },
+      };
+    },
+  };
+
+  const aBox = await createSandbox(afterCloseProvider);
+  const aPendingStart = aBox.start("sleep 60", { name: "after-close-resolve" });
+  await afterStarted;
+  await aBox.close();
+  releaseAfterStart();
+  await aPendingStart;
+
+  await using aReattached = await connectSandbox(afterCloseProvider, aBox.id);
+  await aReattached.process("after-close-resolve").stop({ graceMs: 0 });
+  expect(afterStaleStops).toBe(0);
+
+  // Stream launch resolving after last close() also skips installing a detached hook.
+  let releaseStreamStart!: () => void;
+
+  const streamStartGate = new Promise<void>((resolve) => {
+    releaseStreamStart = resolve;
+  });
+
+  let streamEntered!: () => void;
+
+  const streamStarted = new Promise<void>((resolve) => {
+    streamEntered = resolve;
+  });
+
+  let streamDetached = false;
+  let streamStaleStops = 0;
+  const baseMem = memory();
+
+  const streamCloseProvider = {
+    ...baseMem,
+    close: async () => {
+      streamDetached = true;
+    },
+    startProcess: async () => {
+      streamEntered();
+      await streamStartGate;
+
+      return {
+        pid: 999_995,
+        wait: () => new Promise<{ exitCode: number | null; signal: string | null }>(() => {}),
+        stop: async () => {
+          streamStaleStops++;
+
+          if (streamDetached) await new Promise(() => {});
+        },
+      };
+    },
+  };
+
+  const sBox = await createSandbox(streamCloseProvider);
+  const sPendingStart = sBox.start("sleep 60", { name: "stream-after-close" });
+  await streamStarted;
+  await sBox.close();
+  releaseStreamStart();
+  await sPendingStart;
+
+  await using sReattached = await connectSandbox(streamCloseProvider, sBox.id);
+  await sReattached.process("stream-after-close").stop({ graceMs: 0 });
+  expect(streamStaleStops).toBe(0);
 });

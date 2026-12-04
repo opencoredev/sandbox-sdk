@@ -157,6 +157,7 @@ function reserveStreamName(
 interface NativeEntry {
   hook: NativeProcess;
   launchId: string;
+  closeSeq: number;
 }
 
 interface SharedProcessState {
@@ -166,6 +167,9 @@ interface SharedProcessState {
   nextGeneration: number;
   inFlightLaunches: Map<string, InFlightLaunch>;
   openHandles: number;
+  activeStarts: number;
+  closeSeq: number;
+  closedThrough: number;
 }
 
 interface InFlightLaunch {
@@ -177,12 +181,6 @@ interface InFlightLaunch {
   resolveHook: (hook: NativeProcess | undefined) => void;
   stopPromise?: Promise<void>;
   postStopGen?: number;
-  detachedByClose?: boolean;
-}
-
-interface NativeHookSnapshot {
-  hooks: Map<string, NativeProcess>;
-  flights: Map<string, InFlightLaunch>;
 }
 
 const sharedProcessStates = new WeakMap<Provider, Map<string, SharedProcessState>>();
@@ -205,6 +203,9 @@ function processStateFor(provider: Provider, sandboxId: string): SharedProcessSt
       nextGeneration: 0,
       inFlightLaunches: new Map(),
       openHandles: 0,
+      activeStarts: 0,
+      closeSeq: 0,
+      closedThrough: 0,
     };
     bySandbox.set(sandboxId, state);
   }
@@ -240,6 +241,7 @@ function clearProcessState(
 function pruneProcessStateIfIdle(provider: Provider, sandboxId: string, state: SharedProcessState) {
   if (
     state.openHandles > 0 ||
+    state.activeStarts > 0 ||
     state.native.size > 0 ||
     state.inFlightLaunches.size > 0 ||
     state.streamOpQueues.size > 0
@@ -275,18 +277,9 @@ export function makeProcesses(
     }
   };
 
-  const snapshotNativeHooks = (): NativeHookSnapshot => {
-    const hooks = new Map<string, NativeHook>();
+  const beginProviderClose = (): number => ++shared.closeSeq;
 
-    for (const [name, entry] of native) hooks.set(name, entry.hook);
-    const flights = new Map<string, InFlightLaunch>();
-
-    for (const [name, flight] of inFlightLaunches) flights.set(name, flight);
-
-    return { hooks, flights };
-  };
-
-  const dispose = (force: boolean, detached?: NativeHookSnapshot) => {
+  const dispose = (force: boolean, closeMark?: number) => {
     handles.clear();
 
     if (!disposed) {
@@ -297,15 +290,11 @@ export function makeProcesses(
     if (force) {
       clearProcessState(provider, id, shared, true);
     } else {
-      if (detached) {
-        for (const [name, hook] of detached.hooks) {
-          if (native.get(name)?.hook === hook) native.delete(name);
-        }
+      if (closeMark !== undefined) {
+        shared.closedThrough = Math.max(shared.closedThrough, closeMark);
 
-        for (const [name, flight] of detached.flights) {
-          flight.detachedByClose = true;
-
-          if (native.get(name)?.launchId === flight.launchId) native.delete(name);
+        for (const [name, entry] of native) {
+          if (entry.closeSeq < shared.closedThrough) native.delete(name);
         }
       }
 
@@ -1345,6 +1334,18 @@ export function makeProcesses(
       let pinnedLaunchId: string | undefined;
 
       const launch = async (startSignal?: AbortSignal) => {
+        shared.activeStarts++;
+        const launchCloseSeq = shared.closeSeq;
+
+        try {
+          await launchInner(startSignal, launchCloseSeq);
+        } finally {
+          shared.activeStarts = Math.max(0, shared.activeStarts - 1);
+          pruneProcessStateIfIdle(provider, id, shared);
+        }
+      };
+
+      const launchInner = async (startSignal: AbortSignal | undefined, launchCloseSeq: number) => {
         const priorGen = activeGeneration.get(options.name);
         const gen = nextGen();
         const launchId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
@@ -1652,18 +1653,24 @@ export function makeProcesses(
             throw error;
           }
 
-          ownedHook = hook;
-          native.set(options.name, { hook, launchId });
-          finishFlight(options.name, flight, hook);
+          if (launchCloseSeq < shared.closedThrough) {
+            finishFlight(options.name, flight, undefined);
+          } else {
+            ownedHook = hook;
+            native.set(options.name, { hook, launchId, closeSeq: launchCloseSeq });
+            finishFlight(options.name, flight, hook);
+          }
 
           if (flight.stopRequested) {
-            try {
-              await stopFlightHook(options.name, flight, hook);
-            } catch (stopError) {
-              throw new SandboxError(
-                "Process stop was requested during launch, and stopping the arrived process failed. Check process status or call stop() before retrying.",
-                { code: "outcome_unknown", cause: redactor.error(stopError, provider.name, id) },
-              );
+            if (launchCloseSeq >= shared.closedThrough) {
+              try {
+                await stopFlightHook(options.name, flight, hook);
+              } catch (stopError) {
+                throw new SandboxError(
+                  "Process stop was requested during launch, and stopping the arrived process failed. Check process status or call stop() before retrying.",
+                  { code: "outcome_unknown", cause: redactor.error(stopError, provider.name, id) },
+                );
+              }
             }
 
             await withStreamLock(options.name, async () => {
@@ -1819,12 +1826,13 @@ export function makeProcesses(
               }
 
               launching = false;
+              const hookDetached = launchCloseSeq < shared.closedThrough;
 
-              if (flight.detachedByClose) {
+              if (hookDetached) {
                 finishFlight(options.name, flight, undefined);
               } else {
                 ownedHook = hook;
-                native.set(options.name, { hook, launchId });
+                native.set(options.name, { hook, launchId, closeSeq: launchCloseSeq });
                 finishFlight(options.name, flight, hook);
               }
 
@@ -1833,23 +1841,25 @@ export function makeProcesses(
               if (flight.stopRequested) {
                 stoppedByFlight = true;
 
-                try {
-                  await stopFlightHook(options.name, flight, hook);
-                } catch (stopError) {
-                  throw new SandboxError(
-                    "Process stop was requested during launch, and stopping the arrived process failed. Check process status or call stop() before retrying.",
-                    {
-                      code: "outcome_unknown",
-                      cause: redactor.error(stopError, provider.name, id),
-                    },
-                  );
+                if (!hookDetached) {
+                  try {
+                    await stopFlightHook(options.name, flight, hook);
+                  } catch (stopError) {
+                    throw new SandboxError(
+                      "Process stop was requested during launch, and stopping the arrived process failed. Check process status or call stop() before retrying.",
+                      {
+                        code: "outcome_unknown",
+                        cause: redactor.error(stopError, provider.name, id),
+                      },
+                    );
+                  }
                 }
 
                 let finalRes: Awaited<ReturnType<typeof exec>>;
 
                 try {
                   finalRes = await exec(
-                    stopOwnedScript({ dir, launchId, graceMs: 0, signalPid: false }),
+                    stopOwnedScript({ dir, launchId, graceMs: 0, signalPid: hookDetached }),
                   );
                 } catch (finalError) {
                   throw new SandboxError(
@@ -2362,7 +2372,7 @@ export function makeProcesses(
     start,
     process,
     dispose,
-    snapshotNativeHooks,
+    beginProviderClose,
     preview: (port: number, options?: { path?: string; waitMs?: number }) =>
       safe(() => preview(port, options)),
     processes: () =>

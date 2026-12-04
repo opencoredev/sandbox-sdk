@@ -1201,5 +1201,15 @@ describe("files.append, files.copy, files.move, files.chmod", () => {
       { path: "/workspace/b64.txt", line: 3, text: "p23=[REDACTED]" },
       { path: "/workspace/b64.txt", line: 4, text: "u23=[REDACTED]" },
     ]);
+
+    // Whitespace-padded secrets with many URL/JSON/base64 forms still retain hex forms for the trimmed secret.
+    const richSecret = `  ${"password???~~~'\"/ +(!)".repeat(4)}\n`;
+    const trimmedHex = Buffer.from(richSecret.trim(), "utf8").toString("hex");
+
+    await using richBox = await createSandbox(memory(), { secrets: { RICH: richSecret } });
+    await richBox.files.write("rich.txt", `hex=${trimmedHex}\n`);
+    expect(await richBox.files.search("hex=")).toEqual([
+      { path: "/workspace/rich.txt", line: 1, text: "hex=[REDACTED]" },
+    ]);
   });
 });

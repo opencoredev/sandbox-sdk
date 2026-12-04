@@ -239,7 +239,7 @@ export interface RedactedText {
 const minDerivedSecretLength = 8;
 
 /** Cap derived variants per secret so adversarial or huge secret sets stay bounded. */
-const maxDerivedPerSecret = 48;
+const maxDerivedPerSecret = 64;
 
 /** Wrap a string at fixed column widths using `\n` and `\r\n`, matching `base64` / MIME output. */
 function wrapLines(text: string, width: number): string[] {

@@ -839,10 +839,10 @@ export async function makeHandle<N>(
         // Adapters key local resources by sandbox ID, so another open handle still needs them.
         const last = release();
 
-        // Snapshot native hooks before provider.close() detaches them so a concurrent reattach
-        // during close still drops the detached pre-close hooks while keeping newly created ones.
-        const hooksBeforeClose =
-          last && provider.close ? processes.snapshotNativeHooks() : undefined;
+        // Advance the close epoch before provider.close() detaches provider-local monitors so any
+        // pre-close hooks or in-flight launches are invalidated once close commits, while launches
+        // started by a concurrent reattach keep a newer epoch and remain live.
+        const closeMark = last && provider.close ? processes.beginProviderClose() : undefined;
 
         try {
           if (last) await provider.close?.(info.id);
@@ -853,7 +853,7 @@ export async function makeHandle<N>(
         }
 
         files[Symbol.dispose]();
-        processes.dispose(false, hooksBeforeClose);
+        processes.dispose(false, closeMark);
         closed = true;
       })().finally(() => {
         closing = undefined;
