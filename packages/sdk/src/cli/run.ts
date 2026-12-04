@@ -1514,21 +1514,34 @@ interface CollectedJsonOutput {
 }
 
 type OutputQueueItem =
-  | { kind: "ready"; text: string; cap?: BufferCap }
+  | { kind: "ready"; buf: Buffer }
+  | { kind: "skipped"; bytes: number }
   | { kind: "slot"; stream: "stdout" | "stderr"; held: string; resolved?: string };
 
-function commonSuffixAfterMarkers(emitted: string, rawChunk: string): number {
-  if (!emitted || !rawChunk) return 0;
+type OutputSlotItem = Extract<OutputQueueItem, { kind: "slot" }>;
 
-  const redactedIdx = emitted.lastIndexOf("[REDACTED]");
-  const urlIdx = emitted.lastIndexOf("[URL REDACTED]");
+const JSON_COMBINED_MAX_BYTES = JSON_OUTPUT_MAX_BYTES * 2;
+const JSON_QUEUE_COMPACT_THRESHOLD = JSON_COMBINED_MAX_BYTES + 65_536;
 
-  const afterMarker = Math.max(
-    redactedIdx >= 0 ? redactedIdx + "[REDACTED]".length : 0,
-    urlIdx >= 0 ? urlIdx + "[URL REDACTED]".length : 0,
-  );
+function splitResolvedPrefix(emitted: string, rawChunk: string): number {
+  if (!emitted) return 0;
 
-  const maxSuffix = Math.min(emitted.length - afterMarker, rawChunk.length);
+  const redactedIdx = emitted.indexOf("[REDACTED]");
+  const urlIdx = emitted.indexOf("[URL REDACTED]");
+
+  let firstEnd = -1;
+
+  if (redactedIdx >= 0) firstEnd = redactedIdx + "[REDACTED]".length;
+
+  if (urlIdx >= 0) {
+    const urlEnd = urlIdx + "[URL REDACTED]".length;
+
+    if (firstEnd < 0 || urlEnd < firstEnd) firstEnd = urlEnd;
+  }
+
+  if (firstEnd >= 0) return firstEnd;
+
+  const maxSuffix = Math.min(emitted.length, rawChunk.length);
   let suffixLen = 0;
 
   while (
@@ -1539,7 +1552,7 @@ function commonSuffixAfterMarkers(emitted: string, rawChunk: string): number {
     suffixLen++;
   }
 
-  return suffixLen;
+  return emitted.length - suffixLen;
 }
 
 function attachJsonCollector(
@@ -1549,11 +1562,121 @@ function attachJsonCollector(
 ) {
   const stdout = new BufferCap(JSON_OUTPUT_MAX_BYTES);
   const stderr = new BufferCap(JSON_OUTPUT_MAX_BYTES);
-  const output = new BufferCap(JSON_OUTPUT_MAX_BYTES * 2);
+  const output = new BufferCap(JSON_COMBINED_MAX_BYTES);
   const stdoutScrubber = createLineScrubber(scrub);
   const stderrScrubber = createLineScrubber(scrub);
   const outputQueue: OutputQueueItem[] = [];
-  let deferredTruncated = false;
+
+  const openSlotsByStream: Record<"stdout" | "stderr", OutputSlotItem[]> = {
+    stdout: [],
+    stderr: [],
+  };
+
+  let queuedReadyBytes = 0;
+
+  const compactDeferredQueue = () => {
+    for (let i = 0; i < outputQueue.length; i++) {
+      const item = outputQueue[i];
+
+      if (item && item.kind === "slot" && item.resolved !== undefined) {
+        const buf = Buffer.from(item.resolved, "utf8");
+        queuedReadyBytes += buf.length;
+        outputQueue[i] = { kind: "ready", buf };
+      }
+    }
+
+    if (queuedReadyBytes <= JSON_COMBINED_MAX_BYTES) {
+      // Still coalesce adjacent ready items so repeated resolved slots cannot grow outputQueue unboundedly.
+      let writeIdx = 0;
+
+      for (let i = 0; i < outputQueue.length; i++) {
+        const item = outputQueue[i];
+
+        if (!item) continue;
+
+        const prev = writeIdx > 0 ? outputQueue[writeIdx - 1] : undefined;
+
+        if (item.kind === "ready" && prev && prev.kind === "ready") {
+          prev.buf = Buffer.concat([prev.buf, item.buf]);
+        } else {
+          outputQueue[writeIdx++] = item;
+        }
+      }
+
+      outputQueue.length = writeIdx;
+
+      return;
+    }
+
+    const headKeep = JSON_OUTPUT_MAX_BYTES;
+    const tailSkipTarget = queuedReadyBytes - JSON_OUTPUT_MAX_BYTES;
+    let seenReady = 0;
+    const nextQueue: OutputQueueItem[] = [];
+    let nextReadyBytes = 0;
+
+    const pushSkipped = (bytes: number) => {
+      if (bytes <= 0) return;
+      const prev = nextQueue[nextQueue.length - 1];
+
+      if (prev && prev.kind === "skipped") prev.bytes += bytes;
+      else nextQueue.push({ kind: "skipped", bytes });
+    };
+
+    const pushReadyCopy = (slice: Buffer) => {
+      if (slice.length === 0) return;
+      const copy = Buffer.from(slice);
+      nextQueue.push({ kind: "ready", buf: copy });
+      nextReadyBytes += copy.length;
+    };
+
+    for (const item of outputQueue) {
+      if (item.kind === "slot") {
+        nextQueue.push(item);
+        continue;
+      }
+
+      if (item.kind === "skipped") {
+        pushSkipped(item.bytes);
+        continue;
+      }
+
+      const len = item.buf.length;
+      const start = seenReady;
+      const end = start + len;
+      seenReady = end;
+
+      let keepHeadEnd = Math.max(0, Math.min(len, headKeep - start));
+      let keepTailStart = Math.max(keepHeadEnd, Math.min(len, tailSkipTarget - start));
+
+      // Keep slices on UTF-8 code-point boundaries so Buffer -> string conversion is lossless.
+      while (keepHeadEnd < len && ((item.buf[keepHeadEnd] ?? 0) & 0xc0) === 0x80) keepHeadEnd++;
+
+      if (keepTailStart < keepHeadEnd) keepTailStart = keepHeadEnd;
+
+      while (keepTailStart > keepHeadEnd && ((item.buf[keepTailStart] ?? 0) & 0xc0) === 0x80)
+        keepTailStart--;
+
+      if (keepHeadEnd > 0) pushReadyCopy(item.buf.subarray(0, keepHeadEnd));
+
+      if (keepTailStart > keepHeadEnd) pushSkipped(keepTailStart - keepHeadEnd);
+
+      if (keepTailStart < len) pushReadyCopy(item.buf.subarray(keepTailStart));
+    }
+
+    outputQueue.length = 0;
+
+    for (const item of nextQueue) {
+      const prev = outputQueue[outputQueue.length - 1];
+
+      if (item.kind === "ready" && prev && prev.kind === "ready") {
+        prev.buf = Buffer.concat([prev.buf, item.buf]);
+      } else {
+        outputQueue.push(item);
+      }
+    }
+
+    queuedReadyBytes = nextReadyBytes;
+  };
 
   const appendReady = (text: string) => {
     if (!text) return;
@@ -1564,51 +1687,51 @@ function attachJsonCollector(
       return;
     }
 
-    const last = outputQueue[outputQueue.length - 1];
+    const buf = Buffer.from(text, "utf8");
+    queuedReadyBytes += buf.length;
+    outputQueue.push({ kind: "ready", buf });
 
-    if (last && last.kind === "ready") {
-      if (last.cap) {
-        last.cap.add(text);
-      } else if (Buffer.byteLength(last.text) + Buffer.byteLength(text) > 65_536) {
-        const cap = new BufferCap(JSON_OUTPUT_MAX_BYTES * 2);
-        cap.add(last.text);
-        cap.add(text);
-        last.text = "";
-        last.cap = cap;
-      } else {
-        last.text += text;
-      }
+    if (queuedReadyBytes > JSON_QUEUE_COMPACT_THRESHOLD || outputQueue.length > 512)
+      compactDeferredQueue();
+  };
 
-      return;
-    }
+  const pushSlot = (stream: "stdout" | "stderr", held: string) => {
+    const slot: OutputSlotItem = { kind: "slot", stream, held };
+    outputQueue.push(slot);
+    openSlotsByStream[stream].push(slot);
 
-    outputQueue.push({ kind: "ready", text });
+    if (outputQueue.length > 512) compactDeferredQueue();
   };
 
   const drainQueue = () => {
-    while (outputQueue.length > 0) {
-      const head = outputQueue[0];
+    let headIdx = 0;
+
+    while (headIdx < outputQueue.length) {
+      const head = outputQueue[headIdx];
 
       if (!head) break;
 
       if (head.kind === "ready") {
-        outputQueue.shift();
+        queuedReadyBytes -= head.buf.length;
 
-        if (head.cap) {
-          if (head.cap.truncated) deferredTruncated = true;
-          output.add(head.cap.text());
-        } else if (head.text) {
-          output.add(head.text);
-        }
+        if (head.buf.length > 0) output.add(head.buf.toString("utf8"));
+        headIdx++;
+        continue;
+      }
 
+      if (head.kind === "skipped") {
+        output.total += head.bytes;
+        headIdx++;
         continue;
       }
 
       if (head.resolved === undefined) break;
-      outputQueue.shift();
 
       if (head.resolved) output.add(head.resolved);
+      headIdx++;
     }
+
+    if (headIdx > 0) outputQueue.splice(0, headIdx);
   };
 
   const recordCombined = (
@@ -1617,14 +1740,7 @@ function attachJsonCollector(
     emitted: string,
     newPending: string,
   ) => {
-    const openSlots: Extract<OutputQueueItem, { kind: "slot" }>[] = [];
-
-    for (const item of outputQueue) {
-      if (item.kind === "slot" && item.stream === stream && item.resolved === undefined) {
-        openSlots.push(item);
-      }
-    }
-
+    const openSlots = openSlotsByStream[stream];
     let rest = emitted;
 
     while (openSlots.length > 0 && rest.length > 0) {
@@ -1638,10 +1754,10 @@ function attachJsonCollector(
 
     if (newPending.length === 0) {
       if (openSlots.length > 0) {
-        const suffixLen = commonSuffixAfterMarkers(rest, rawChunk);
+        const splitAt = splitResolvedPrefix(rest, rawChunk);
         const first = openSlots[0];
 
-        if (first) first.resolved = rest.slice(0, rest.length - suffixLen);
+        if (first) first.resolved = rest.slice(0, splitAt);
 
         for (let i = 1; i < openSlots.length; i++) {
           const extra = openSlots[i];
@@ -1649,7 +1765,8 @@ function attachJsonCollector(
           if (extra) extra.resolved = "";
         }
 
-        rest = rest.slice(rest.length - suffixLen);
+        openSlots.length = 0;
+        rest = rest.slice(splitAt);
       }
 
       appendReady(rest);
@@ -1665,10 +1782,10 @@ function attachJsonCollector(
             ? rawChunk.slice(0, rawChunk.length - newPending.length)
             : rawChunk;
 
-        const suffixLen = commonSuffixAfterMarkers(rest, rawPrefix);
+        const splitAt = splitResolvedPrefix(rest, rawPrefix);
         const first = openSlots[0];
 
-        if (first) first.resolved = rest.slice(0, rest.length - suffixLen);
+        if (first) first.resolved = rest.slice(0, splitAt);
 
         for (let i = 1; i < openSlots.length; i++) {
           const extra = openSlots[i];
@@ -1676,15 +1793,16 @@ function attachJsonCollector(
           if (extra) extra.resolved = "";
         }
 
-        appendReady(rest.slice(rest.length - suffixLen));
-        outputQueue.push({ kind: "slot", stream, held: newPending });
+        openSlots.length = 0;
+        appendReady(rest.slice(splitAt));
+        pushSlot(stream, newPending);
       } else {
         let existingLen = 0;
 
         for (const slot of openSlots) existingLen += slot.held.length;
 
         if (newPending.length > existingLen) {
-          outputQueue.push({ kind: "slot", stream, held: newPending.slice(existingLen) });
+          pushSlot(stream, newPending.slice(existingLen));
         }
       }
 
@@ -1694,7 +1812,7 @@ function attachJsonCollector(
     }
 
     appendReady(rest);
-    outputQueue.push({ kind: "slot", stream, held: newPending });
+    pushSlot(stream, newPending);
     drainQueue();
   };
 
@@ -1738,7 +1856,6 @@ function attachJsonCollector(
           stdout.truncated ||
           stderr.truncated ||
           output.truncated ||
-          deferredTruncated ||
           vtFilter.truncated ||
           runRedactorTruncated(handle),
       };

@@ -1889,6 +1889,57 @@ describe("sandbox-sdk CLI", () => {
     expect(parsedSplitOrder.result.stdout).toBe("token=[REDACTED] ok\n");
     expect(parsedSplitOrder.result.output).toBe("token=[REDACTED]ERR  ok\n");
 
+    // Second redaction in the closing stdout chunk must stay after interleaved stderr.
+    const secondRedactProvider: Provider = {
+      ...base,
+      exec: async (_id, opts) => {
+        opts.onChunk({ stream: "stdout", text: 'token="abc' });
+        opts.onChunk({ stream: "stderr", text: "ERR " });
+        opts.onChunk({ stream: "stdout", text: 'def" OK token="two" end\n' });
+
+        return { exitCode: 0, timedOut: false };
+      },
+    };
+
+    const secondRedactIo = makeIo({ providers: { memory: () => secondRedactProvider } });
+    expect(
+      await runCli(["run", "--provider", "memory", "--json", "second-redact"], secondRedactIo.io),
+    ).toBe(0);
+
+    const parsedSecondRedact = z
+      .object({ result: z.object({ stdout: z.string(), output: z.string() }) })
+      .parse(JSON.parse(secondRedactIo.getStdout()));
+
+    expect(parsedSecondRedact.result.stdout).toBe("token=[REDACTED] OK token=[REDACTED] end\n");
+    expect(parsedSecondRedact.result.output).toBe("token=[REDACTED]ERR  OK token=[REDACTED] end\n");
+
+    // Deferred queue overflow behind a held stdout prefix preserves exact bytes-cut accounting
+    // and stays bounded across alternating stderr slots and >2 MiB of stderr output.
+    const deferredOverflowProvider: Provider = {
+      ...base,
+      exec: async (_id, opts) => {
+        opts.onChunk({ stream: "stdout", text: "token" });
+        opts.onChunk({ stream: "stderr", text: "Z".repeat(1_100_000) });
+        opts.onChunk({ stream: "stderr", text: "Q".repeat(1_100_000) });
+
+        return { exitCode: 0, timedOut: false };
+      },
+    };
+
+    const deferredOverflowIo = makeIo({ providers: { memory: () => deferredOverflowProvider } });
+    expect(
+      await runCli(["run", "--provider", "memory", "--json", "defer-cut"], deferredOverflowIo.io),
+    ).toBe(0);
+
+    const parsedDeferredOverflow = z
+      .object({ result: z.object({ output: z.string(), truncated: z.boolean() }) })
+      .parse(JSON.parse(deferredOverflowIo.getStdout()));
+
+    expect(parsedDeferredOverflow.result.truncated).toBe(true);
+    expect(parsedDeferredOverflow.result.output.startsWith("tokenZZZ")).toBe(true);
+    expect(parsedDeferredOverflow.result.output).toContain("[102853 bytes cut]");
+    expect(parsedDeferredOverflow.result.output.endsWith("QQQ")).toBe(true);
+
     // Truncated BufferCap head preserves a leading UTF-8 BOM and reports the exact cut count.
     const bomProvider: Provider = {
       ...base,
