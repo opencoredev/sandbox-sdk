@@ -2801,4 +2801,76 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
     code: "provider",
   });
   expect(grepErrStopped).toBe(true);
+
+  // A stop returning { exitCode: 0, timedOut: true } must keep the remembered fallback PID so
+  // the retry stop() succeeds instead of failing with guest PID 0.
+  let failPidForTimeoutRetry = true;
+  let returnZeroTimedOutOnce = true;
+  let releaseZeroToFlight!: () => void;
+
+  const zeroToFlightGate = new Promise<void>((resolve) => {
+    releaseZeroToFlight = resolve;
+  });
+
+  let zeroToFlightHitResolve!: () => void;
+
+  const zeroToFlightHit = new Promise<void>((resolve) => {
+    zeroToFlightHitResolve = resolve;
+  });
+
+  const zeroTimedOutProvider = {
+    ...baseProvider,
+    close: async () => {},
+    exec: async (id: string, input: Parameters<typeof baseProvider.exec>[1]) => {
+      if (
+        failPidForTimeoutRetry &&
+        input.command.includes("/zero-timedout-stop/pid") &&
+        input.command.includes("999982")
+      ) {
+        failPidForTimeoutRetry = false;
+        throw new SandboxError("transient pid write failure", { code: "unavailable" });
+      }
+
+      if (
+        returnZeroTimedOutOnce &&
+        input.command.includes("/zero-timedout-stop/pid") &&
+        input.command.includes("kill -TERM")
+      ) {
+        returnZeroTimedOutOnce = false;
+
+        return { exitCode: 0, timedOut: true };
+      }
+
+      return baseProvider.exec(id, input);
+    },
+    startProcess: async () => {
+      zeroToFlightHitResolve();
+      await zeroToFlightGate;
+
+      return {
+        pid: 999_982,
+        wait: () => new Promise<{ exitCode: number | null; signal: string | null }>(() => {}),
+        stop: async () => {},
+      };
+    },
+  };
+
+  const ztBox = await createSandbox(zeroTimedOutProvider);
+  const ztStart = ztBox.start("sleep 60", { name: "zero-timedout-stop" });
+  await zeroToFlightHit;
+  await ztBox.close();
+  const ztStartCheck = expect(ztStart).rejects.toMatchObject({ code: "outcome_unknown" });
+  releaseZeroToFlight();
+  await ztStartCheck;
+
+  await using ztReattached = await connectSandbox(zeroTimedOutProvider, ztBox.id);
+  await expect(
+    ztReattached.process("zero-timedout-stop").stop({ graceMs: 0 }),
+  ).rejects.toMatchObject({ code: "outcome_unknown" });
+
+  // Retry succeeds using the retained fallback PID 999982.
+  await ztReattached.process("zero-timedout-stop").stop({ graceMs: 0 });
+  expect(
+    (await ztReattached.files.read("/tmp/.sandbox-sdk/procs/zero-timedout-stop/pid")).trim(),
+  ).toBe("999982");
 });
