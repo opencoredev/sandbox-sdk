@@ -1127,15 +1127,31 @@ describe("files.append, files.copy, files.move, files.chmod", () => {
 
     // Guest search falling through when a redacted line consumes maxMatches still finds later visible matches.
     const shProv = await shellProvider();
+    let guestSearchExecs = 0;
 
-    await using shBox = await createSandbox(shProv, {
+    const guestSearchProv: Provider = {
+      ...shProv,
+      exec: async (id, opts) => {
+        guestSearchExecs++;
+
+        return shProv.exec(id, opts);
+      },
+      files: {
+        ...shProv.files,
+        listOrder: "name",
+      },
+    };
+
+    await using shBox = await createSandbox(guestSearchProv, {
       secrets: { PRIV: "private_alpha_12345" },
     });
 
     await shBox.files.write("hits.txt", "private_alpha_12345\nalpha clean\n");
+    guestSearchExecs = 0;
     expect(await shBox.files.search("alpha", { maxMatches: 1 })).toEqual([
       { path: "/workspace/hits.txt", line: 2, text: "alpha clean" },
     ]);
+    expect(guestSearchExecs).toBeGreaterThan(0);
 
     // Host search rejects oversized files (> 64 MiB) before downloading them.
     let readBigCalls = 0;
@@ -1162,14 +1178,28 @@ describe("files.append, files.copy, files.move, files.chmod", () => {
     await expect(hugeBox.files.search("small")).rejects.toMatchObject({ code: "unsupported" });
     expect(readBigCalls).toBe(0);
 
-    // Standalone base64 of a non-multiple-of-3 secret redacts completely without leaking the trailing char.
-    const key22 = "sk_live_0123456789abcdef";
-    const key22B64 = Buffer.from(key22, "utf8").toString("base64");
+    // Standalone padded and unpadded base64 of 22-byte and 23-byte secrets (not divisible by 3)
+    // redact completely without leaking trailing characters.
+    const key22 = "sk_live_0123456789abcd";
+    const key23 = "sk_live_0123456789abcde";
+    const key22Pad = Buffer.from(key22, "utf8").toString("base64");
+    const key22Unpad = key22Pad.replace(/=+$/, "");
+    const key23Pad = Buffer.from(key23, "utf8").toString("base64");
+    const key23Unpad = key23Pad.replace(/=+$/, "");
 
-    await using b64Box = await createSandbox(memory(), { secrets: { KEY22: key22 } });
-    await b64Box.files.write("b64.txt", `val=${key22B64}\n`);
-    expect(await b64Box.files.search("val=")).toEqual([
-      { path: "/workspace/b64.txt", line: 1, text: "val=[REDACTED]" },
+    await using b64Box = await createSandbox(memory(), {
+      secrets: { KEY22: key22, KEY23: key23 },
+    });
+
+    await b64Box.files.write(
+      "b64.txt",
+      `p22=${key22Pad}\nu22=${key22Unpad}\np23=${key23Pad}\nu23=${key23Unpad}\n`,
+    );
+    expect(await b64Box.files.search("=")).toEqual([
+      { path: "/workspace/b64.txt", line: 1, text: "p22=[REDACTED]" },
+      { path: "/workspace/b64.txt", line: 2, text: "u22=[REDACTED]" },
+      { path: "/workspace/b64.txt", line: 3, text: "p23=[REDACTED]" },
+      { path: "/workspace/b64.txt", line: 4, text: "u23=[REDACTED]" },
     ]);
   });
 });

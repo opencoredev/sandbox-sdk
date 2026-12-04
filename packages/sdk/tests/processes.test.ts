@@ -1813,4 +1813,70 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
   await using memReattached = await connectSandbox(mem, memFirst.id);
   await memReattached.process("mem-svc").stop({ graceMs: 0 });
   expect(memoryHandlerAborted).toBe(true);
+
+  // A start() already in flight when the last close() runs must not leave a detached hook installed.
+  let releaseFlightStart!: () => void;
+
+  const flightStartGate = new Promise<void>((resolve) => {
+    releaseFlightStart = resolve;
+  });
+
+  let flightEntered!: () => void;
+
+  const flightStarted = new Promise<void>((resolve) => {
+    flightEntered = resolve;
+  });
+
+  let releaseFlightClose!: () => void;
+
+  const flightCloseGate = new Promise<void>((resolve) => {
+    releaseFlightClose = resolve;
+  });
+
+  let flightCloseEntered!: () => void;
+
+  const flightCloseStarted = new Promise<void>((resolve) => {
+    flightCloseEntered = resolve;
+  });
+
+  let flightDetached = false;
+  let flightStaleStops = 0;
+
+  const flightCloseProvider = {
+    ...baseProvider,
+    close: async () => {
+      flightDetached = true;
+      flightCloseEntered();
+      await flightCloseGate;
+    },
+    startProcess: async () => {
+      flightEntered();
+      await flightStartGate;
+
+      return {
+        pid: 999_997,
+        wait: () => new Promise<{ exitCode: number | null; signal: string | null }>(() => {}),
+        stop: async () => {
+          flightStaleStops++;
+
+          if (flightDetached) await new Promise(() => {});
+        },
+      };
+    },
+  };
+
+  const fBox = await createSandbox(flightCloseProvider);
+  const pendingStart = fBox.start("sleep 60", { name: "inflight-close" });
+  await flightStarted;
+
+  const pendingClose = fBox.close();
+  await flightCloseStarted;
+  releaseFlightStart();
+  await pendingStart;
+  releaseFlightClose();
+  await pendingClose;
+
+  await using fReattached = await connectSandbox(flightCloseProvider, fBox.id);
+  await fReattached.process("inflight-close").stop({ graceMs: 0 });
+  expect(flightStaleStops).toBe(0);
 });

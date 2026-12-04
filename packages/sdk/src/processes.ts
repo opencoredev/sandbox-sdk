@@ -177,6 +177,12 @@ interface InFlightLaunch {
   resolveHook: (hook: NativeProcess | undefined) => void;
   stopPromise?: Promise<void>;
   postStopGen?: number;
+  detachedByClose?: boolean;
+}
+
+interface NativeHookSnapshot {
+  hooks: Map<string, NativeProcess>;
+  flights: Map<string, InFlightLaunch>;
 }
 
 const sharedProcessStates = new WeakMap<Provider, Map<string, SharedProcessState>>();
@@ -269,15 +275,18 @@ export function makeProcesses(
     }
   };
 
-  const snapshotNativeHooks = (): Map<string, NativeHook> => {
-    const snap = new Map<string, NativeHook>();
+  const snapshotNativeHooks = (): NativeHookSnapshot => {
+    const hooks = new Map<string, NativeHook>();
 
-    for (const [name, entry] of native) snap.set(name, entry.hook);
+    for (const [name, entry] of native) hooks.set(name, entry.hook);
+    const flights = new Map<string, InFlightLaunch>();
 
-    return snap;
+    for (const [name, flight] of inFlightLaunches) flights.set(name, flight);
+
+    return { hooks, flights };
   };
 
-  const dispose = (force: boolean, detachedHooks?: ReadonlyMap<string, NativeHook>) => {
+  const dispose = (force: boolean, detached?: NativeHookSnapshot) => {
     handles.clear();
 
     if (!disposed) {
@@ -288,9 +297,15 @@ export function makeProcesses(
     if (force) {
       clearProcessState(provider, id, shared, true);
     } else {
-      if (detachedHooks) {
-        for (const [name, hook] of detachedHooks) {
+      if (detached) {
+        for (const [name, hook] of detached.hooks) {
           if (native.get(name)?.hook === hook) native.delete(name);
+        }
+
+        for (const [name, flight] of detached.flights) {
+          flight.detachedByClose = true;
+
+          if (native.get(name)?.launchId === flight.launchId) native.delete(name);
         }
       }
 
@@ -1804,9 +1819,15 @@ export function makeProcesses(
               }
 
               launching = false;
-              ownedHook = hook;
-              native.set(options.name, { hook, launchId });
-              finishFlight(options.name, flight, hook);
+
+              if (flight.detachedByClose) {
+                finishFlight(options.name, flight, undefined);
+              } else {
+                ownedHook = hook;
+                native.set(options.name, { hook, launchId });
+                finishFlight(options.name, flight, hook);
+              }
+
               activeFlight = undefined;
 
               if (flight.stopRequested) {
