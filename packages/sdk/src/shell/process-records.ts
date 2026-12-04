@@ -78,6 +78,7 @@ export function stopOwnedScript(input: {
   dir: string;
   launchId?: string;
   graceMs: number;
+  signalPid?: boolean;
 }): string {
   const file = records(input.dir);
   const sed = quote(`${input.dir}/redact.sed`);
@@ -95,13 +96,16 @@ export function stopOwnedScript(input: {
     lines.push(`grep -Fq ${token} ${file.spec} || exit 42`);
   }
 
-  lines.push(
-    `if [ -f ${file.exit} ]; then rm -f ${sed} ${txt}; exit 0; fi`,
-    `p=$(cat ${file.pid} 2>/dev/null || echo 0)`,
-    `if [ -n "$p" ] && [ "$p" -gt 0 ] 2>/dev/null; then command -v kill >/dev/null 2>&1 || exit 127; kill -TERM -"$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null || true; i=0; while (kill -0 -"$p" 2>/dev/null || kill -0 "$p" 2>/dev/null) && [ "$i" -lt ${steps} ]; do sleep .05; i=$((i+1)); done; kill -KILL -"$p" 2>/dev/null || kill -KILL "$p" 2>/dev/null || true; (kill -0 -"$p" 2>/dev/null || kill -0 "$p" 2>/dev/null) && exit 1 || true; fi`,
-    `[ -f ${file.exit} ] || printf 143 > ${file.exit}`,
-    `rm -f ${sed} ${txt}`,
-  );
+  lines.push(`if [ -f ${file.exit} ]; then rm -f ${sed} ${txt}; exit 0; fi`);
+
+  if (input.signalPid !== false) {
+    lines.push(
+      `p=$(cat ${file.pid} 2>/dev/null || echo 0)`,
+      `if [ -n "$p" ] && [ "$p" -gt 0 ] 2>/dev/null; then command -v kill >/dev/null 2>&1 || exit 127; kill -TERM -"$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null || true; i=0; while (kill -0 -"$p" 2>/dev/null || kill -0 "$p" 2>/dev/null) && [ "$i" -lt ${steps} ]; do sleep .05; i=$((i+1)); done; kill -KILL -"$p" 2>/dev/null || kill -KILL "$p" 2>/dev/null || true; (kill -0 -"$p" 2>/dev/null || kill -0 "$p" 2>/dev/null) && exit 1 || true; fi`,
+    );
+  }
+
+  lines.push(`[ -f ${file.exit} ] || printf 143 > ${file.exit}`, `rm -f ${sed} ${txt}`);
 
   return lines.join("; ");
 }

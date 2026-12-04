@@ -600,14 +600,16 @@ export function makeProcesses(
 
     const stopFor = (options: { graceMs?: number } = {}, pinnedLaunchId?: string) =>
       safe(async () => {
-        const readRecordLaunchId = async (): Promise<string | undefined> => {
+        const readRecordLaunchId = async (strict = false): Promise<string | undefined> => {
           try {
             const parsed = JSON.parse(await files.read(`${dir}/spec.json`));
 
             return isObject(parsed) && "launchId" in parsed && isString(parsed.launchId)
               ? parsed.launchId
               : undefined;
-          } catch {
+          } catch (error) {
+            if (strict) throw error;
+
             return undefined;
           }
         };
@@ -616,7 +618,7 @@ export function makeProcesses(
           pinnedLaunchId ??
           inFlightLaunches.get(name)?.launchId ??
           native.get(name)?.launchId ??
-          (await readRecordLaunchId());
+          (await readRecordLaunchId(true));
 
         const targetGen = activeGeneration.get(name);
 
@@ -707,9 +709,58 @@ export function makeProcesses(
 
         if (isReplaced()) return;
 
-        // Shell-backed providers without a native hook always run under the guest record lock
-        // (including when already exited) so redaction cleanup, signalling, and exit writes can
-        // never race with a concurrent replacement.
+        // Already exited with no native hook: avoid signalling or running a guest shell exec when
+        // no redaction files exist, and always verify launchId + generation before mutating state.
+        if (!stoppedHook && current.exitCode !== null && !native.get(name)) {
+          if (!streams) {
+            const hasRedact =
+              (await files.exists(`${dir}/redact.sed`)) ||
+              (await files.exists(`${dir}/redact.txt`));
+
+            if (hasRedact) {
+              const cleanRes = await exec(
+                stopOwnedScript({ dir, launchId: targetLaunchId, graceMs: 0, signalPid: false }),
+              );
+
+              if (cleanRes.exitCode === 42) return;
+            } else if (
+              targetLaunchId !== undefined &&
+              (await readRecordLaunchId()) !== targetLaunchId
+            ) {
+              return;
+            }
+
+            if (activeGeneration.get(name) === targetGen) {
+              status = current.status;
+              ready = false;
+            }
+
+            return;
+          }
+
+          await withStreamLock(name, async () => {
+            const liveLaunchId = await readRecordLaunchId();
+
+            if (targetLaunchId !== undefined && liveLaunchId !== targetLaunchId) return;
+
+            await provider.files
+              .remove(id, `${dir}/redact.sed`, { recursive: false })
+              .catch(() => {});
+            await provider.files
+              .remove(id, `${dir}/redact.txt`, { recursive: false })
+              .catch(() => {});
+
+            if (activeGeneration.get(name) === targetGen) {
+              status = current.status;
+              ready = false;
+            }
+          });
+
+          return;
+        }
+
+        // Shell-backed providers without a native hook run atomically under the guest record lock
+        // across launchId verification, signalling, exit recording, and redaction file removal.
         if (!stoppedHook && !streams && !native.get(name) && !inFlightLaunches.has(name)) {
           const graceMs = options.graceMs ?? 1000;
 
@@ -730,31 +781,9 @@ export function makeProcesses(
             );
 
           if (activeGeneration.get(name) === targetGen) {
-            status = current.exitCode !== null ? current.status : "exited";
+            status = "exited";
             ready = false;
           }
-
-          return;
-        }
-
-        if (!stoppedHook && current.exitCode !== null && !native.get(name)) {
-          await withStreamLock(name, async () => {
-            const liveLaunchId = await readRecordLaunchId();
-
-            if (targetLaunchId !== undefined && liveLaunchId !== targetLaunchId) return;
-
-            await provider.files
-              .remove(id, `${dir}/redact.sed`, { recursive: false })
-              .catch(() => {});
-            await provider.files
-              .remove(id, `${dir}/redact.txt`, { recursive: false })
-              .catch(() => {});
-
-            if (activeGeneration.get(name) === targetGen) {
-              status = current.status;
-              ready = false;
-            }
-          });
 
           return;
         }
@@ -786,26 +815,43 @@ export function makeProcesses(
           }
         }
 
-        let stillSameLaunch = true;
+        // Finalize exit code, redaction cleanup, and handle state under the matching lock.
+        const postStopGen = activeGeneration.get(name);
+
+        if (!streams) {
+          const finalRes = await exec(
+            stopOwnedScript({ dir, launchId: targetLaunchId, graceMs: 0, signalPid: false }),
+          );
+
+          if (finalRes.exitCode === 42) return;
+
+          if (activeGeneration.get(name) === postStopGen) {
+            status = "exited";
+            ready = false;
+          }
+
+          return;
+        }
 
         await withStreamLock(name, async () => {
           const liveLaunchId = await readRecordLaunchId();
 
-          if (targetLaunchId !== undefined && liveLaunchId !== targetLaunchId) {
-            stillSameLaunch = false;
-
-            return;
-          }
+          if (targetLaunchId !== undefined && liveLaunchId !== targetLaunchId) return;
 
           if (!(await files.exists(`${dir}/exit`))) await files.write(`${dir}/exit`, "143");
+
+          await provider.files
+            .remove(id, `${dir}/redact.sed`, { recursive: false })
+            .catch(() => {});
+          await provider.files
+            .remove(id, `${dir}/redact.txt`, { recursive: false })
+            .catch(() => {});
+
+          if (activeGeneration.get(name) === postStopGen) {
+            status = "exited";
+            ready = false;
+          }
         });
-
-        if (!stillSameLaunch) return;
-
-        await provider.files.remove(id, `${dir}/redact.sed`, { recursive: false }).catch(() => {});
-        await provider.files.remove(id, `${dir}/redact.txt`, { recursive: false }).catch(() => {});
-        status = "exited";
-        ready = false;
       });
 
     const handle: ProcessHandle = {
