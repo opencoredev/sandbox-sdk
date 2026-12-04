@@ -1443,6 +1443,14 @@ describe("sandbox-sdk CLI", () => {
         opts.onChunk({ stream: "stdout", text: "carry-split-secret-999\n" });
         opts.onChunk({ stream: "stdout", text: "token=Bearer " });
         opts.onChunk({ stream: "stdout", text: "kv-bearer-secret-888\n" });
+        opts.onChunk({ stream: "stdout", text: "token=first\u00a0password= fix" });
+        opts.onChunk({ stream: "stdout", text: "ture\n" });
+        opts.onChunk({ stream: "stdout", text: "abca" });
+        opts.onChunk({ stream: "stdout", text: "uthorization:fix" });
+        opts.onChunk({ stream: "stdout", text: "ture\n" });
+        opts.onChunk({ stream: "stdout", text: `Bearer ${" ".repeat(16_384)}` });
+        opts.onChunk({ stream: "stdout", text: "\\" });
+        opts.onChunk({ stream: "stdout", text: '"bearer-split-777" tail\n' });
         opts.onChunk({ stream: "stdout", text: 'password="line1-secret\n' });
         opts.onChunk({ stream: "stdout", text: 'line2-secret"\n' });
         opts.onChunk({ stream: "stdout", text: `Bearer ${hugeToken} ok\n` });
@@ -1519,5 +1527,44 @@ describe("sandbox-sdk CLI", () => {
       expect(chunkWritten).toBe(true);
       expect(abortedLive).toBe(true);
     }
+
+    // ANSI escape sequences inserted inside secrets or credential keywords are stripped before redaction.
+    const ansiProvider: Provider = {
+      ...base,
+      exec: async (_id, opts) => {
+        opts.onChunk({ stream: "stdout", text: "sk-\x1b[" });
+        opts.onChunk({ stream: "stdout", text: "0mabcdef\nAPI_\x1b[31mKEY=sk-ansi-999\n" });
+
+        return { exitCode: 0, timedOut: false };
+      },
+    };
+
+    const ansiRunIo = makeIo({
+      env: { MY_TOK: "sk-abcdef" },
+      providers: { memory: () => ansiProvider },
+    });
+
+    expect(
+      await runCli(["run", "--provider", "memory", "--secret-env", "MY_TOK", "ansi"], ansiRunIo.io),
+    ).toBe(0);
+    expect(ansiRunIo.getStdout()).toBe("[REDACTED]\nAPI_KEY=[REDACTED]\n");
+
+    const ansiJsonIo = makeIo({
+      env: { MY_TOK: "sk-abcdef" },
+      providers: { memory: () => ansiProvider },
+    });
+
+    expect(
+      await runCli(
+        ["run", "--provider", "memory", "--secret-env", "MY_TOK", "--json", "ansi"],
+        ansiJsonIo.io,
+      ),
+    ).toBe(0);
+
+    const parsedAnsiJson = z
+      .object({ result: z.object({ stdout: z.string() }) })
+      .parse(JSON.parse(ansiJsonIo.getStdout()));
+
+    expect(parsedAnsiJson.result.stdout).toBe("[REDACTED]\nAPI_KEY=[REDACTED]\n");
   });
 });

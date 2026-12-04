@@ -3176,6 +3176,16 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     await using dBox2 = await connectSandbox(disposeProv, dBox1.id);
     await dBox2.process("leak-svc").stop({ graceMs: 0 });
     expect(staleHookStops).toBe(0);
+
+    // Destroying via an older closed handle whose idle state was pruned still clears the live state.
+    const oldIdle = await connectSandbox(disposeProv, dBox1.id);
+    await oldIdle.close();
+    const liveConn = await connectSandbox(disposeProv, dBox1.id);
+    await liveConn.start("sleep 60", { name: "leak-svc-2" });
+    await oldIdle.destroy();
+    await using dBox3 = await connectSandbox(disposeProv, dBox1.id);
+    await dBox3.process("leak-svc-2").stop({ graceMs: 0 });
+    expect(staleHookStops).toBe(0);
     await baseDisposeProv.destroy(dBox1.id);
   });
 
@@ -3226,5 +3236,63 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     expect(replies.slice(0, 3).every((entry) => "result" in entry)).toBe(true);
     expect(replies[3]).toMatchObject({ id: 4, error: { code: -32000 } });
     expect(replies[4]).toMatchObject({ id: 5, error: { code: -32000 } });
+
+    // Invalid nested array inside a batch returns -32600 even when capacity is saturated.
+    const tightServer = createSandboxMcpServer(box, { maxInFlight: 1, maxQueued: 0 });
+    await tightServer.handle({
+      jsonrpc: "2.0",
+      id: 0,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "tight", version: "1.0.0" },
+      },
+    });
+
+    const satReplies = expectObjectArray(
+      await tightServer.handle([
+        {
+          jsonrpc: "2.0",
+          id: "slow",
+          method: "tools/call",
+          params: { name: "run", arguments: { command: "echo hi" } },
+        },
+        [{ jsonrpc: "2.0", id: "nested", method: "ping" }],
+        { jsonrpc: "2.0", id: "overflow", method: "ping" },
+      ]),
+    );
+
+    expect(satReplies).toHaveLength(3);
+    expect(satReplies[0]).toHaveProperty("result");
+    expect(satReplies[1]).toMatchObject({ id: null, error: { code: -32600 } });
+    expect(satReplies[2]).toMatchObject({ id: "overflow", error: { code: -32000 } });
+
+    // Wrapping public server.handle is still invoked for single messages over serveMcpStdio.
+    let wrappedCalls = 0;
+    const wrappedServer = createSandboxMcpServer(box);
+    const origHandle = wrappedServer.handle.bind(wrappedServer);
+
+    wrappedServer.handle = (msg, ctx) => {
+      wrappedCalls++;
+
+      return origHandle(msg, ctx);
+    };
+
+    const stdioOut: string[] = [];
+
+    async function* singlePingStream() {
+      yield `${JSON.stringify({ jsonrpc: "2.0", id: "p1", method: "ping" })}\n`;
+    }
+
+    await serveMcpStdio(wrappedServer, {
+      input: singlePingStream(),
+      write: (line) => {
+        stdioOut.push(line);
+      },
+    });
+
+    expect(wrappedCalls).toBe(1);
+    expect(JSON.parse(stdioOut[0] ?? "{}")).toEqual({ jsonrpc: "2.0", id: "p1", result: {} });
   });
 });

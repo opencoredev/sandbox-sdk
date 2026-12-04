@@ -11,7 +11,8 @@ import { isJsonObject, type JsonObject, type JsonValue } from "../shared/json.js
 import { isString } from "../shared/narrow.js";
 import { quote } from "../shared/shell.js";
 import { allToolNames, type ToolName } from "../tool-core.js";
-import { redactHandleText } from "../tool-security.js";
+import { redactToolText, toolOutputFilter } from "../tool-security.js";
+import type { SandboxBase } from "../types.js";
 import { version as sdkVersion } from "../version.js";
 import {
   CLI_PROVIDER_MAP,
@@ -625,8 +626,10 @@ function isWordChar(ch: string | undefined): boolean {
   );
 }
 
+const WHITESPACE_RE = /\s/;
+
 function isWhitespaceChar(ch: string): boolean {
-  return ch === " " || ch === "\t" || ch === "\r" || ch === "\n" || ch === "\f" || ch === "\v";
+  return WHITESPACE_RE.test(ch);
 }
 
 function matchStickyAt(re: RegExp, text: string, pos: number): RegExpExecArray | null {
@@ -643,7 +646,8 @@ function applyWithWordContext(
 ): string {
   if (!text) return "";
 
-  return prevWord ? `a${text}`.replace(re, replacement).slice(1) : text.replace(re, replacement);
+  // Prefix with "0" (a word character that cannot start any credential trigger) to preserve `\b` state.
+  return prevWord ? `0${text}`.replace(re, replacement).slice(1) : text.replace(re, replacement);
 }
 
 interface QuotedScanResult {
@@ -849,10 +853,12 @@ function createUrlStage(): StreamStage {
   };
 }
 
+type BearerSwallowPhase = "ws" | "open-quote" | "token" | "close-quote";
+
 function createBearerStage(): StreamStage {
   let pending = "";
   let prevWord = false;
-  let swallow: { leadingWs: boolean; quoteTail: boolean } | undefined;
+  let swallowPhase: BearerSwallowPhase | undefined;
 
   const emit = (chunk: string) => {
     if (!chunk) return "";
@@ -868,26 +874,28 @@ function createBearerStage(): StreamStage {
       let emitted = "";
 
       while (input.length > 0 || pending.length > 0) {
-        if (swallow) {
+        if (swallowPhase) {
           let i = 0;
 
-          if (swallow.leadingWs) {
-            while (i < input.length && isWhitespaceChar(input[i] ?? "")) i++;
+          while (swallowPhase && i < input.length) {
+            const ch = input[i] ?? "";
 
-            if (i === input.length) return emitted;
-            swallow.leadingWs = false;
-
-            while (i < input.length && input[i] === "\\") i++;
-
-            if (i < input.length && (input[i] === '"' || input[i] === "'")) i++;
-
-            if (i === input.length) return emitted;
-          }
-
-          if (!swallow.quoteTail) {
-            while (i < input.length) {
-              const ch = input[i] ?? "";
-
+            if (swallowPhase === "ws") {
+              if (isWhitespaceChar(ch)) {
+                i++;
+              } else {
+                swallowPhase = "open-quote";
+              }
+            } else if (swallowPhase === "open-quote") {
+              if (ch === "\\") {
+                i++;
+              } else if (ch === '"' || ch === "'") {
+                i++;
+                swallowPhase = "token";
+              } else {
+                swallowPhase = "token";
+              }
+            } else if (swallowPhase === "token") {
               if (
                 isWhitespaceChar(ch) ||
                 ch === '"' ||
@@ -895,33 +903,24 @@ function createBearerStage(): StreamStage {
                 ch === "\\" ||
                 ch === "," ||
                 ch === ";"
-              )
-                break;
+              ) {
+                swallowPhase = "close-quote";
+              } else {
+                i++;
+              }
+            } else if (ch === "\\") {
               i++;
+            } else if (ch === '"' || ch === "'") {
+              i++;
+              swallowPhase = undefined;
+              prevWord = false;
+            } else {
+              swallowPhase = undefined;
+              prevWord = false;
             }
-
-            if (i === input.length) return emitted;
           }
 
-          while (i < input.length && input[i] === "\\") i++;
-
-          if (i < input.length && (input[i] === '"' || input[i] === "'")) {
-            swallow = undefined;
-            prevWord = false;
-            input = input.slice(i + 1);
-
-            if (!input && !pending) break;
-            continue;
-          }
-
-          if (i === input.length) {
-            swallow.quoteTail = true;
-
-            return emitted;
-          }
-
-          swallow = undefined;
-          prevWord = false;
+          if (swallowPhase) return emitted;
           input = input.slice(i);
 
           if (!input && !pending) break;
@@ -933,7 +932,7 @@ function createBearerStage(): StreamStage {
         }
 
         let openStart = -1;
-        let openLeadingWs = false;
+        let openPhase: BearerSwallowPhase = "token";
         let lastClosedEnd = 0;
         let pos = 0;
 
@@ -963,13 +962,25 @@ function createBearerStage(): StreamStage {
 
           if (end === pending.length) {
             openStart = pos;
-            openLeadingWs = true;
+            openPhase = "ws";
             break;
           }
 
           while (end < pending.length && pending[end] === "\\") end++;
 
-          if (end < pending.length && (pending[end] === '"' || pending[end] === "'")) end++;
+          if (end === pending.length) {
+            openStart = pos;
+            openPhase = "open-quote";
+            break;
+          }
+
+          if (pending[end] === '"' || pending[end] === "'") end++;
+
+          if (end === pending.length) {
+            openStart = pos;
+            openPhase = "token";
+            break;
+          }
 
           while (end < pending.length) {
             const c = pending[end] ?? "";
@@ -986,15 +997,21 @@ function createBearerStage(): StreamStage {
             end++;
           }
 
-          while (end < pending.length && pending[end] === "\\") end++;
+          if (end === pending.length) {
+            openStart = pos;
+            openPhase = "token";
+            break;
+          }
 
-          if (end < pending.length && (pending[end] === '"' || pending[end] === "'")) end++;
+          while (end < pending.length && pending[end] === "\\") end++;
 
           if (end === pending.length) {
             openStart = pos;
-            openLeadingWs = false;
+            openPhase = "close-quote";
             break;
           }
+
+          if (pending[end] === '"' || pending[end] === "'") end++;
 
           pos = end;
           lastClosedEnd = end;
@@ -1010,7 +1027,7 @@ function createBearerStage(): StreamStage {
             emitted += "Bearer [REDACTED]";
             pending = "";
             prevWord = false;
-            swallow = { leadingWs: openLeadingWs, quoteTail: false };
+            swallowPhase = openPhase;
           }
 
           break;
@@ -1037,7 +1054,7 @@ function createBearerStage(): StreamStage {
       return emitted;
     },
     flush(): string {
-      swallow = undefined;
+      swallowPhase = undefined;
 
       if (!pending) return "";
       const rest = pending;
@@ -1401,6 +1418,7 @@ function createLineScrubber(scrubSecrets: (text: string) => string) {
 }
 
 async function streamScrubbedOutput(
+  box: SandboxBase<unknown>,
   handle: AsyncIterable<{ stream: "stdout" | "stderr"; text: string }>,
   scrub: (text: string) => string,
   io: CliIo,
@@ -1408,6 +1426,12 @@ async function streamScrubbedOutput(
 ): Promise<boolean> {
   const stdoutScrubber = createLineScrubber(scrub);
   const stderrScrubber = createLineScrubber(scrub);
+  const normalized: { stream: "stdout" | "stderr"; text: string }[] = [];
+
+  const vtFilter = toolOutputFilter(box, (chunk) => {
+    normalized.push(chunk);
+  });
+
   let brokenPipe = false;
 
   const emit = async (stream: "stdout" | "stderr", text: string): Promise<boolean> => {
@@ -1429,16 +1453,33 @@ async function streamScrubbedOutput(
     return true;
   };
 
-  for await (const chunk of handle) {
-    const scrubber = chunk.stream === "stderr" ? stderrScrubber : stdoutScrubber;
-    const safeChunk = scrubber.push(chunk.text);
+  const drainNormalized = async (): Promise<boolean> => {
+    while (normalized.length > 0) {
+      const next = normalized.shift();
 
-    if (!(await emit(chunk.stream, safeChunk))) break;
+      if (!next) continue;
+      const scrubber = next.stream === "stderr" ? stderrScrubber : stdoutScrubber;
+      const safeChunk = scrubber.push(next.text);
+
+      if (!(await emit(next.stream, safeChunk))) return false;
+    }
+
+    return true;
+  };
+
+  for await (const chunk of handle) {
+    vtFilter.push(chunk);
+
+    if (!(await drainNormalized())) break;
   }
 
   if (!linked.controller.signal.aborted) {
-    if (await emit("stdout", stdoutScrubber.flush())) {
-      await emit("stderr", stderrScrubber.flush());
+    vtFilter.flush();
+
+    if (await drainNormalized()) {
+      if (await emit("stdout", stdoutScrubber.flush())) {
+        await emit("stderr", stderrScrubber.flush());
+      }
     }
   }
 
@@ -1819,11 +1860,11 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
             signal: linked.controller.signal,
           });
 
-          const scrubHandleSecrets = (text: string) => redactor.text(redactHandleText(box, text));
+          const scrubHandleSecrets = (text: string) => redactor.text(redactToolText(box, text));
           const scrubWithHandle = (text: string) => scrubCredentials(scrubHandleSecrets(text));
 
           if (!args.flags.json) {
-            if (await streamScrubbedOutput(handle, scrubHandleSecrets, io, linked))
+            if (await streamScrubbedOutput(box, handle, scrubHandleSecrets, io, linked))
               brokenPipe = true;
           }
 
@@ -1864,7 +1905,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
           }
 
           if (!args.flags.json && (args.values.key || args.flags.keep)) {
-            const safeId = scrubCredentials(redactor.text(redactHandleText(box, box.id)));
+            const safeId = scrubCredentials(redactor.text(redactToolText(box, box.id)));
             await writeErr(`Kept sandbox ${safeId}\n`);
           }
 
@@ -1928,11 +1969,11 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
             signal: linked.controller.signal,
           });
 
-          const scrubHandleSecrets = (text: string) => redactor.text(redactHandleText(box, text));
+          const scrubHandleSecrets = (text: string) => redactor.text(redactToolText(box, text));
           const scrubWithHandle = (text: string) => scrubCredentials(scrubHandleSecrets(text));
 
           if (!args.flags.json) {
-            if (await streamScrubbedOutput(handle, scrubHandleSecrets, io, linked))
+            if (await streamScrubbedOutput(box, handle, scrubHandleSecrets, io, linked))
               brokenPipe = true;
           }
 
@@ -2041,7 +2082,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
 
         try {
           if (existingId || key) {
-            const safeId = scrubCredentials(redactor.text(redactHandleText(box, box.id)));
+            const safeId = scrubCredentials(redactor.text(redactToolText(box, box.id)));
             await writeErr(`Kept sandbox ${safeId}\n`, linked.controller.signal);
           }
 

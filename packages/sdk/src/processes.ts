@@ -206,17 +206,28 @@ function processStateFor(provider: Provider, sandboxId: string): SharedProcessSt
   return state;
 }
 
-function clearProcessState(provider: Provider, sandboxId: string, state: SharedProcessState) {
-  state.native.clear();
-  state.activeGeneration.clear();
-  state.inFlightLaunches.clear();
-  state.streamOpQueues.clear();
+function clearProcessState(
+  provider: Provider,
+  sandboxId: string,
+  state: SharedProcessState,
+  forceAll = false,
+) {
+  const wipe = (target: SharedProcessState) => {
+    target.native.clear();
+    target.activeGeneration.clear();
+    target.inFlightLaunches.clear();
+    target.streamOpQueues.clear();
+  };
+
+  wipe(state);
   const bySandbox = sharedProcessStates.get(provider);
+  const current = bySandbox?.get(sandboxId);
 
-  if (bySandbox?.get(sandboxId) === state) {
-    bySandbox.delete(sandboxId);
+  if (current && (forceAll || current === state)) {
+    if (current !== state) wipe(current);
+    bySandbox?.delete(sandboxId);
 
-    if (bySandbox.size === 0) sharedProcessStates.delete(provider);
+    if (bySandbox?.size === 0) sharedProcessStates.delete(provider);
   }
 }
 
@@ -267,7 +278,7 @@ export function makeProcesses(
     }
 
     if (force) {
-      clearProcessState(provider, id, shared);
+      clearProcessState(provider, id, shared, true);
     } else {
       pruneProcessStateIfIdle(provider, id, shared);
     }

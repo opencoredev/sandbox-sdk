@@ -88,6 +88,8 @@ const serverSingleHandler = new WeakMap<
   (message: JsonValue, context: McpRequestContext) => Promise<JsonObject | undefined>
 >();
 
+const stdioManagedSignals = new WeakSet<AbortSignal>();
+
 function isSupportedProtocolVersion(value: string): value is McpProtocolVersion {
   return supportedProtocolVersions.some((version) => version === value);
 }
@@ -405,7 +407,13 @@ export function createSandboxMcpServer(
     entry: JsonValue,
     context: McpRequestContext,
   ): Promise<JsonObject | undefined> => {
+    if (!isJsonObject(entry))
+      return jsonRpcError(null, jsonRpcErrorCodes.invalidRequest, "Invalid Request");
+
     if (!expectsReply(entry)) return undefined;
+
+    if (context.signal && stdioManagedSignals.has(context.signal))
+      return handleSingle(entry, context);
 
     if (inFlightCount >= maxInFlight) {
       if (waitQueue.length >= maxQueued) {
@@ -739,8 +747,10 @@ export async function serveMcpStdio(
     try {
       if (item.controller.signal.aborted || signal?.aborted) return undefined;
 
+      stdioManagedSignals.add(item.controller.signal);
+
       const response =
-        singleHandler && (item.singleOnly || !Array.isArray(item.message))
+        item.singleOnly && singleHandler
           ? await singleHandler(item.message, { signal: item.controller.signal })
           : await server.handle(item.message, { signal: item.controller.signal });
 
