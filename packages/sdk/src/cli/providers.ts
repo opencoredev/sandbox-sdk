@@ -245,6 +245,13 @@ export const CLI_PROVIDERS: readonly CliProviderSpec[] = [
     load: async () => (await import("../providers/agent37/index.js")).agent37(),
   },
   {
+    name: "tesser",
+    label: "tesser",
+    subpath: "@opencoredev/sandbox-sdk/tesser",
+    credentialGroups: [["TESSER_TOKEN", "TESSER_ORG"]],
+    load: async () => (await import("../providers/tesser/index.js")).tesser(),
+  },
+  {
     name: "upstash",
     label: "Upstash Box",
     subpath: "@opencoredev/sandbox-sdk/upstash",

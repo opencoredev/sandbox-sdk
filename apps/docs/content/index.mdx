@@ -9,7 +9,7 @@ description: One TypeScript API for sandboxes on Docker, E2B, Vercel Sandbox, Da
 
 Sandbox SDK gives your code an isolated Linux machine to run commands in, write files to, and start dev servers on. You use the same TypeScript API whether that machine is a Docker container on your laptop or a microVM at E2B, Vercel, Daytona, or any of the other [supported providers](/providers). Changing providers is one import.
 
-This is OpenCore's MIT-licensed `@opencoredev/sandbox-sdk` on npm. It ships 21 cloud provider adapters plus Local (Docker), agentOS, and Memory. [Install](/getting-started/installation) lists which providers need an extra package.
+This is OpenCore's MIT-licensed `@opencoredev/sandbox-sdk` on npm. Release 1.5.0 ships 21 cloud provider adapters plus Local (Docker), agentOS, and Memory; `main` adds a 22nd, [tesser](/providers/tesser), which is not in a published release yet. [Install](/getting-started/installation) lists which providers need an extra package.
 
 It is for two kinds of app. One gives an AI agent a computer: the model runs tests, edits code, and starts a server. The other runs code your users write, such as an app builder with a live preview. Both need a machine that can't touch your servers, and both need it to come back when the user does.
 
