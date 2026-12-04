@@ -132,6 +132,22 @@ export const pricing: PriceTable = {
     notes:
       "Published per-size rates from 2026-11-20 after the plan's included VM hours: small (2 vCPU, 4 GB) $0.016/hour, default (4, 8) $0.032, large (8, 16) $0.064, xlarge (16, 32) $0.128, metered per second while running; disk comes with the size; paused or sleeping VMs cost $0 and snapshot storage is $0 today. Estimates only: Styne has no per-sandbox billing API (GET /v1/run/usage is daily account totals). Plan fees ($20, $99, $499 a month) and their included hours excluded.",
   },
+  tesser: {
+    ...base,
+    cpuSecond: 0,
+    memoryGiBSecond: 0,
+    diskGiBSecond: 0,
+    tiers: [
+      { cpu: 1, memoryGiB: 4, hourly: 0.045 },
+      { cpu: 2, memoryGiB: 8, hourly: 0.08 },
+      { cpu: 4, memoryGiB: 16, hourly: 0.15 },
+      { cpu: 8, memoryGiB: 32, hourly: 0.29 },
+    ],
+    retrieved: "2026-12-04",
+    source: "https://tesser.sh/pricing",
+    notes:
+      "Published per-size rates for hosted boxes: small (1 vCPU, 4 GB) $0.045/hour, standard (2, 8) $0.08, large (4, 16) $0.15, xlarge (8, 32) $0.29, billed by the second while awake; the 40 GB disk comes with the size, and an asleep box (each adapter snapshot is one) costs nothing. Estimates only: the public API has no per-box billing read. Plan fees ($20 Pro, $100 Max, $500 Ultra a month) and their included credit excluded.",
+  },
   buddy: {
     ...base,
     // $0.00024 per CPU-minute and $0.00024 per GB-minute of the tier, in one-minute increments.
@@ -416,6 +432,8 @@ export const defaultCompute: ComputeTable = {
   styne: { cpu: 4, memoryGiB: 8 },
   // Buddy's default tier, 2x4: 2 vCPU and 4 decimal GB.
   buddy: { cpu: 2, memoryGiB: 4 },
+  // tesser's default size, standard: 2 vCPU / 8 GB.
+  tesser: { cpu: 2, memoryGiB: 8 },
   // Agent 37's default size, 2 vCPU / 4 GB.
   agent37: { cpu: 2, memoryGiB: 4 },
   // Beam's TypeScript SDK default: 1 CPU, 128 MiB.

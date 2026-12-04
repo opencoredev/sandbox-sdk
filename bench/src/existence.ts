@@ -677,6 +677,10 @@ const nativeInfo = z.object({
 
 const memoryNotFound = z.object({ code: z.literal("not_found") });
 
+/** tesser's box answer and error body (docs/openapi.yaml): `power` says whether it is gone. */
+const tesserBox = z.object({ box: z.object({ boxId: z.string(), power: z.string() }) });
+const tesserErrorBody = z.object({ error: z.object({ code: z.string() }) });
+
 /** Maritime's error body: `{ code }`, such as `sandbox_not_found`. */
 const maritimeErrorBody = z.object({ code: z.string() });
 
@@ -858,6 +862,32 @@ export async function lookupSandbox(
           const body = styneSandbox.parse(await response.json());
 
           return { sandboxId: body.sandboxID, state: body.state };
+        }
+
+        case "tesser": {
+          // GET only: it never wakes an asleep box. A removed box reads `gone` or `removing` until
+          // tesser forgets it, then `404 box_not_found`; any other 404 is a route error.
+          const { token, orgId, baseUrl } = connectionOf(provider, "tesser");
+
+          const response = await fetch(
+            `${baseUrl}/v1/${encodeURIComponent(orgId)}/boxes/${encodeURIComponent(id)}`,
+            { headers: { Authorization: `Bearer ${token}` }, signal, redirect: "error" },
+          );
+
+          if (response.status === 404) {
+            const body = tesserErrorBody.safeParse(await response.json().catch(() => null));
+
+            if (body.success && body.data.error.code === "box_not_found")
+              throw Object.assign(new Error("Native sandbox not found"), { status: 404 });
+
+            throw new Error("tesser lookup answered a route or unknown error");
+          }
+
+          if (!response.ok)
+            throw Object.assign(new Error("Native lookup failed"), { status: response.status });
+          const { box } = tesserBox.parse(await response.json());
+
+          return { sandboxId: box.boxId, state: box.power === "gone" ? "deleted" : box.power };
         }
 
         case "agent37": {

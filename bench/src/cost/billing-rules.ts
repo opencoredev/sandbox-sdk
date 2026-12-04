@@ -125,6 +125,7 @@ const docs = {
   microsandboxUsage:
     "https://api.microsandbox.dev/v1/billing/usage/sandbox (per-sandbox daily rows) and /v1/billing/usage (costs.workloads)",
   styne: "https://docs.styne.ai/billing",
+  tesser: "https://tesser.sh/pricing",
   styneTiers: "https://docs.styne.ai/pause-tiers",
   modal: "https://modal.com/pricing",
   modalResources: "https://modal.com/docs/guide/sandbox-resources",
@@ -692,6 +693,37 @@ export const billingRules: readonly BillingRule[] = [
     notes: [
       "Published per-size rates from 2026-11-20, after the plan's included VM hours; plan fees excluded.",
       "Styne sleeps a running sandbox when nothing started in it runs, and stops metering it then; estimates price the whole running time, an upper bound.",
+    ],
+  },
+  {
+    provider: "tesser",
+    product: null,
+    pricingKey: "tesser",
+    tariff: known(
+      { kind: "bundle", charges: "allocation" },
+      `${docs.tesser} (one hourly rate per size)`,
+    ),
+    billingStarts: unknown("Billed while awake; whether a launching box is billed is not stated"),
+    billingStops: unknown(
+      "Stops when the box sleeps or is removed; which removal event ends it is not stated",
+    ),
+    incrementSeconds: known(1, `${docs.tesser} (charged by the second a box is awake)`),
+    minimumSeconds: unknown("No minimum stated"),
+    perStartFeeUSD: unknown("No creation fee listed; absence is not confirmation"),
+    keepsCharging: known(
+      [],
+      `${docs.tesser} (a sleeping box, and so each adapter snapshot, is free)`,
+    ),
+    countsFileCacheAsMemory: allocationCache,
+    storage: known("included", `${docs.tesser} (the 40 GB disk comes with each size)`),
+    settledChargeSource: unknown("The public API has no per-box billing read"),
+    reportedKind: "estimate",
+    attribution: "none",
+    settlementMs: null,
+    confirmation: unconfirmed,
+    notes: [
+      "Published per-size rates for hosted boxes; plan fees and included credit excluded.",
+      "An idle box falls asleep after the org's sleep-after and stops billing; estimates price the whole awake lifetime, an upper bound.",
     ],
   },
   {
