@@ -3211,17 +3211,18 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
     "999962",
   );
 
-  // A delayed badCwd setup reply must not evict a replacement launch's cached fallback PID.
-  let releaseBadCwdReply!: () => void;
+  // A delayed badCwd setup reply (even if its ownership read already saw A's spec.json before B
+  // started) must not evict a replacement launch's cached fallback PID.
+  let releaseBadCwdSpecRead!: () => void;
 
-  const badCwdReplyGate = new Promise<void>((resolve) => {
-    releaseBadCwdReply = resolve;
+  const badCwdSpecReadGate = new Promise<void>((resolve) => {
+    releaseBadCwdSpecRead = resolve;
   });
 
-  let badCwdRanResolve!: () => void;
+  let badCwdSpecReadHitResolve!: () => void;
 
-  const badCwdRan = new Promise<void>((resolve) => {
-    badCwdRanResolve = resolve;
+  const badCwdSpecReadHit = new Promise<void>((resolve) => {
+    badCwdSpecReadHitResolve = resolve;
   });
 
   let releaseBadCwdB!: () => void;
@@ -3236,12 +3237,26 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
     badCwdBHitResolve = resolve;
   });
 
-  let delayBadCwdOnce = true;
+  let delayBadCwdSpecOnce = true;
   let failBadCwdPidBOnce = true;
 
   const badCwdRaceProvider = {
     ...baseProvider,
     close: async () => {},
+    files: {
+      ...baseProvider.files,
+      read: async (id: string, path: string) => {
+        const result = await baseProvider.files.read(id, path);
+
+        if (delayBadCwdSpecOnce && path.endsWith("/badcwd-race/spec.json")) {
+          delayBadCwdSpecOnce = false;
+          badCwdSpecReadHitResolve();
+          await badCwdSpecReadGate;
+        }
+
+        return result;
+      },
+    },
     exec: async (id: string, input: Parameters<typeof baseProvider.exec>[1]) => {
       if (
         failBadCwdPidBOnce &&
@@ -3252,19 +3267,7 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
         throw new SandboxError("B pid write failed", { code: "unavailable" });
       }
 
-      const res = await baseProvider.exec(id, input);
-
-      if (
-        delayBadCwdOnce &&
-        input.command.includes("/badcwd-race/spec.json") &&
-        res.exitCode === 74
-      ) {
-        delayBadCwdOnce = false;
-        badCwdRanResolve();
-        await badCwdReplyGate;
-      }
-
-      return res;
+      return baseProvider.exec(id, input);
     },
     startProcess: async () => {
       badCwdBHitResolve();
@@ -3285,7 +3288,8 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
     cwd: "/definitely-missing-dir",
   });
 
-  await badCwdRan;
+  // Pause A's isStillOwned() AFTER it has already read A's spec.json!
+  await badCwdSpecReadHit;
 
   // Replacement B launches cleanly, detaches, and fails PID write -> caches 999955.
   const bcBoxB = await connectSandbox(badCwdRaceProvider, bcBoxA.id);
@@ -3297,9 +3301,9 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
   releaseBadCwdB();
   await bcStartBCheck;
 
-  // Now A's delayed badCwd reply completes; it must NOT evict B's fallback PID 999955.
+  // Now A's delayed isStillOwned() returns true with A's stale spec.json; B's PID 999955 must survive!
   const bcStartACheck = expect(bcStartA).rejects.toMatchObject({ code: "aborted" });
-  releaseBadCwdReply();
+  releaseBadCwdSpecRead();
   await bcStartACheck;
 
   await using bcReattached = await connectSandbox(badCwdRaceProvider, bcBoxA.id);

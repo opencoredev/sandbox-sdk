@@ -1067,7 +1067,7 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     await initServer(server);
     const ac = new AbortController();
 
-    // First launch exits quickly while previewUrl() is held open.
+    // First launch stays alive until previewUrl() is held open, then exits deterministically.
     const first = server.handle(
       {
         jsonrpc: "2.0",
@@ -1075,13 +1075,18 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
         method: "tools/call",
         params: {
           name: "start_process",
-          arguments: { name: "gen-svc", command: "sleep 0.05", port: 8081 },
+          arguments: {
+            name: "gen-svc",
+            command: "while [ ! -f gen-svc-exit ]; do sleep 0.02; done",
+            port: 8081,
+          },
         },
       },
       { signal: ac.signal },
     );
 
     await previewEntered;
+    await box.files.write("/workspace/gen-svc-exit", "1");
 
     // Wait until the first process writes its exit file on its own.
     const deadline = Date.now() + 3000;

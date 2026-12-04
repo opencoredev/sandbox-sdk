@@ -1742,10 +1742,10 @@ export function makeProcesses(
             // The working directory is missing. Its cd error is already the process log.
             if (result.exitCode === recordExit.badCwd) {
               launched = false;
+              const seenGen = activeGeneration.get(options.name);
 
-              if (await isStillOwned()) {
+              if ((await isStillOwned()) && activeGeneration.get(options.name) === seenGen) {
                 gen = nextGen();
-                clearKnownPidBefore(options.name, gen);
                 activeGeneration.set(options.name, gen);
                 pinnedLaunchId = launchId;
                 controller?.state("failed");
