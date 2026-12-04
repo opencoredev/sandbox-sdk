@@ -187,7 +187,7 @@ if w=="in-place":
   except Exception:sys.exit(71)
   sys.exit(70)
  sys.exit(0)
-t="%s/.%s.%s.sdk-edit"%(os.path.dirname(p),os.path.basename(p),os.urandom(6).hex())
+t="%s/.sdk-edit.%s"%(os.path.dirname(p),os.urandom(12).hex())
 try:fd=os.open(t,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
 except Exception:sys.exit(70)
 try:
@@ -385,7 +385,7 @@ def copy_file_fd(spfd,sname,dpfd,dname,ow,mark_mutated):
  try:
   sst=os.fstat(sfd)
   if not stat.S_ISREG(sst.st_mode):sys.exit(5)
-  tmp=".%s.%s.sdk-cp"%(dname,os.urandom(6).hex())
+  tmp=".sdk-cp.%s"%(os.urandom(12).hex())
   ofd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|NOFOLLOW,0o600,dir_fd=dpfd)
   try:
    try:
@@ -531,7 +531,7 @@ try:
      dfd_check=os.open(dname,os.O_RDONLY|ODIR|NOFOLLOW,dir_fd=dpfd)
      try:validate_tree_fd(dfd_check)
      finally:os.close(dfd_check)
-    tmp=".%s.%s.sdk-cp"%(dname,os.urandom(6).hex())
+    tmp=".sdk-cp.%s"%(os.urandom(12).hex())
     os.mkdir(tmp,0o700,dir_fd=dpfd)
     tfd=os.open(tmp,os.O_RDONLY|ODIR|NOFOLLOW,dir_fd=dpfd)
     try:
@@ -571,7 +571,7 @@ try:
      mark()
      try:
       if dst is not None:
-       bak=".%s.%s.sdk-bak"%(dname,os.urandom(6).hex())
+       bak=".sdk-bak.%s"%(os.urandom(12).hex())
        os.replace(dname,bak,src_dir_fd=dpfd,dst_dir_fd=dpfd)
       os.replace(tmp,dname,src_dir_fd=dpfd,dst_dir_fd=dpfd)
      except BaseException:
@@ -663,7 +663,7 @@ try:
       os.unlink(sname,dir_fd=spfd)
      else:
       if dst is not None and stat.S_ISDIR(dst.st_mode):
-       bak=".%s.%s.sdk-mv"%(dname,os.urandom(6).hex())
+       bak=".sdk-mv.%s"%(os.urandom(12).hex())
        os.replace(dname,bak,src_dir_fd=dpfd,dst_dir_fd=dpfd)
       os.replace(sname,dname,src_dir_fd=spfd,dst_dir_fd=dpfd)
       if bak is not None:
@@ -685,7 +685,7 @@ try:
     except Exception:sys.exit(71)
    else:
     sfd=os.open(sname,os.O_RDONLY|ODIR|NOFOLLOW,dir_fd=spfd)
-    tmp=".%s.%s.sdk-mv"%(dname,os.urandom(6).hex())
+    tmp=".sdk-mv.%s"%(os.urandom(12).hex())
     try:
      os.mkdir(tmp,0o700,dir_fd=dpfd)
      tfd=os.open(tmp,os.O_RDONLY|ODIR|NOFOLLOW,dir_fd=dpfd)
@@ -716,7 +716,7 @@ try:
      mark()
      try:
       if dst is not None:
-       bak2=".%s.%s.sdk-bak"%(dname,os.urandom(6).hex())
+       bak2=".sdk-bak.%s"%(os.urandom(12).hex())
        os.replace(dname,bak2,src_dir_fd=dpfd,dst_dir_fd=dpfd)
       os.replace(tmp,dname,src_dir_fd=dpfd,dst_dir_fd=dpfd)
      except BaseException:

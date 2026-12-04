@@ -151,26 +151,50 @@ function reserveStreamName(
   };
 }
 
-// Share native process stop hooks across handles for the same (provider, sandboxId) so a
-// reconnected handle can stop a stream-backed process directly instead of falling back to shell kill.
-const sharedNativeHooks = new WeakMap<Provider, Map<string, Map<string, NativeProcess>>>();
+// Share native process stop hooks, stream operation locks, launch generations, and in-flight
+// launches across handles for the same (provider, sandboxId) so a reconnected handle serializes
+// start/stop/log/exit mutations against the original handle instead of racing on a per-handle lock.
+interface SharedProcessState {
+  native: Map<string, NativeProcess>;
+  streamOpQueues: Map<string, Promise<void>>;
+  activeGeneration: Map<string, number>;
+  nextGeneration: number;
+  inFlightLaunches: Map<string, InFlightLaunch>;
+}
 
-function nativeHooksFor(provider: Provider, sandboxId: string): Map<string, NativeProcess> {
-  let bySandbox = sharedNativeHooks.get(provider);
+interface InFlightLaunch {
+  launchId: string;
+  stopRequested: boolean;
+  stopGraceMs: number;
+  hookPromise: Promise<NativeProcess | undefined>;
+  resolveHook: (hook: NativeProcess | undefined) => void;
+  stopPromise?: Promise<void>;
+}
+
+const sharedProcessStates = new WeakMap<Provider, Map<string, SharedProcessState>>();
+
+function processStateFor(provider: Provider, sandboxId: string): SharedProcessState {
+  let bySandbox = sharedProcessStates.get(provider);
 
   if (!bySandbox) {
     bySandbox = new Map();
-    sharedNativeHooks.set(provider, bySandbox);
+    sharedProcessStates.set(provider, bySandbox);
   }
 
-  let hooks = bySandbox.get(sandboxId);
+  let state = bySandbox.get(sandboxId);
 
-  if (!hooks) {
-    hooks = new Map();
-    bySandbox.set(sandboxId, hooks);
+  if (!state) {
+    state = {
+      native: new Map(),
+      streamOpQueues: new Map(),
+      activeGeneration: new Map(),
+      nextGeneration: 0,
+      inFlightLaunches: new Map(),
+    };
+    bySandbox.set(sandboxId, state);
   }
 
-  return hooks;
+  return state;
 }
 
 export function makeProcesses(
@@ -181,24 +205,15 @@ export function makeProcesses(
   env: Record<string, string>,
 ) {
   const root = provider.processRecordRoot ?? "/tmp/.sandbox-sdk/procs";
-  const native = nativeHooksFor(provider, id);
+  const shared = processStateFor(provider, id);
+  const native = shared.native;
   const handles = new Map<string, ProcessHandle>();
-  const activeGeneration = new Map<string, number>();
-  let nextGeneration = 0;
-  const streamOpQueues = new Map<string, Promise<void>>();
+  const activeGeneration = shared.activeGeneration;
+  const nextGen = () => ++shared.nextGeneration;
+  const streamOpQueues = shared.streamOpQueues;
+  const inFlightLaunches = shared.inFlightLaunches;
 
-  type NativeHook = Awaited<ReturnType<NonNullable<Provider["startProcess"]>>>;
-
-  interface InFlightLaunch {
-    launchId: string;
-    stopRequested: boolean;
-    stopGraceMs: number;
-    hookPromise: Promise<NativeHook | undefined>;
-    resolveHook: (hook: NativeHook | undefined) => void;
-    stopPromise?: Promise<void>;
-  }
-
-  const inFlightLaunches = new Map<string, InFlightLaunch>();
+  type NativeHook = NativeProcess;
 
   const beginFlight = (name: string, launchId: string): InFlightLaunch => {
     let resolveHook!: (hook: NativeHook | undefined) => void;
@@ -235,7 +250,7 @@ export function makeProcesses(
         await hook.stop({ graceMs: flight.stopGraceMs });
 
         if (native.get(name) === hook) native.delete(name);
-        activeGeneration.set(name, ++nextGeneration);
+        activeGeneration.set(name, nextGen());
       })();
     }
 
@@ -797,8 +812,7 @@ export function makeProcesses(
 
               if (native.get(name) === hook) native.delete(name);
 
-              if (activeGeneration.get(name) === targetGen)
-                activeGeneration.set(name, ++nextGeneration);
+              if (activeGeneration.get(name) === targetGen) activeGeneration.set(name, nextGen());
             }
             // pid 0: no launcher recorded a process, so there is no group to signal.
             else if (current.pid > 0) {
@@ -1065,7 +1079,7 @@ export function makeProcesses(
 
       const launch = async (startSignal?: AbortSignal) => {
         const priorGen = activeGeneration.get(options.name);
-        const gen = ++nextGeneration;
+        const gen = nextGen();
         const launchId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
         const ownsController = () => activeGeneration.get(options.name) === gen;
 
@@ -1714,7 +1728,7 @@ export function makeProcesses(
                 if (ownsController()) {
                   controller?.state("exited");
                   controller?.ready(false);
-                  activeGeneration.set(options.name, ++nextGeneration);
+                  activeGeneration.set(options.name, nextGen());
                 }
               });
             } else {

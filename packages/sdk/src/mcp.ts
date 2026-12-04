@@ -771,8 +771,12 @@ export async function serveMcpStdio(
 
       if (activeMembers.length === 0) return;
 
-      if (inFlight.size + queue.length + activeMembers.length > maxInFlight + maxQueued) {
-        const busyErrors = activeMembers.map((item) => {
+      const available = Math.max(0, maxInFlight + maxQueued - inFlight.size - queue.length);
+      const admitted = activeMembers.slice(0, available);
+      const overflow = activeMembers.slice(available);
+
+      if (admitted.length === 0) {
+        const busyErrors = overflow.map((item) => {
           untrack(item);
 
           return jsonRpcError(
@@ -788,10 +792,24 @@ export async function serveMcpStdio(
       }
 
       const collected: (JsonObject | undefined)[] = Array.from({ length: activeMembers.length });
-      let remaining = activeMembers.length;
 
-      for (let index = 0; index < activeMembers.length; index++) {
+      for (let index = available; index < activeMembers.length; index++) {
         const item = activeMembers[index];
+
+        if (!item) continue;
+
+        untrack(item);
+        collected[index] = jsonRpcError(
+          isJsonObject(item.message) && isRequestId(item.message.id) ? item.message.id : null,
+          jsonRpcErrorCodes.serverBusy,
+          "Server busy",
+        );
+      }
+
+      let remaining = admitted.length;
+
+      for (let index = 0; index < admitted.length; index++) {
+        const item = admitted[index];
 
         if (!item) continue;
 

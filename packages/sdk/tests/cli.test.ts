@@ -9,6 +9,7 @@ import { describe, expect, test } from "vitest";
 import { z } from "zod";
 import { createSandbox } from "../src/index.js";
 import { memory } from "../src/memory.js";
+import type { Provider } from "../src/provider.js";
 import { isString } from "../src/shared/narrow.js";
 import { isPeerResolvable } from "../src/cli/providers.js";
 import { runCli, type CliIo } from "../src/cli/run.js";
@@ -1319,5 +1320,34 @@ describe("sandbox-sdk CLI", () => {
         server.close(() => resolveClose());
       });
     }
+  });
+
+  test("refuses --network when reusing an existing keyed sandbox", async () => {
+    const provider = memory();
+    await using existing = await createSandbox(provider, { key: "shared-net" });
+    let ran = false;
+
+    const guardedProvider: Provider = {
+      ...provider,
+      exec: async (id, input) => {
+        ran = true;
+
+        return provider.exec(id, input);
+      },
+    };
+
+    const { io, getStderr } = makeIo({
+      providers: { memory: () => guardedProvider },
+    });
+
+    const code = await runCli(
+      ["run", "--provider", "memory", "--key", "shared-net", "--network", "none", "echo hi"],
+      io,
+    );
+
+    expect(code).toBe(2);
+    expect(getStderr()).toContain("Cannot enforce --network none");
+    expect(ran).toBe(false);
+    expect((await provider.list({})).some((s) => s.id === existing.id)).toBe(true);
   });
 });

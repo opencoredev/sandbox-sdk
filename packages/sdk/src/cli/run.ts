@@ -928,6 +928,13 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
           signal: io.signal,
         });
 
+        if (networkRaw !== undefined && !box.created) {
+          await box.close().catch(() => {});
+          throw new UsageError(
+            `Cannot enforce --network ${networkRaw} on existing keyed sandbox "${args.values.key ?? ""}". Omit --key to create an isolated sandbox or destroy the existing one first.`,
+          );
+        }
+
         let brokenPipe = false;
 
         const linked = linkSignals(io.signal, io.outputClosed, () => {

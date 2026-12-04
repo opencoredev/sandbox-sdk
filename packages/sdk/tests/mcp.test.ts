@@ -2702,20 +2702,68 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     };
 
     await using dsBox = await createSandbox(delayStopProvider);
+    await using dsReconnected = await connectSandbox(delayStopProvider, dsBox.id);
     const p1 = await dsBox.start("sleep 60", { name: "ds-svc" });
     const pendingStop1 = p1.stop({ graceMs: 0 });
     await firstStopStarted;
     releaseFirstWait();
     await new Promise((r) => setTimeout(r, 30));
 
-    const p2 = await dsBox.start("sleep 60", { name: "ds-svc" });
+    // Replacement started through a reconnected handle shares the per-sandbox stream lock.
+    const p2 = await dsReconnected.start("sleep 60", { name: "ds-svc" });
     releaseFirstStop();
     await pendingStop1;
 
-    const dsInfo = (await dsBox.processes()).find((entry) => entry.name === "ds-svc");
+    const dsInfo = (await dsReconnected.processes()).find((entry) => entry.name === "ds-svc");
     expect(dsInfo?.status).toBe("running");
     expect(dsInfo?.exitCode).toBeNull();
     await p2.stop({ graceMs: 0 });
-    void qBox;
+
+    // Partial batch admission: admit the members that fit and mark only overflow as Server busy.
+    const partialOut: string[] = [];
+    const partialServer = createSandboxMcpServer(qBox);
+
+    async function* partialBatchStream() {
+      yield (
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: "test", version: "1.0" },
+          },
+        }) + "\n"
+      );
+      await new Promise((r) => setTimeout(r, 40));
+      yield (
+        JSON.stringify([
+          { jsonrpc: "2.0", id: "b1", method: "ping" },
+          { jsonrpc: "2.0", id: "b2", method: "ping" },
+          { jsonrpc: "2.0", id: "b3", method: "ping" },
+        ]) + "\n"
+      );
+    }
+
+    await serveMcpStdio(partialServer, {
+      input: partialBatchStream(),
+      maxInFlight: 2,
+      maxQueued: 0,
+      write: (line) => {
+        partialOut.push(line);
+      },
+    });
+
+    const batchReplyLine = partialOut
+      .map((line) => line.trim())
+      .find((line) => line.startsWith("["));
+
+    expect(batchReplyLine).toBeDefined();
+    const batchReply = expectObjectArray(JSON.parse(batchReplyLine ?? "[]"));
+    expect(batchReply).toHaveLength(3);
+    expect(batchReply[0]).toMatchObject({ id: "b1", result: {} });
+    expect(batchReply[1]).toMatchObject({ id: "b2", result: {} });
+    expect(batchReply[2]).toMatchObject({ id: "b3", error: { code: -32000 } });
   });
 });

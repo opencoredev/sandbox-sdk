@@ -359,7 +359,12 @@ export async function createSandbox(
         const oid = owned.id;
 
         commitRollback = (reconcile) =>
-          rollbackOwnedSandbox(provider, oid, options, reconcile, () => handle.close());
+          reconcile
+            ? rollbackOwnedSandbox(provider, oid, options, true, () => handle.close())
+            : handle.close().then(
+                () => true,
+                () => true,
+              );
       } else {
         commitRollback = () =>
           handle.close().then(
@@ -390,8 +395,12 @@ export async function createSandbox(
               options.key,
               {
                 ...options,
-                onLockFailure: () => commitRollback?.(false) ?? Promise.resolve(true),
-                onPostCommitAbort: () => commitRollback?.(true) ?? Promise.resolve(true),
+                // Lock failed after callback returned: reconcile via withLock before destroying so
+                // we never erase a replacement mapping written by another host.
+                onLockFailure: () => commitRollback?.(true) ?? Promise.resolve(true),
+                // Lock committed and released before abort was observed: another client may already
+                // own the shared keyed sandbox, so close only our handle without destroying it.
+                onPostCommitAbort: () => commitRollback?.(false) ?? Promise.resolve(true),
               },
               acquire,
             )

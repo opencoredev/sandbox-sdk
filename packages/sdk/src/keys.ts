@@ -307,13 +307,8 @@ export async function withKeyLock<T>(
 
             if (outcome) {
               if (signal?.aborted) {
-                const cleaned = (await options.onPostCommitAbort?.().catch(() => false)) ?? true;
-                once(
-                  reject,
-                  abortErr(
-                    cleaned ? "Sandbox cleaned up." : "Cleanup unconfirmed; inspect your provider.",
-                  ),
-                );
+                await options.onPostCommitAbort?.().catch(() => {});
+                once(reject, abortErr("Committed before abort; local handle closed."));
               } else {
                 once(resolve, outcome.value);
               }

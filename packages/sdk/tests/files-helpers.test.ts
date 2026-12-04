@@ -1012,4 +1012,20 @@ describe("files.append, files.copy, files.move, files.chmod", () => {
     ).rejects.toMatchObject({ code: "unsupported" });
     expect(await refuseBox.files.exists("new-refused.txt")).toBe(false);
   });
+
+  test("handles 255-byte destination basenames on guest copy and move without ENAMETOOLONG", async () => {
+    const provider = await shellProvider();
+
+    await using box = await createSandbox(provider);
+    await box.files.write("src.txt", "max-len-payload");
+    const longCopy = "a".repeat(255);
+    const longMove = "b".repeat(255);
+
+    await box.files.copy("src.txt", longCopy);
+    expect(await box.files.read(longCopy)).toBe("max-len-payload");
+
+    await box.files.move(longCopy, longMove);
+    expect(await box.files.exists(longCopy)).toBe(false);
+    expect(await box.files.read(longMove)).toBe("max-len-payload");
+  });
 });

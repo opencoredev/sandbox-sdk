@@ -1749,7 +1749,8 @@ test("createSandbox handles microtask abort races, destroy failure on abort, key
 
   await recovered.destroy();
 
-  // Post-callback abort before withLock resolves cleans up both locator and sandbox.
+  // Post-callback abort after withLock commits closes only the local handle without destroying
+  // the committed shared keyed sandbox, so another client acquiring the key keeps its live box.
   const basePostCommit = memory();
   const pcProvider: Provider = { ...basePostCommit, keyMode: "best-effort" };
   const pcMap = new Map<string, string>();
@@ -1767,10 +1768,40 @@ test("createSandbox handles microtask abort races, destroy failure on abort, key
 
   const acPc = new AbortController();
 
+  const pcLocator = {
+    get: async (k: string) => pcMap.get(k),
+    set: async (k: string, id: string) => {
+      pcMap.set(k, id);
+    },
+    delete: async (k: string) => {
+      pcMap.delete(k);
+    },
+    withLock: async <T>(_k: string, fn: () => Promise<T>) => {
+      const res = await fn();
+      pcEntered();
+      await pcGate;
+
+      return res;
+    },
+  };
+
   const pcCall = createSandbox(pcProvider, {
     key: "pc-key",
     keyMode: "exact",
     signal: acPc.signal,
+    locator: pcLocator,
+  });
+
+  await pcStarted;
+  acPc.abort();
+  releasePostCommit();
+  await expect(pcCall).rejects.toMatchObject({ code: "aborted" });
+  expect(pcMap.has("pc-key")).toBe(true);
+  expect((await basePostCommit.list({})).length).toBe(1);
+
+  const pcSecond = await createSandbox(pcProvider, {
+    key: "pc-key",
+    keyMode: "exact",
     locator: {
       get: async (k) => pcMap.get(k),
       set: async (k, id) => {
@@ -1779,22 +1810,50 @@ test("createSandbox handles microtask abort races, destroy failure on abort, key
       delete: async (k) => {
         pcMap.delete(k);
       },
-      withLock: async (_k, fn) => {
-        const res = await fn();
-        pcEntered();
-        await pcGate;
-
-        return res;
-      },
+      withLock: async (_k, fn) => fn(),
     },
   });
 
-  await pcStarted;
-  acPc.abort();
-  releasePostCommit();
-  await expect(pcCall).rejects.toMatchObject({ code: "aborted" });
-  expect(pcMap.has("pc-key")).toBe(false);
-  expect(await basePostCommit.list({})).toEqual([]);
+  expect(pcSecond.id).toBe(pcMap.get("pc-key"));
+  await pcSecond.destroy();
+
+  // Lock failure after callback returned reconciles via withLock and never deletes a replacement
+  // mapping published by another host after the first lock rejected.
+  const baseFailLock = memory();
+  const flProvider: Provider = { ...baseFailLock, keyMode: "best-effort" };
+  const flMap = new Map<string, string>();
+  let lockCalls = 0;
+
+  await expect(
+    createSandbox(flProvider, {
+      key: "fl-key",
+      keyMode: "exact",
+      locator: {
+        get: async (k) => flMap.get(k),
+        set: async (k, id) => {
+          flMap.set(k, id);
+        },
+        delete: async (k) => {
+          flMap.delete(k);
+        },
+        withLock: async <T>(k: string, fn: () => Promise<T>): Promise<T> => {
+          lockCalls++;
+
+          if (lockCalls === 1) {
+            await fn();
+            // Simulate another host publishing a replacement before rollback runs.
+            flMap.set(k, "sbx-replacement");
+            throw new SandboxError("commit failed", { code: "unavailable", retryable: true });
+          }
+
+          return fn();
+        },
+      },
+    }),
+  ).rejects.toMatchObject({ code: "unavailable" });
+
+  expect(flMap.get("fl-key")).toBe("sbx-replacement");
+  expect(await baseFailLock.list({})).toEqual([]);
 
   // Non-retryable destroy failure on inline abort reports unconfirmed cleanup rather than "destroyed".
   const baseUnconfirmed = memory();
