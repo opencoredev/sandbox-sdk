@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { invalid } from "./errors.js";
 import type { JsonObject, JsonValue } from "./shared/json.js";
 import { isJsonObject } from "./shared/json.js";
@@ -88,7 +89,7 @@ const serverSingleHandler = new WeakMap<
   (message: JsonValue, context: McpRequestContext) => Promise<JsonObject | undefined>
 >();
 
-const stdioManagedSignals = new WeakSet<AbortSignal>();
+const stdioAdmittedServer = new AsyncLocalStorage<SandboxMcpServer>();
 
 function isSupportedProtocolVersion(value: string): value is McpProtocolVersion {
   return supportedProtocolVersions.some((version) => version === value);
@@ -412,8 +413,7 @@ export function createSandboxMcpServer(
 
     if (!expectsReply(entry)) return undefined;
 
-    if (context.signal && stdioManagedSignals.has(context.signal))
-      return handleSingle(entry, context);
+    if (stdioAdmittedServer.getStore() === server) return handleSingle(entry, context);
 
     if (inFlightCount >= maxInFlight) {
       if (waitQueue.length >= maxQueued) {
@@ -747,12 +747,12 @@ export async function serveMcpStdio(
     try {
       if (item.controller.signal.aborted || signal?.aborted) return undefined;
 
-      stdioManagedSignals.add(item.controller.signal);
-
       const response =
         item.singleOnly && singleHandler
           ? await singleHandler(item.message, { signal: item.controller.signal })
-          : await server.handle(item.message, { signal: item.controller.signal });
+          : await stdioAdmittedServer.run(server, () =>
+              server.handle(item.message, { signal: item.controller.signal }),
+            );
 
       return item.controller.signal.aborted || signal?.aborted ? undefined : response;
     } finally {

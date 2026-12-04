@@ -3173,9 +3173,10 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     await dBox1.start("sleep 60", { name: "leak-svc" });
     await dBox1.destroy();
 
-    await using dBox2 = await connectSandbox(disposeProv, dBox1.id);
+    const dBox2 = await connectSandbox(disposeProv, dBox1.id);
     await dBox2.process("leak-svc").stop({ graceMs: 0 });
     expect(staleHookStops).toBe(0);
+    await dBox2.close();
 
     // Destroying via an older closed handle whose idle state was pruned still clears the live state.
     const oldIdle = await connectSandbox(disposeProv, dBox1.id);
@@ -3268,31 +3269,59 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     expect(satReplies[1]).toMatchObject({ id: null, error: { code: -32600 } });
     expect(satReplies[2]).toMatchObject({ id: "overflow", error: { code: -32000 } });
 
-    // Wrapping public server.handle is still invoked for single messages over serveMcpStdio.
+    // Wrapping public server.handle with a derived AbortSignal still preserves independent stdio capacity.
     let wrappedCalls = 0;
-    const wrappedServer = createSandboxMcpServer(box);
+    const wrappedServer = createSandboxMcpServer(box, { maxInFlight: 1, maxQueued: 0 });
     const origHandle = wrappedServer.handle.bind(wrappedServer);
 
     wrappedServer.handle = (msg, ctx) => {
       wrappedCalls++;
 
-      return origHandle(msg, ctx);
+      const derived = ctx?.signal
+        ? AbortSignal.any([ctx.signal, AbortSignal.timeout(5_000)])
+        : AbortSignal.timeout(5_000);
+
+      return origHandle(msg, { signal: derived });
     };
 
     const stdioOut: string[] = [];
 
-    async function* singlePingStream() {
-      yield `${JSON.stringify({ jsonrpc: "2.0", id: "p1", method: "ping" })}\n`;
+    async function* deadlineStream() {
+      yield `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: "init",
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-06-18",
+          capabilities: {},
+          clientInfo: { name: "wrapped", version: "1.0.0" },
+        },
+      })}\n`;
+      await new Promise((r) => setTimeout(r, 15));
+      yield `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: "slow-stdio",
+        method: "tools/call",
+        params: { name: "run", arguments: { command: "echo ok" } },
+      })}\n${JSON.stringify({ jsonrpc: "2.0", id: "p1", method: "ping" })}\n`;
     }
 
     await serveMcpStdio(wrappedServer, {
-      input: singlePingStream(),
+      input: deadlineStream(),
+      maxInFlight: 2,
+      maxQueued: 0,
       write: (line) => {
         stdioOut.push(line);
       },
     });
 
-    expect(wrappedCalls).toBe(1);
-    expect(JSON.parse(stdioOut[0] ?? "{}")).toEqual({ jsonrpc: "2.0", id: "p1", result: {} });
+    expect(wrappedCalls).toBe(3);
+    const stdioReplies = stdioOut.map((line) => expectObject(JSON.parse(line)));
+    expect(stdioReplies.find((r) => r.id === "slow-stdio")).toHaveProperty("result");
+    expect(stdioReplies.find((r) => r.id === "p1")).toEqual({
+      jsonrpc: "2.0",
+      id: "p1",
+      result: {},
+    });
   });
 });

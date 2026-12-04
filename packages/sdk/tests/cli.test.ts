@@ -1528,12 +1528,14 @@ describe("sandbox-sdk CLI", () => {
       expect(abortedLive).toBe(true);
     }
 
-    // ANSI escape sequences inserted inside secrets or credential keywords are stripped before redaction.
+    // ANSI escape sequences (including colon-delimited SGR truecolor) are normalized identically across streaming and JSON.
     const ansiProvider: Provider = {
       ...base,
       exec: async (_id, opts) => {
         opts.onChunk({ stream: "stdout", text: "sk-\x1b[" });
         opts.onChunk({ stream: "stdout", text: "0mabcdef\nAPI_\x1b[31mKEY=sk-ansi-999\n" });
+        opts.onChunk({ stream: "stdout", text: "before\x1b[38:" });
+        opts.onChunk({ stream: "stdout", text: "2:255:0:0mafter\n" });
 
         return { exitCode: 0, timedOut: false };
       },
@@ -1547,7 +1549,7 @@ describe("sandbox-sdk CLI", () => {
     expect(
       await runCli(["run", "--provider", "memory", "--secret-env", "MY_TOK", "ansi"], ansiRunIo.io),
     ).toBe(0);
-    expect(ansiRunIo.getStdout()).toBe("[REDACTED]\nAPI_KEY=[REDACTED]\n");
+    expect(ansiRunIo.getStdout()).toBe("[REDACTED]\nAPI_KEY=[REDACTED]\nbeforeafter\n");
 
     const ansiJsonIo = makeIo({
       env: { MY_TOK: "sk-abcdef" },
@@ -1565,6 +1567,24 @@ describe("sandbox-sdk CLI", () => {
       .object({ result: z.object({ stdout: z.string() }) })
       .parse(JSON.parse(ansiJsonIo.getStdout()));
 
-    expect(parsedAnsiJson.result.stdout).toBe("[REDACTED]\nAPI_KEY=[REDACTED]\n");
+    expect(parsedAnsiJson.result.stdout).toBe("[REDACTED]\nAPI_KEY=[REDACTED]\nbeforeafter\n");
+
+    const ansiExecJsonIo = makeIo({
+      env: { MY_TOK: "sk-abcdef" },
+      providers: { memory: () => ansiProvider },
+    });
+
+    expect(
+      await runCli(
+        ["exec", "--provider", "memory", "--secret-env", "MY_TOK", "--json", edgeId, "ansi"],
+        ansiExecJsonIo.io,
+      ),
+    ).toBe(0);
+
+    const parsedAnsiExecJson = z
+      .object({ result: z.object({ stdout: z.string() }) })
+      .parse(JSON.parse(ansiExecJsonIo.getStdout()));
+
+    expect(parsedAnsiExecJson.result.stdout).toBe("[REDACTED]\nAPI_KEY=[REDACTED]\nbeforeafter\n");
   });
 });
