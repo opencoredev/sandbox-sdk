@@ -3323,7 +3323,6 @@ test("readiness polling aborts when a replacement starts after polling has begun
   const base = await shellProvider();
   let releaseLogReply!: () => void;
   let logReplyHit!: () => void;
-  let logDelayArmed = false;
   let pausedOnce = false;
 
   const logReplyGate = new Promise<void>((resolve) => {
@@ -3356,7 +3355,7 @@ test("readiness polling aborts when a replacement starts after polling has begun
           : input,
       );
 
-      if (logDelayArmed && !pausedOnce && isLogRead && captured.includes(" 143\n")) {
+      if (!pausedOnce && isLogRead && captured.includes(" 7\n")) {
         pausedOnce = true;
         logReplyHit();
         await logReplyGate;
@@ -3368,20 +3367,17 @@ test("readiness polling aborts when a replacement starts after polling has begun
 
   await using box = await createSandbox(raceProvider);
 
-  const startA = box.start("sleep 60", {
+  const startA = box.start("while [ ! -f exit-a ]; do sleep 0.01; done; exit 7", {
     name: "mid-ready",
     ready: { log: /ready/ },
     readyTimeoutMs: 5_000,
   });
 
-  // Wait until A is running, then stop A so A's next log page reads exit 143 ("failed"),
-  // and pause THAT completed reply until replacement B is already running.
   while (box.process("mid-ready").status !== "running") {
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
 
-  logDelayArmed = true;
-  await box.process("mid-ready").stop({ graceMs: 0 });
+  await box.files.write("exit-a", "1");
   await logReplyPaused;
 
   const procB = await box.start("printf 'ready\\n'; sleep 60", {
@@ -3510,4 +3506,195 @@ test("readiness polling aborts when a replacement starts after polling has begun
   const exitACheck = expect(exitStartA).rejects.toMatchObject({ code: "aborted" });
   releaseExitLog();
   await exitACheck;
+
+  // 4. Delayed "running" log reply cannot undo a completed shell stop().
+  const stopBase = await shellProvider();
+  let releaseRunningLog!: () => void;
+  let runningLogHit!: () => void;
+  let runningLogPausedOnce = false;
+
+  const runningLogGate = new Promise<void>((resolve) => {
+    releaseRunningLog = resolve;
+  });
+
+  const runningLogPaused = new Promise<void>((resolve) => {
+    runningLogHit = resolve;
+  });
+
+  const stopRaceProvider: Provider = {
+    ...stopBase,
+    exec: async (sandboxId, input) => {
+      const result = await stopBase.exec(sandboxId, input);
+
+      if (
+        !runningLogPausedOnce &&
+        input.command.includes("/tmp/.sandbox-sdk/procs/stop-log-race") &&
+        input.command.includes("printf '\\000'")
+      ) {
+        runningLogPausedOnce = true;
+        runningLogHit();
+        await runningLogGate;
+      }
+
+      return result;
+    },
+  };
+
+  await using stopBox = await createSandbox(stopRaceProvider);
+  const stopProc = await stopBox.start("sleep 60", { name: "stop-log-race" });
+  const staleLogs = stopProc.logs();
+  await runningLogPaused;
+
+  await stopProc.stop({ graceMs: 0 });
+  expect(stopProc.status).toBe("exited");
+
+  releaseRunningLog();
+  await staleLogs;
+  expect(stopProc.status).toBe("exited");
+
+  // 5. wait() seeing A's exit file just before replacement B starts must keep waiting for B
+  // rather than resolving with { exitCode: null, signal: null } while B is running.
+  const waitBase = await shellProvider();
+  let releaseWaitExists!: () => void;
+  let waitExistsHit!: () => void;
+  let armWaitPause = false;
+  let waitPausedOnce = false;
+
+  const waitExistsGate = new Promise<void>((resolve) => {
+    releaseWaitExists = resolve;
+  });
+
+  const waitExistsPaused = new Promise<void>((resolve) => {
+    waitExistsHit = resolve;
+  });
+
+  const waitRaceProvider: Provider = {
+    ...waitBase,
+    files: {
+      ...waitBase.files,
+      stat: async (sandboxId, path) => {
+        const info = await waitBase.files.stat(sandboxId, path);
+
+        if (armWaitPause && !waitPausedOnce && path === "/tmp/.sandbox-sdk/procs/wait-race/exit") {
+          waitPausedOnce = true;
+          waitExistsHit();
+          await waitExistsGate;
+        }
+
+        return info;
+      },
+    },
+  };
+
+  await using waitBox = await createSandbox(waitRaceProvider);
+  await waitBox.start("exit 3", { name: "wait-race" });
+
+  while (!(await waitBox.files.exists("/tmp/.sandbox-sdk/procs/wait-race/exit"))) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+
+  armWaitPause = true;
+  const waitPromise = waitBox.process("wait-race").wait({ timeoutMs: 5_000 });
+  await waitExistsPaused;
+
+  await waitBox.start("while [ ! -f exit-wait-b ]; do sleep 0.01; done; exit 9", {
+    name: "wait-race",
+  });
+
+  let settledEarly = false;
+  void waitPromise.then(() => {
+    settledEarly = true;
+  });
+
+  releaseWaitExists();
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  expect(settledEarly).toBe(false);
+
+  await waitBox.files.write("exit-wait-b", "1");
+  expect(await waitPromise).toEqual({ exitCode: 9, signal: null });
+
+  // 6. Transient spec.json read failure during readiness ownership verification surfaces
+  // outcome_unknown (not aborted), because the process may still be running.
+  const errBase = await shellProvider();
+  let failSpecOnce = true;
+
+  const errProvider: Provider = {
+    ...errBase,
+    files: {
+      ...errBase.files,
+      read: async (sandboxId, path) => {
+        if (failSpecOnce && path === "/tmp/.sandbox-sdk/procs/spec-err/spec.json") {
+          failSpecOnce = false;
+          throw new SandboxError("transient read error", { code: "provider" });
+        }
+
+        return errBase.files.read(sandboxId, path);
+      },
+    },
+  };
+
+  await using errBox = await createSandbox(errProvider);
+
+  await expect(
+    errBox.start("printf 'ready\\n'; sleep 60", {
+      name: "spec-err",
+      ready: { log: /ready/ },
+      readyTimeoutMs: 5_000,
+    }),
+  ).rejects.toMatchObject({ code: "outcome_unknown" });
+
+  await errBox.process("spec-err").stop({ graceMs: 0 });
+
+  // 7. If a process exits while readiness ownership verification is in flight, start()
+  // must reject with process_exited rather than publishing ready: true for a dead process.
+  const deadBase = await shellProvider();
+  let releaseDeadSpec!: () => void;
+  let deadSpecHit!: () => void;
+  let deadPausedOnce = false;
+
+  const deadSpecGate = new Promise<void>((resolve) => {
+    releaseDeadSpec = resolve;
+  });
+
+  const deadSpecPaused = new Promise<void>((resolve) => {
+    deadSpecHit = resolve;
+  });
+
+  const deadProvider: Provider = {
+    ...deadBase,
+    files: {
+      ...deadBase.files,
+      read: async (sandboxId, path) => {
+        if (!deadPausedOnce && path === "/tmp/.sandbox-sdk/procs/dead-ready/spec.json") {
+          deadPausedOnce = true;
+          deadSpecHit();
+          await deadSpecGate;
+        }
+
+        return deadBase.files.read(sandboxId, path);
+      },
+    },
+  };
+
+  await using deadBox = await createSandbox(deadProvider);
+
+  const deadStart = deadBox.start(
+    "printf 'ready\\n'; while [ ! -f kill-dead ]; do sleep 0.01; done; exit 11",
+    {
+      name: "dead-ready",
+      ready: { log: /ready/ },
+      readyTimeoutMs: 5_000,
+    },
+  );
+
+  await deadSpecPaused;
+  await deadBox.files.write("kill-dead", "1");
+
+  while (!(await deadBox.files.exists("/tmp/.sandbox-sdk/procs/dead-ready/exit"))) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+
+  const deadCheck = expect(deadStart).rejects.toMatchObject({ code: "process_exited" });
+  releaseDeadSpec();
+  await deadCheck;
 }, 30_000);

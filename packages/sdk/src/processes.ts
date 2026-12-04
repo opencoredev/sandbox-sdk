@@ -700,8 +700,14 @@ export function makeProcesses(
 
     if (existing) return existing;
     let status: ProcessInfo["status"] = "starting";
+    let statusGen = 0;
     let url: string | undefined;
     let ready = false;
+
+    const setStatus = (value: ProcessInfo["status"]) => {
+      status = value;
+      statusGen++;
+    };
 
     async function readEvents(options: { after?: string; maxBytes?: number } = {}) {
       const position = parseLineCursor(options.after).offset;
@@ -735,11 +741,13 @@ export function makeProcesses(
 
       let base: number, start: number, size: number, bytes: Uint8Array;
       const seenGen = activeGeneration.get(name);
+      const seenStatusGen = statusGen;
 
       if (streams) {
         const currentStatus = (await info(name)).status;
 
-        if (activeGeneration.get(name) === seenGen) status = currentStatus;
+        if (statusGen === seenStatusGen && activeGeneration.get(name) === seenGen)
+          setStatus(currentStatus);
         base = Number(await files.read(`${dir}/base`));
         size = (await files.stat(`${dir}/out.log`)).size;
         start = Math.max(0, (requested ?? base) - base - lookaround);
@@ -793,8 +801,8 @@ export function makeProcesses(
         if (code !== "running" && (code === undefined || !Number.isInteger(Number(code))))
           invalid("Invalid remote process status");
 
-        if (activeGeneration.get(name) === seenGen)
-          status = code === "running" ? "running" : Number(code) === 0 ? "exited" : "failed";
+        if (statusGen === seenStatusGen && activeGeneration.get(name) === seenGen)
+          setStatus(code === "running" ? "running" : Number(code) === 0 ? "exited" : "failed");
 
         if (
           newline < 0 ||
@@ -958,7 +966,7 @@ export function makeProcesses(
             } catch (error) {
               if (error instanceof SandboxError && error.code === "file_not_found") {
                 if (activeGeneration.get(name) === targetGen) {
-                  status = "exited";
+                  setStatus("exited");
                   ready = false;
                 }
 
@@ -1037,7 +1045,7 @@ export function makeProcesses(
                 clearKnownPid(name, targetLaunchId);
 
                 if (activeGeneration.get(name) === targetGen) {
-                  status = current.status;
+                  setStatus(current.status);
                   ready = false;
                 }
 
@@ -1056,7 +1064,7 @@ export function makeProcesses(
               }
 
               if (activeGeneration.get(name) === targetGen) {
-                status = current.status;
+                setStatus(current.status);
                 ready = false;
               }
 
@@ -1080,7 +1088,7 @@ export function makeProcesses(
                 .catch(() => {});
 
               if (activeGeneration.get(name) === targetGen) {
-                status = current.status;
+                setStatus(current.status);
                 ready = false;
               }
             });
@@ -1121,7 +1129,7 @@ export function makeProcesses(
             );
 
           if (activeGeneration.get(name) === targetGen) {
-            status = "exited";
+            setStatus("exited");
             ready = false;
           }
 
@@ -1176,7 +1184,7 @@ export function makeProcesses(
               return;
 
             if (activeGeneration.get(name) === targetGen) {
-              status = latest.status;
+              setStatus(latest.status);
               ready = false;
             }
 
@@ -1213,7 +1221,7 @@ export function makeProcesses(
               );
 
             if (activeGeneration.get(name) === targetGen) {
-              status = "exited";
+              setStatus("exited");
               ready = false;
             }
 
@@ -1237,7 +1245,7 @@ export function makeProcesses(
             );
 
           if (activeGeneration.get(name) === expectedGen) {
-            status = "exited";
+            setStatus("exited");
             ready = false;
           }
 
@@ -1272,7 +1280,7 @@ export function makeProcesses(
             .catch(() => {});
 
           if (activeGeneration.get(name) === expectedGen) {
-            status = "exited";
+            setStatus("exited");
             ready = false;
           }
         });
@@ -1465,7 +1473,32 @@ export function makeProcesses(
               const result = await safe(async () => {
                 let pollMs = waitPollMs.first;
 
-                while (!settled && !(await files.exists(`${dir}/exit`))) {
+                while (!settled) {
+                  if (await files.exists(`${dir}/exit`)) {
+                    if (settled) return null;
+
+                    const seenGen = activeGeneration.get(name);
+                    const seenStatusGen = statusGen;
+                    const current = await info(name);
+
+                    if (settled) return null;
+
+                    if (statusGen === seenStatusGen && activeGeneration.get(name) === seenGen)
+                      setStatus(current.status);
+
+                    if (current.exitCode !== null) {
+                      return {
+                        exitCode: current.exitCode,
+                        signal:
+                          current.exitCode === 143
+                            ? "SIGTERM"
+                            : current.exitCode === 137
+                              ? "SIGKILL"
+                              : null,
+                      };
+                    }
+                  }
+
                   if (settled) return null;
 
                   const left = deadline - Date.now();
@@ -1480,24 +1513,7 @@ export function makeProcesses(
                   pollMs = Math.min(pollMs * 2, waitPollMs.max);
                 }
 
-                if (settled) return null;
-
-                const seenGen = activeGeneration.get(name);
-                const current = await info(name);
-
-                if (settled) return null;
-
-                if (activeGeneration.get(name) === seenGen) status = current.status;
-
-                return {
-                  exitCode: current.exitCode,
-                  signal:
-                    current.exitCode === 143
-                      ? "SIGTERM"
-                      : current.exitCode === 137
-                        ? "SIGKILL"
-                        : null,
-                };
+                return null;
               });
 
               if (result !== null) finish(() => resolve(result));
@@ -1513,7 +1529,7 @@ export function makeProcesses(
     // Private launch state stays outside the serializable record.
     controllers.set(name, {
       state(value) {
-        status = value;
+        setStatus(value);
       },
       access(value) {
         url = value;
@@ -2726,11 +2742,37 @@ export function makeProcesses(
 
           const assertReadyOwned = async () => {
             assertOwned();
-            const stillOwned = await raceStartAbort(isStillOwned());
 
-            if (stillOwned === "aborted" || startSignal?.aborted) return await abortOwned();
+            let rawOutcome: string | "aborted";
 
-            if (!stillOwned)
+            try {
+              rawOutcome = await raceStartAbort(files.read(`${dir}/spec.json`));
+            } catch (error) {
+              if (startSignal?.aborted) return await abortOwned();
+
+              if (error instanceof SandboxError && (await isAbsent(error, `${dir}/spec.json`)))
+                throw new SandboxError("Process start aborted by stop().", { code: "aborted" });
+
+              throw new SandboxError(
+                `Process readiness outcome unknown for ${options.name}. Could not verify process ownership; the process may still be running. Check process status or call stop().`,
+                { code: "outcome_unknown", cause: redactor.error(error, provider.name, id) },
+              );
+            }
+
+            if (rawOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
+
+            let parsed: unknown;
+
+            try {
+              parsed = JSON.parse(rawOutcome);
+            } catch (error) {
+              throw new SandboxError(
+                `Process readiness outcome unknown for ${options.name}. Could not verify process ownership; the process may still be running. Check process status or call stop().`,
+                { code: "outcome_unknown", cause: redactor.error(error, provider.name, id) },
+              );
+            }
+
+            if (!isObject(parsed) || !("launchId" in parsed) || parsed.launchId !== launchId)
               throw new SandboxError("Process start aborted by stop().", { code: "aborted" });
             assertOwned();
           };
@@ -2838,6 +2880,25 @@ export function makeProcesses(
 
                 if (options.ready.log.test(readyTail)) {
                   await assertReadyOwned();
+
+                  const lateExitOutcome = await raceStartAbort(files.exists(`${dir}/exit`));
+
+                  if (lateExitOutcome === "aborted" || startSignal?.aborted)
+                    return await abortOwned();
+                  assertOwned();
+
+                  if (hookFailed && early === undefined && !lateExitOutcome) {
+                    throw new SandboxError(
+                      `Process readiness outcome unknown for ${options.name}. The provider monitor failed before readiness was confirmed. Check process status or call stop().`,
+                      { code: "outcome_unknown" },
+                    );
+                  }
+
+                  if (early !== undefined || lateExitOutcome) {
+                    exited = true;
+                    continue;
+                  }
+
                   controller?.ready(true);
 
                   return;
@@ -2876,6 +2937,8 @@ export function makeProcesses(
                     assertOwned();
                   }
 
+                  await assertReadyOwned();
+
                   const lateExitOutcome = await raceStartAbort(files.exists(`${dir}/exit`));
 
                   if (lateExitOutcome === "aborted" || startSignal?.aborted)
@@ -2894,7 +2957,6 @@ export function makeProcesses(
                     continue;
                   }
 
-                  await assertReadyOwned();
                   const access = previewOutcome;
                   controller?.access(access.url);
                   controller?.ready(true);
