@@ -77,6 +77,7 @@ const assignments = (value: string[]): Record<string, string> =>
  */
 const noDiskSize: ReadonlyMap<string, string> = new Map([
   ["archil", "Archil sandboxes have no disk size option (the root disk is fixed)"],
+  ["tesser", "tesser boxes have no disk size option (every size has a 40 GB disk)"],
 ]);
 
 const sizes = z

@@ -85,6 +85,7 @@ const allProviders = [
   "maritime",
   "buddy",
   "agent37",
+  "tesser",
   "beam",
   "archil",
   "microsandbox",
