@@ -2038,4 +2038,247 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
     code: "outcome_unknown",
   });
   expect(pausedStaleStops).toBe(0);
+
+  // Stream launch paused in files.exists() resuming DURING an in-flight provider.close() must wait
+  // for close() to commit and never let a reattached handle invoke the detached hook.
+  let releaseMidExists!: () => void;
+
+  const midExistsGate = new Promise<void>((resolve) => {
+    releaseMidExists = resolve;
+  });
+
+  let midExistsEntered!: () => void;
+
+  const midExistsHit = new Promise<void>((resolve) => {
+    midExistsEntered = resolve;
+  });
+
+  let releaseMidClose2!: () => void;
+
+  const midCloseGate2 = new Promise<void>((resolve) => {
+    releaseMidClose2 = resolve;
+  });
+
+  let midCloseEntered2!: () => void;
+
+  const midCloseHit2 = new Promise<void>((resolve) => {
+    midCloseEntered2 = resolve;
+  });
+
+  let midExistsDetached = false;
+  let midExistsStaleStops = 0;
+  let blockMidExists = true;
+  let midExistsStartEntered!: () => void;
+
+  const midExistsStarted = new Promise<void>((resolve) => {
+    midExistsStartEntered = resolve;
+  });
+
+  const midPausedStreamProvider = {
+    ...baseMem,
+    files: {
+      ...baseMem.files,
+      stat: async (id: string, path: string) => {
+        if (blockMidExists && path.endsWith("/mid-paused-exists/spec.json")) {
+          blockMidExists = false;
+          midExistsEntered();
+          await midExistsGate;
+        }
+
+        return baseMem.files.stat(id, path);
+      },
+    },
+    close: async () => {
+      midExistsDetached = true;
+      midCloseEntered2();
+      await midCloseGate2;
+    },
+    startProcess: async () => {
+      midExistsStartEntered();
+
+      return {
+        pid: 999_993,
+        wait: () => new Promise<{ exitCode: number | null; signal: string | null }>(() => {}),
+        stop: async () => {
+          midExistsStaleStops++;
+
+          if (midExistsDetached) await new Promise(() => {});
+        },
+      };
+    },
+  };
+
+  const mpBox = await createSandbox(midPausedStreamProvider);
+  const mpPendingStart = mpBox.start("sleep 60", { name: "mid-paused-exists" });
+  await midExistsHit;
+
+  const mpPendingClose = mpBox.close();
+  await midCloseHit2;
+  releaseMidExists();
+  await midExistsStarted;
+
+  await using mpReattached = await connectSandbox(midPausedStreamProvider, mpBox.id);
+
+  const mpStopCheck = expect(
+    mpReattached.process("mid-paused-exists").stop({ graceMs: 0 }),
+  ).rejects.toMatchObject({ code: "outcome_unknown" });
+
+  releaseMidClose2();
+  await mpPendingClose;
+  await mpPendingStart;
+  await mpStopCheck;
+  expect(midExistsStaleStops).toBe(0);
+
+  // Shell startProcess whose hook is detached while PID stays 0 must reject stop() with
+  // outcome_unknown and never falsely record exit 143 while the command is still alive.
+  let zeroPidDetached = false;
+  let zeroPidStaleStops = 0;
+
+  const zeroPidProvider = {
+    ...baseProvider,
+    close: async () => {
+      zeroPidDetached = true;
+    },
+    startProcess: async () => ({
+      pid: 0,
+      wait: () => new Promise<{ exitCode: number | null; signal: string | null }>(() => {}),
+      stop: async () => {
+        zeroPidStaleStops++;
+
+        if (zeroPidDetached) await new Promise(() => {});
+      },
+    }),
+  };
+
+  const zBox = await createSandbox(zeroPidProvider);
+  await zBox.start("sleep 60", { name: "zero-pid-detached" });
+  await zBox.close();
+
+  await using zReattached = await connectSandbox(zeroPidProvider, zBox.id);
+  await expect(zReattached.process("zero-pid-detached").stop({ graceMs: 0 })).rejects.toMatchObject(
+    { code: "outcome_unknown" },
+  );
+  expect(zeroPidStaleStops).toBe(0);
+
+  const zInfo = (await zReattached.processes()).find((item) => item.name === "zero-pid-detached");
+  expect(zInfo?.status).toBe("running");
+  expect(zInfo?.exitCode).toBeNull();
+
+  // Shell startProcess whose hook is detached while launch is in flight AND PID is 0 must also
+  // reject stop() with outcome_unknown rather than writing exit 143 while the command runs.
+  let releaseZeroFlight!: () => void;
+
+  const zeroFlightGate = new Promise<void>((resolve) => {
+    releaseZeroFlight = resolve;
+  });
+
+  let zeroFlightEntered!: () => void;
+
+  const zeroFlightHit = new Promise<void>((resolve) => {
+    zeroFlightEntered = resolve;
+  });
+
+  let zeroFlightDetached = false;
+
+  const zeroFlightProvider = {
+    ...baseProvider,
+    close: async () => {
+      zeroFlightDetached = true;
+    },
+    startProcess: async () => {
+      zeroFlightEntered();
+      await zeroFlightGate;
+
+      return {
+        pid: 0,
+        wait: () => new Promise<{ exitCode: number | null; signal: string | null }>(() => {}),
+        stop: async () => {
+          if (zeroFlightDetached) await new Promise(() => {});
+        },
+      };
+    },
+  };
+
+  const zfBox = await createSandbox(zeroFlightProvider);
+  const zfStart = zfBox.start("sleep 60", { name: "zero-flight-detached" });
+  await zeroFlightHit;
+  await zfBox.close();
+
+  await using zfReattached = await connectSandbox(zeroFlightProvider, zfBox.id);
+
+  const zfStopCheck = expect(
+    zfReattached.process("zero-flight-detached").stop({ graceMs: 0 }),
+  ).rejects.toMatchObject({ code: "outcome_unknown" });
+
+  const zfStartCheck = expect(zfStart).rejects.toMatchObject({ code: "outcome_unknown" });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  releaseZeroFlight();
+  await zfStartCheck;
+  await zfStopCheck;
+
+  const zfInfo = (await zfReattached.processes()).find(
+    (item) => item.name === "zero-flight-detached",
+  );
+
+  expect(zfInfo?.status).toBe("running");
+  expect(zfInfo?.exitCode).toBeNull();
+
+  // A stream process that exits normally during stop() must resolve cleanly rather than throwing
+  // outcome_unknown when exitRecorded deletes the native hook before stop() reads native.get().
+  let resolveNormalExit!: (value: { exitCode: number | null; signal: string | null }) => void;
+
+  const normalExitWait = new Promise<{ exitCode: number | null; signal: string | null }>(
+    (resolve) => {
+      resolveNormalExit = resolve;
+    },
+  );
+
+  let holdStopInfo = false;
+  let releaseStopInfo!: () => void;
+
+  const stopInfoGate = new Promise<void>((resolve) => {
+    releaseStopInfo = resolve;
+  });
+
+  let stopInfoHitResolve!: () => void;
+
+  const stopInfoHit = new Promise<void>((resolve) => {
+    stopInfoHitResolve = resolve;
+  });
+
+  const normalExitStreamProvider = {
+    ...baseMem,
+    files: {
+      ...baseMem.files,
+      read: async (id: string, path: string) => {
+        if (holdStopInfo && path.endsWith("/normal-exit-stream/spec.json")) {
+          holdStopInfo = false;
+          stopInfoHitResolve();
+          await stopInfoGate;
+        }
+
+        return baseMem.files.read(id, path);
+      },
+    },
+    startProcess: async () => ({
+      pid: 999_992,
+      wait: () => normalExitWait,
+      stop: async () => {
+        resolveNormalExit({ exitCode: 143, signal: "SIGTERM" });
+      },
+    }),
+  };
+
+  await using neBox = await createSandbox(normalExitStreamProvider);
+  const neProc = await neBox.start("echo done", { name: "normal-exit-stream" });
+  holdStopInfo = true;
+  const neStop = neProc.stop({ graceMs: 0 });
+  await stopInfoHit;
+  resolveNormalExit({ exitCode: 0, signal: null });
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  releaseStopInfo();
+  await neStop;
+  const neInfo = (await neBox.processes()).find((item) => item.name === "normal-exit-stream");
+  expect(neInfo?.exitCode).toBe(0);
+  expect(neProc.status).toBe("exited");
 });

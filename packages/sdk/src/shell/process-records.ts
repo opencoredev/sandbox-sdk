@@ -80,6 +80,7 @@ export function stopOwnedScript(input: {
   graceMs: number;
   signalPid?: boolean;
   onlyIfExited?: boolean;
+  requirePid?: boolean;
   exitCode?: number;
   keepRedact?: boolean;
 }): string {
@@ -113,9 +114,10 @@ export function stopOwnedScript(input: {
   lines.push(`if [ -f ${file.exit} ]; then ${cleanRedact}exit 0; fi`);
 
   if (input.signalPid !== false) {
+    const missingPidAction = input.requirePid ? "else exit 1; " : "";
     lines.push(
       `p=$(cat ${file.pid} 2>/dev/null || echo 0)`,
-      `if [ -n "$p" ] && [ "$p" -gt 0 ] 2>/dev/null; then command -v kill >/dev/null 2>&1 || exit 127; kill -TERM -"$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null || true; i=0; while (kill -0 -"$p" 2>/dev/null || kill -0 "$p" 2>/dev/null) && [ "$i" -lt ${steps} ]; do sleep .05; i=$((i+1)); done; kill -KILL -"$p" 2>/dev/null || kill -KILL "$p" 2>/dev/null || true; (kill -0 -"$p" 2>/dev/null || kill -0 "$p" 2>/dev/null) && exit 1 || true; fi`,
+      `if [ -n "$p" ] && [ "$p" -gt 0 ] 2>/dev/null; then command -v kill >/dev/null 2>&1 || exit 127; kill -TERM -"$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null || true; i=0; while (kill -0 -"$p" 2>/dev/null || kill -0 "$p" 2>/dev/null) && [ "$i" -lt ${steps} ]; do sleep .05; i=$((i+1)); done; kill -KILL -"$p" 2>/dev/null || kill -KILL "$p" 2>/dev/null || true; (kill -0 -"$p" 2>/dev/null || kill -0 "$p" 2>/dev/null) && exit 1 || true; ${missingPidAction}fi`,
     );
   }
 

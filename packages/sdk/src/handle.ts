@@ -842,18 +842,19 @@ export async function makeHandle<N>(
         // Advance the close epoch before provider.close() detaches provider-local monitors so any
         // pre-close hooks or in-flight launches are invalidated once close commits, while launches
         // started by a concurrent reattach keep a newer epoch and remain live.
-        const closeMark = last && provider.close ? processes.beginProviderClose() : undefined;
+        const closeToken = last && provider.close ? processes.beginProviderClose() : undefined;
 
         try {
           if (last) await provider.close?.(info.id);
         } catch (error) {
+          if (closeToken) processes.cancelProviderClose(closeToken);
           holding = true;
           attachHandle(provider, info.id);
           throw error;
         }
 
         files[Symbol.dispose]();
-        processes.dispose(false, closeMark);
+        processes.dispose(false, closeToken);
         closed = true;
       })().finally(() => {
         closing = undefined;

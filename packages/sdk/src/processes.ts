@@ -160,6 +160,12 @@ interface NativeEntry {
   closeSeq: number;
 }
 
+interface PendingCloseToken {
+  readonly mark: number;
+  readonly promise: Promise<void>;
+  resolve: () => void;
+}
+
 interface SharedProcessState {
   native: Map<string, NativeEntry>;
   streamOpQueues: Map<string, Promise<void>>;
@@ -170,11 +176,13 @@ interface SharedProcessState {
   activeStarts: number;
   closeSeq: number;
   closedThrough: number;
+  pendingCloses: Set<PendingCloseToken>;
 }
 
 interface InFlightLaunch {
   launchId: string;
   gen: number;
+  closeSeq: number;
   stopRequested: boolean;
   stopGraceMs: number;
   hookPromise: Promise<NativeProcess | undefined>;
@@ -206,6 +214,7 @@ function processStateFor(provider: Provider, sandboxId: string): SharedProcessSt
       activeStarts: 0,
       closeSeq: 0,
       closedThrough: 0,
+      pendingCloses: new Set(),
     };
     bySandbox.set(sandboxId, state);
   }
@@ -244,7 +253,8 @@ function pruneProcessStateIfIdle(provider: Provider, sandboxId: string, state: S
     state.activeStarts > 0 ||
     state.native.size > 0 ||
     state.inFlightLaunches.size > 0 ||
-    state.streamOpQueues.size > 0
+    state.streamOpQueues.size > 0 ||
+    state.pendingCloses.size > 0
   )
     return;
   clearProcessState(provider, sandboxId, state);
@@ -277,9 +287,39 @@ export function makeProcesses(
     }
   };
 
-  const beginProviderClose = (): number => ++shared.closeSeq;
+  const beginProviderClose = (): PendingCloseToken => {
+    const mark = ++shared.closeSeq;
+    let resolve!: () => void;
 
-  const dispose = (force: boolean, closeMark?: number) => {
+    const promise = new Promise<void>((done) => {
+      resolve = done;
+    });
+
+    const token: PendingCloseToken = { mark, promise, resolve };
+    shared.pendingCloses.add(token);
+
+    return token;
+  };
+
+  const cancelProviderClose = (token: PendingCloseToken) => {
+    shared.pendingCloses.delete(token);
+    token.resolve();
+  };
+
+  const awaitPendingClosesAfter = async (epoch: number) => {
+    while (true) {
+      const blocking: Promise<void>[] = [];
+
+      for (const token of shared.pendingCloses) {
+        if (epoch < token.mark) blocking.push(token.promise);
+      }
+
+      if (blocking.length === 0) return;
+      await Promise.all(blocking);
+    }
+  };
+
+  const dispose = (force: boolean, closeToken?: PendingCloseToken) => {
     handles.clear();
 
     if (!disposed) {
@@ -288,21 +328,36 @@ export function makeProcesses(
     }
 
     if (force) {
+      if (closeToken) {
+        shared.pendingCloses.delete(closeToken);
+        closeToken.resolve();
+      }
+
       clearProcessState(provider, id, shared, true);
     } else {
-      if (closeMark !== undefined) {
-        shared.closedThrough = Math.max(shared.closedThrough, closeMark);
+      if (closeToken) {
+        shared.closedThrough = Math.max(shared.closedThrough, closeToken.mark);
 
         for (const [name, entry] of native) {
-          if (entry.closeSeq < shared.closedThrough) native.delete(name);
+          if (entry.closeSeq < shared.closedThrough) {
+            native.delete(name);
+          }
         }
+
+        shared.pendingCloses.delete(closeToken);
+        closeToken.resolve();
       }
 
       pruneProcessStateIfIdle(provider, id, shared);
     }
   };
 
-  const beginFlight = (name: string, launchId: string, gen: number): InFlightLaunch => {
+  const beginFlight = (
+    name: string,
+    launchId: string,
+    gen: number,
+    closeSeq: number,
+  ): InFlightLaunch => {
     let resolveHook!: (hook: NativeHook | undefined) => void;
 
     const hookPromise = new Promise<NativeHook | undefined>((resolve) => {
@@ -312,6 +367,7 @@ export function makeProcesses(
     const flight: InFlightLaunch = {
       launchId,
       gen,
+      closeSeq,
       stopRequested: false,
       stopGraceMs: 1000,
       hookPromise,
@@ -794,11 +850,19 @@ export function makeProcesses(
             }
 
             if (arrived.hook) {
-              await stopFlightHook(name, flight, arrived.hook);
+              if (flight.closeSeq < shared.closeSeq) {
+                await awaitPendingClosesAfter(flight.closeSeq);
+              }
 
-              if (flight.postStopGen !== undefined) expectedGen = flight.postStopGen;
-              stoppedHook = true;
-              break;
+              if (flight.closeSeq < shared.closedThrough) {
+                deleteNativeHook(name, arrived.hook);
+              } else {
+                await stopFlightHook(name, flight, arrived.hook);
+
+                if (flight.postStopGen !== undefined) expectedGen = flight.postStopGen;
+                stoppedHook = true;
+                break;
+              }
             }
 
             // Launch failed, aborted, or had its native hook detached by provider.close().
@@ -918,9 +982,10 @@ export function makeProcesses(
         // across launchId verification, signalling, exit recording, and redaction file removal.
         if (!stoppedHook && !streams && !native.get(name) && !inFlightLaunches.has(name)) {
           const graceMs = options.graceMs ?? 1000;
+          const requirePid = Boolean(provider.startProcess);
 
           const stopRes = await runStopScript(
-            stopOwnedScript({ dir, launchId: targetLaunchId, graceMs }),
+            stopOwnedScript({ dir, launchId: targetLaunchId, graceMs, requirePid }),
             `Process stop outcome unknown for ${name}. Termination of PID ${current.pid} could not be confirmed.`,
             Math.max(10_000, graceMs + 5_000),
           );
@@ -955,7 +1020,12 @@ export function makeProcesses(
             );
           }
 
-          const entry = native.get(name);
+          let entry = native.get(name);
+
+          if (entry && entry.closeSeq < shared.closeSeq) {
+            await awaitPendingClosesAfter(entry.closeSeq);
+            entry = native.get(name);
+          }
 
           if (entry) {
             if (entry.launchId !== targetLaunchId) return;
@@ -969,10 +1039,52 @@ export function makeProcesses(
               activeGeneration.set(name, expectedGen);
             }
           } else if (streams) {
-            throw new SandboxError(
-              `Process stop outcome unknown for ${name}. No active native monitor is available to stop this process. Check process status or destroy the sandbox.`,
-              { code: "outcome_unknown" },
+            if (isReplaced()) return;
+
+            const latest = await info(name);
+
+            if (latest.exitCode === null) {
+              throw new SandboxError(
+                `Process stop outcome unknown for ${name}. No active native monitor is available to stop this process. Check process status or destroy the sandbox.`,
+                { code: "outcome_unknown" },
+              );
+            }
+
+            if (targetLaunchId !== undefined && (await readRecordLaunchId()) !== targetLaunchId)
+              return;
+
+            if (activeGeneration.get(name) === targetGen) {
+              status = latest.status;
+              ready = false;
+            }
+
+            return;
+          } else {
+            // A pre-close native hook was detached while awaiting an in-flight provider.close():
+            // stop via the guest shell path with requirePid so PID 0 never falsely records exit 143.
+            const graceMs = options.graceMs ?? 1000;
+            const requirePid = Boolean(provider.startProcess);
+
+            const stopRes = await runStopScript(
+              stopOwnedScript({ dir, launchId: targetLaunchId, graceMs, requirePid }),
+              `Process stop outcome unknown for ${name}. Termination of PID ${current.pid} could not be confirmed.`,
+              Math.max(10_000, graceMs + 5_000),
             );
+
+            if (stopRes.exitCode === 42) return;
+
+            if (stopRes.timedOut || stopRes.exitCode !== 0)
+              throw new SandboxError(
+                `Process stop outcome unknown for ${name}. Termination of PID ${current.pid} could not be confirmed.`,
+                { code: "outcome_unknown" },
+              );
+
+            if (activeGeneration.get(name) === targetGen) {
+              status = "exited";
+              ready = false;
+            }
+
+            return;
           }
         }
 
@@ -1324,16 +1436,23 @@ export function makeProcesses(
         );
       const launchCloseSeq = shared.closeSeq;
       const dir = nameOf(options.name);
+      shared.activeStarts++;
 
-      if (streams && provider.startProcess) {
-        try {
-          if ((await files.exists(`${dir}/spec.json`)) && !(await files.exists(`${dir}/exit`)))
-            invalid(`Process ${options.name} is already running`);
-        } catch (error) {
-          if (options.signal?.aborted)
-            throw new SandboxError("Process start aborted.", { code: "aborted" });
-          throw error;
+      try {
+        if (streams && provider.startProcess) {
+          try {
+            if ((await files.exists(`${dir}/spec.json`)) && !(await files.exists(`${dir}/exit`)))
+              invalid(`Process ${options.name} is already running`);
+          } catch (error) {
+            if (options.signal?.aborted)
+              throw new SandboxError("Process start aborted.", { code: "aborted" });
+            throw error;
+          }
         }
+      } catch (error) {
+        shared.activeStarts = Math.max(0, shared.activeStarts - 1);
+        pruneProcessStateIfIdle(provider, id, shared);
+        throw error;
       }
 
       const handle = process(options.name);
@@ -1349,8 +1468,6 @@ export function makeProcesses(
       let pinnedLaunchId: string | undefined;
 
       const launch = async (startSignal?: AbortSignal) => {
-        shared.activeStarts++;
-
         try {
           await launchInner(startSignal, launchCloseSeq);
         } finally {
@@ -1429,7 +1546,7 @@ export function makeProcesses(
           pinnedLaunchId = launchId;
           controller?.state("starting");
           controller?.ready(false);
-          streamFlight = beginFlight(options.name, launchId, gen);
+          streamFlight = beginFlight(options.name, launchId, gen, launchCloseSeq);
 
           try {
             await withStreamLock(options.name, async () => {
@@ -1617,7 +1734,7 @@ export function makeProcesses(
           });
 
           let hook: Awaited<ReturnType<NonNullable<Provider["startProcess"]>>>;
-          const flight = streamFlight ?? beginFlight(options.name, launchId, gen);
+          const flight = streamFlight ?? beginFlight(options.name, launchId, gen, launchCloseSeq);
           streamFlight = undefined;
 
           if (flight.stopRequested) {
@@ -1667,7 +1784,7 @@ export function makeProcesses(
             throw error;
           }
 
-          const streamHookDetached = launchCloseSeq < shared.closedThrough;
+          let streamHookDetached = launchCloseSeq < shared.closedThrough;
 
           if (streamHookDetached) {
             finishFlight(options.name, flight, undefined);
@@ -1678,7 +1795,13 @@ export function makeProcesses(
           }
 
           if (flight.stopRequested) {
+            if (launchCloseSeq < shared.closeSeq) {
+              await awaitPendingClosesAfter(launchCloseSeq);
+              streamHookDetached = launchCloseSeq < shared.closedThrough;
+            }
+
             if (streamHookDetached) {
+              deleteNativeHook(options.name, hook);
               throw new SandboxError(
                 `Process stop outcome unknown for ${options.name}. The provider monitor was detached before termination could be confirmed. Check process status or destroy the sandbox.`,
                 { code: "outcome_unknown" },
@@ -1716,6 +1839,16 @@ export function makeProcesses(
           try {
             await files.write(`${dir}/pid`, String(hook.pid));
           } catch (error) {
+            await awaitPendingClosesAfter(launchCloseSeq);
+
+            if (streamHookDetached || launchCloseSeq < shared.closedThrough) {
+              deleteNativeHook(options.name, hook);
+              throw new SandboxError(
+                "Process start failed while recording PID, and the provider monitor was detached before termination could be confirmed. Check process status or destroy the sandbox.",
+                { code: "outcome_unknown", cause: redactor.error(error, provider.name, id) },
+              );
+            }
+
             try {
               await hook.stop({ graceMs: 0 });
             } catch (stopError) {
@@ -1799,9 +1932,14 @@ export function makeProcesses(
           // Set while the launch call is in flight, whose lost reply may hide a running supervisor.
           let launching = false;
           let stoppedByFlight = false;
+          let detachedShellHook = false;
           let activeFlight: InFlightLaunch | undefined;
 
           try {
+            if (provider.startProcess) {
+              activeFlight = beginFlight(options.name, launchId, gen, launchCloseSeq);
+            }
+
             const sed = redactionSedScript(guestSecrets);
 
             if (!provider.files.writeSupportsMode) {
@@ -1827,9 +1965,51 @@ export function makeProcesses(
 
             launching = true;
 
-            if (provider.startProcess) {
-              const flight = beginFlight(options.name, launchId, gen);
-              activeFlight = flight;
+            if (provider.startProcess && activeFlight) {
+              const flight = activeFlight;
+
+              if (flight.stopRequested) {
+                stoppedByFlight = true;
+
+                let preRes: Awaited<ReturnType<typeof exec>>;
+
+                try {
+                  preRes = await exec(
+                    stopOwnedScript({ dir, launchId, graceMs: 0, signalPid: false }),
+                  );
+                } catch (preError) {
+                  finishFlight(options.name, flight, undefined);
+                  activeFlight = undefined;
+                  throw new SandboxError(
+                    "Process stop was requested before launch, and finalizing the stopped process record failed. Check process status or call stop() before retrying.",
+                    {
+                      code: "outcome_unknown",
+                      cause: redactor.error(preError, provider.name, id),
+                    },
+                  );
+                }
+
+                finishFlight(options.name, flight, undefined);
+                activeFlight = undefined;
+
+                if (preRes.timedOut || (preRes.exitCode !== 0 && preRes.exitCode !== 42)) {
+                  throw new SandboxError(
+                    "Process stop was requested before launch, and finalizing the stopped process record could not be confirmed. Check process status or call stop() before retrying.",
+                    { code: "outcome_unknown" },
+                  );
+                }
+
+                if (
+                  ownsController() ||
+                  (flight.postStopGen !== undefined &&
+                    activeGeneration.get(options.name) === flight.postStopGen)
+                ) {
+                  controller?.state("exited");
+                  controller?.ready(false);
+                }
+
+                throw new SandboxError("Process start aborted by stop().", { code: "aborted" });
+              }
 
               let hook: NativeHook;
 
@@ -1847,9 +2027,62 @@ export function makeProcesses(
               }
 
               launching = false;
-              const hookDetached = launchCloseSeq < shared.closedThrough;
+
+              // Record hook.pid before completing the flight so a stop() after close() always
+              // sees the real PID rather than 0.
+              if (!flight.stopRequested) {
+                try {
+                  await files.write(`${dir}/pid`, String(hook.pid));
+                } catch (error) {
+                  await awaitPendingClosesAfter(launchCloseSeq);
+
+                  if (launchCloseSeq < shared.closedThrough) {
+                    detachedShellHook = true;
+                    finishFlight(options.name, flight, undefined);
+                    activeFlight = undefined;
+                    throw new SandboxError(
+                      "Process start failed while recording PID, and the provider monitor was detached before termination could be confirmed. Check process status or call stop() before retrying.",
+                      { code: "outcome_unknown", cause: redactor.error(error, provider.name, id) },
+                    );
+                  }
+
+                  try {
+                    await hook.stop({ graceMs: 0 });
+                  } catch (stopError) {
+                    // Keep the process record and native stop handle intact when termination cannot be confirmed.
+                    ownedHook = hook;
+                    native.set(options.name, { hook, launchId, closeSeq: launchCloseSeq });
+                    finishFlight(options.name, flight, hook);
+                    activeFlight = undefined;
+                    throw new SandboxError(
+                      "Process start failed while recording PID, and stopping the launched process also failed. Check process status or call stop() before retrying.",
+                      {
+                        code: "outcome_unknown",
+                        cause: redactor.error(stopError, provider.name, id),
+                      },
+                    );
+                  }
+
+                  finishFlight(options.name, flight, undefined);
+                  activeFlight = undefined;
+
+                  if (ownsController()) controller?.state("failed");
+
+                  if (startSignal?.aborted)
+                    throw new SandboxError("Process start aborted.", { code: "aborted" });
+                  throw error;
+                }
+              }
+
+              let hookDetached = launchCloseSeq < shared.closedThrough;
 
               if (hookDetached) {
+                detachedShellHook = true;
+
+                if (flight.stopRequested && hook.pid > 0) {
+                  await files.write(`${dir}/pid`, String(hook.pid)).catch(() => {});
+                }
+
                 finishFlight(options.name, flight, undefined);
               } else {
                 ownedHook = hook;
@@ -1862,25 +2095,17 @@ export function makeProcesses(
               if (flight.stopRequested) {
                 stoppedByFlight = true;
 
+                if (launchCloseSeq < shared.closeSeq) {
+                  await awaitPendingClosesAfter(launchCloseSeq);
+                  hookDetached = launchCloseSeq < shared.closedThrough;
+                }
+
                 if (hookDetached) {
-                  // Wait for the guest supervisor to write its real PID (or exit) before signalling
-                  // so we never write exit 143 while pid is still 0 and the command is still running.
-                  let currentInfo = await info(options.name);
+                  detachedShellHook = true;
+                  deleteNativeHook(options.name, hook);
 
-                  for (
-                    let waited = 0;
-                    currentInfo.exitCode === null && currentInfo.pid === 0 && waited < 2000;
-                    waited += 50
-                  ) {
-                    await delay(50);
-                    currentInfo = await info(options.name);
-                  }
-
-                  if (currentInfo.exitCode === null && currentInfo.pid === 0) {
-                    throw new SandboxError(
-                      `Process stop outcome unknown for ${options.name}. The provider monitor was detached before the guest PID was recorded. Check process status or call stop() again.`,
-                      { code: "outcome_unknown" },
-                    );
+                  if (hook.pid > 0) {
+                    await files.write(`${dir}/pid`, String(hook.pid)).catch(() => {});
                   }
                 } else {
                   try {
@@ -1905,6 +2130,7 @@ export function makeProcesses(
                       launchId,
                       graceMs: hookDetached ? flight.stopGraceMs : 0,
                       signalPid: hookDetached,
+                      requirePid: hookDetached,
                     }),
                   );
                 } catch (finalError) {
@@ -1934,32 +2160,6 @@ export function makeProcesses(
                 }
 
                 throw new SandboxError("Process start aborted by stop().", { code: "aborted" });
-              }
-
-              try {
-                await files.write(`${dir}/pid`, String(hook.pid));
-              } catch (error) {
-                // The supervisor runs; stop it so a retry cannot start a second copy.
-                try {
-                  await hook.stop({ graceMs: 0 });
-                } catch (stopError) {
-                  // Keep the process record and native stop handle intact when termination cannot be confirmed.
-                  throw new SandboxError(
-                    "Process start failed while recording PID, and stopping the launched process also failed. Check process status or call stop() before retrying.",
-                    {
-                      code: "outcome_unknown",
-                      cause: redactor.error(stopError, provider.name, id),
-                    },
-                  );
-                }
-
-                deleteNativeHook(options.name, hook);
-
-                if (ownsController()) controller?.state("failed");
-
-                if (startSignal?.aborted)
-                  throw new SandboxError("Process start aborted.", { code: "aborted" });
-                throw error;
               }
 
               const exited = hook.wait().then((result) => {
@@ -2030,7 +2230,7 @@ export function makeProcesses(
             // The supervisor or native hook may still be running, so keep its records and stop
             // handle intact: a retry reports it as running and box.process(name).stop() still works.
             if (
-              (launching || ownedHook) &&
+              (launching || ownedHook || detachedShellHook) &&
               error instanceof SandboxError &&
               error.code === "outcome_unknown"
             )
@@ -2064,9 +2264,20 @@ export function makeProcesses(
           if (launched && !abortCleaned) {
             abortCleaned = true;
 
-            if (ownedHook) {
+            let activeOwnedHook = ownedHook;
+
+            if (activeOwnedHook && launchCloseSeq < shared.closeSeq) {
+              await awaitPendingClosesAfter(launchCloseSeq);
+
+              if (launchCloseSeq < shared.closedThrough) {
+                deleteNativeHook(options.name, activeOwnedHook);
+                activeOwnedHook = undefined;
+              }
+            }
+
+            if (activeOwnedHook) {
               try {
-                await ownedHook.stop({ graceMs: 1000 });
+                await activeOwnedHook.stop({ graceMs: 1000 });
               } catch (stopError) {
                 // Stop could not confirm the provider process terminated; keep the process record intact
                 // so retries cannot launch a duplicate and callers see outcome_unknown.
@@ -2076,7 +2287,7 @@ export function makeProcesses(
                 );
               }
 
-              deleteNativeHook(options.name, ownedHook);
+              deleteNativeHook(options.name, activeOwnedHook);
 
               if (!streams) {
                 let finalResult: Awaited<ReturnType<typeof exec>>;
@@ -2131,13 +2342,25 @@ export function makeProcesses(
                   }
                 });
               }
+            } else if (streams) {
+              throw new SandboxError(
+                `Process start aborted, but no active native monitor is available to stop ${options.name}. Check process status or destroy the sandbox.`,
+                { code: "outcome_unknown" },
+              );
             } else {
               // Atomically verify launchId and stop under the guest record lock so a
               // replacement started after this launch exited can never be signalled.
               let stopResult: Awaited<ReturnType<typeof exec>>;
 
               try {
-                stopResult = await exec(stopOwnedScript({ dir, launchId, graceMs: 1000 }));
+                stopResult = await exec(
+                  stopOwnedScript({
+                    dir,
+                    launchId,
+                    graceMs: 1000,
+                    requirePid: Boolean(provider.startProcess),
+                  }),
+                );
               } catch (stopError) {
                 throw new SandboxError(
                   "Process start aborted, but stopping the launched process failed. Check process status or call stop() before retrying.",
@@ -2419,6 +2642,7 @@ export function makeProcesses(
     process,
     dispose,
     beginProviderClose,
+    cancelProviderClose,
     preview: (port: number, options?: { path?: string; waitMs?: number }) =>
       safe(() => preview(port, options)),
     processes: () =>
