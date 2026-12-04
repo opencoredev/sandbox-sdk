@@ -2290,14 +2290,11 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
 
     const nonStreamPidFail: Provider = {
       ...sh,
-      files: {
-        ...sh.files,
-        write: async (id, path, data, opts) => {
-          if (path.endsWith("/pid"))
-            throw new SandboxError("pid write failed", { code: "unavailable" });
+      exec: async (id, input) => {
+        if (input.command.includes("/ns-pid-fail/pid") && input.command.includes("8888"))
+          throw new SandboxError("pid write failed", { code: "unavailable" });
 
-          return sh.files.write(id, path, data, opts);
-        },
+        return sh.exec(id, input);
       },
       startProcess: async () => ({
         pid: 8888,

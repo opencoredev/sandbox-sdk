@@ -883,7 +883,6 @@ test("stream-mode failed start cleans up spec.json for retry and processes() ign
 test("non-stream startProcess stops hook, clears native entry, and marks status failed on launch failure", async () => {
   const base = await shellProvider();
 
-  const originalWrite = base.files.write.bind(base.files);
   let stopped = 0;
   let failPidOnce = true;
   let failStartOnce = false;
@@ -914,13 +913,19 @@ test("non-stream startProcess stops hook, clears native entry, and marks status 
     },
   };
 
-  provider.files.write = async (sandboxId, path, content, options) => {
-    if (failPidOnce && path.endsWith("/pid")) {
+  const originalExec = provider.exec.bind(provider);
+
+  provider.exec = async (sandboxId, input) => {
+    if (
+      failPidOnce &&
+      input.command.includes("/pid-fail/pid") &&
+      input.command.includes(String(process.pid))
+    ) {
       failPidOnce = false;
       throw new Error("pid-write-failed");
     }
 
-    return originalWrite(sandboxId, path, content, options);
+    return originalExec(sandboxId, input);
   };
 
   await using box = await createSandbox(provider);
@@ -2464,7 +2469,7 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
   expect(peerStopped).toBe(true);
 
   // A stalled PID write on a live shell startProcess hook must not block stop() from invoking
-  // the live hook immediately.
+  // the live hook immediately, and once resumed must not overwrite a replacement launch's PID.
   let releaseStalledPid!: () => void;
 
   const stalledPidGate = new Promise<void>((resolve) => {
@@ -2479,28 +2484,42 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
 
   let stalledLiveStopped = false;
   let blockStalledPid = true;
+  let stalledCalls = 0;
 
   const stalledPidProvider = {
     ...baseProvider,
-    files: {
-      ...baseProvider.files,
-      write: async (id: string, path: string, data: Uint8Array, options?: { mode?: number }) => {
-        if (blockStalledPid && path.endsWith("/stalled-pid-live/pid")) {
-          blockStalledPid = false;
-          stalledPidHitResolve();
-          await stalledPidGate;
-        }
+    exec: async (id: string, input: Parameters<typeof baseProvider.exec>[1]) => {
+      if (
+        blockStalledPid &&
+        input.command.includes("/stalled-pid-live/pid") &&
+        input.command.includes("999989")
+      ) {
+        blockStalledPid = false;
+        stalledPidHitResolve();
+        await stalledPidGate;
+      }
 
-        return baseProvider.files.write(id, path, data, options);
-      },
+      return baseProvider.exec(id, input);
     },
-    startProcess: async () => ({
-      pid: 999_989,
-      wait: () => new Promise<{ exitCode: number | null; signal: string | null }>(() => {}),
-      stop: async () => {
-        stalledLiveStopped = true;
-      },
-    }),
+    startProcess: async () => {
+      stalledCalls++;
+
+      if (stalledCalls === 1) {
+        return {
+          pid: 999_989,
+          wait: () => new Promise<{ exitCode: number | null; signal: string | null }>(() => {}),
+          stop: async () => {
+            stalledLiveStopped = true;
+          },
+        };
+      }
+
+      return {
+        pid: 999_988,
+        wait: () => new Promise<{ exitCode: number | null; signal: string | null }>(() => {}),
+        stop: async () => {},
+      };
+    },
   };
 
   await using stBox = await createSandbox(stalledPidProvider);
@@ -2508,7 +2527,135 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
   await stalledPidHit;
   await stBox.process("stalled-pid-live").stop({ graceMs: 0 });
   expect(stalledLiveStopped).toBe(true);
+
+  // Start replacement B under the same name while A's PID write is still stalled.
+  await stBox.start("sleep 60", { name: "stalled-pid-live" });
+  expect((await stBox.files.read("/tmp/.sandbox-sdk/procs/stalled-pid-live/pid")).trim()).toBe(
+    "999988",
+  );
+
+  // Releasing A's stalled PID write must NOT overwrite B's PID 999988.
   const stStartCheck = expect(stStart).rejects.toMatchObject({ code: "aborted" });
   releaseStalledPid();
   await stStartCheck;
+  expect((await stBox.files.read("/tmp/.sandbox-sdk/procs/stalled-pid-live/pid")).trim()).toBe(
+    "999988",
+  );
+
+  // Stop requested while detached writeOwnedPidScript is in flight must not invoke stale hook.
+  let releaseDetachedPid!: () => void;
+
+  const detachedPidGate = new Promise<void>((resolve) => {
+    releaseDetachedPid = resolve;
+  });
+
+  let detachedPidHitResolve!: () => void;
+
+  const detachedPidHit = new Promise<void>((resolve) => {
+    detachedPidHitResolve = resolve;
+  });
+
+  let dpStaleStops = 0;
+  let blockDetachedPid = true;
+
+  const detachedPidStopProvider = {
+    ...baseProvider,
+    close: async () => {},
+    exec: async (id: string, input: Parameters<typeof baseProvider.exec>[1]) => {
+      if (
+        blockDetachedPid &&
+        input.command.includes("/detached-pid-stop/pid") &&
+        input.command.includes("999987")
+      ) {
+        blockDetachedPid = false;
+        detachedPidHitResolve();
+        await detachedPidGate;
+      }
+
+      return baseProvider.exec(id, input);
+    },
+    startProcess: async () => {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+
+      return {
+        pid: 999_987,
+        wait: () => new Promise<{ exitCode: number | null; signal: string | null }>(() => {}),
+        stop: async () => {
+          dpStaleStops++;
+        },
+      };
+    },
+  };
+
+  const dpBox = await createSandbox(detachedPidStopProvider);
+  const dpStart = dpBox.start("sleep 60", { name: "detached-pid-stop" });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  await dpBox.close();
+  await detachedPidHit;
+
+  await using dpReattached = await connectSandbox(detachedPidStopProvider, dpBox.id);
+  const dpStop = dpReattached.process("detached-pid-stop").stop({ graceMs: 0 });
+  const dpStartCheck = expect(dpStart).rejects.toMatchObject({ code: "aborted" });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  releaseDetachedPid();
+  await dpStartCheck;
+  await dpStop;
+  expect(dpStaleStops).toBe(0);
+
+  // Transient detached stop exec failure must persist hook.pid so a retry stop() succeeds.
+  let failDetachedStopOnce = true;
+  let releaseRetryFlight!: () => void;
+
+  const retryFlightGate = new Promise<void>((resolve) => {
+    releaseRetryFlight = resolve;
+  });
+
+  let retryFlightHitResolve!: () => void;
+
+  const retryFlightHit = new Promise<void>((resolve) => {
+    retryFlightHitResolve = resolve;
+  });
+
+  const transientDetachedStopProvider = {
+    ...baseProvider,
+    close: async () => {},
+    exec: async (id: string, input: Parameters<typeof baseProvider.exec>[1]) => {
+      if (
+        failDetachedStopOnce &&
+        input.command.includes("/retry-detached-stop/pid") &&
+        input.command.includes("kill -TERM")
+      ) {
+        failDetachedStopOnce = false;
+        throw new SandboxError("transient stop failure", { code: "unavailable" });
+      }
+
+      return baseProvider.exec(id, input);
+    },
+    startProcess: async () => {
+      retryFlightHitResolve();
+      await retryFlightGate;
+
+      return {
+        pid: 999_986,
+        wait: () => new Promise<{ exitCode: number | null; signal: string | null }>(() => {}),
+        stop: async () => {},
+      };
+    },
+  };
+
+  const tdBox = await createSandbox(transientDetachedStopProvider);
+  const tdStart = tdBox.start("sleep 60", { name: "retry-detached-stop" });
+  await retryFlightHit;
+  await tdBox.close();
+
+  await using tdReattached = await connectSandbox(transientDetachedStopProvider, tdBox.id);
+  const tdFirstStop = tdReattached.process("retry-detached-stop").stop({ graceMs: 0 });
+  const tdStartCheck = expect(tdStart).rejects.toMatchObject({ code: "outcome_unknown" });
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  releaseRetryFlight();
+  await tdStartCheck;
+  await tdFirstStop;
+  expect(
+    (await tdReattached.files.read("/tmp/.sandbox-sdk/procs/retry-detached-stop/pid")).trim(),
+  ).toBe("999986");
 });

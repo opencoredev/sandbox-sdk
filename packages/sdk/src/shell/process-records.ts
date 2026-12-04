@@ -119,7 +119,7 @@ export function stopOwnedScript(input: {
 
     const fallbackPid =
       input.pid !== undefined && Number.isSafeInteger(input.pid) && input.pid > 0
-        ? `if [ -z "$p" ] || ! [ "$p" -gt 0 ] 2>/dev/null; then p=${input.pid}; fi; `
+        ? `if [ -z "$p" ] || ! [ "$p" -gt 0 ] 2>/dev/null; then p=${input.pid}; printf '%s' "$p" > ${file.pid} 2>/dev/null || true; fi; `
         : "";
 
     lines.push(
