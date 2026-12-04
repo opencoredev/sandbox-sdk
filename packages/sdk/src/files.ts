@@ -1074,12 +1074,24 @@ export function makeFiles(
     }
   }
 
-  async function rejectSymlinkDescendants(rootDir: string) {
+  /** Maximum number of files and directories traversed or staged by the RPC copy/move fallback. */
+  const maxRpcTreeEntries = 10_000;
+
+  async function rejectSymlinkDescendants(rootDir: string, seen = { count: 0 }) {
     for (const entry of await fs.list(id, rootDir)) {
+      seen.count++;
+
+      if (seen.count > maxRpcTreeEntries) {
+        throw new SandboxError(
+          `Directory operation exceeds the ${maxRpcTreeEntries} entry RPC fallback limit at ${entry.path}. Use a provider with shell file operations or split the transfer.`,
+          { code: "unsupported" },
+        );
+      }
+
       if (entry.type === "symlink")
         invalid("Symlink path rejected. Use regular files and directories without symlinks");
 
-      if (entry.type === "directory") await rejectSymlinkDescendants(entry.path);
+      if (entry.type === "directory") await rejectSymlinkDescendants(entry.path, seen);
     }
   }
 
@@ -1127,9 +1139,6 @@ export function makeFiles(
 
     return bytes;
   }
-
-  /** Maximum number of files and directories staged in memory by the RPC copy/move fallback. */
-  const maxRpcTreeEntries = 10_000;
 
   /**
    * Stage an RPC directory tree in memory before mutating destination, enforcing the 64 MiB and

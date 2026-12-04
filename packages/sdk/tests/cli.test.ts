@@ -1940,6 +1940,55 @@ describe("sandbox-sdk CLI", () => {
     expect(parsedDeferredOverflow.result.output).toContain("[102853 bytes cut]");
     expect(parsedDeferredOverflow.result.output.endsWith("QQQ")).toBe(true);
 
+    // Unclosed quoted stdout followed by stderr and EOF must keep flush emission before stderr.
+    const eofFlushOrderProvider: Provider = {
+      ...base,
+      exec: async (_id, opts) => {
+        opts.onChunk({ stream: "stdout", text: 'token="abc trailing' });
+        opts.onChunk({ stream: "stderr", text: "ERR\n" });
+
+        return { exitCode: 0, timedOut: false };
+      },
+    };
+
+    const eofFlushIo = makeIo({ providers: { memory: () => eofFlushOrderProvider } });
+    expect(
+      await runCli(["run", "--provider", "memory", "--json", "eof-flush"], eofFlushIo.io),
+    ).toBe(0);
+
+    const parsedEofFlush = z
+      .object({ result: z.object({ stdout: z.string(), output: z.string() }) })
+      .parse(JSON.parse(eofFlushIo.getStdout()));
+
+    expect(parsedEofFlush.result.stdout).toBe("token=[REDACTED] trailing");
+    expect(parsedEofFlush.result.output).toBe("token=[REDACTED] trailingERR\n");
+
+    // Split UTF-16 surrogate pair across deferred stderr chunks must stay intact as 🙂.
+    const surrogateDeferredProvider: Provider = {
+      ...base,
+      exec: async (_id, opts) => {
+        opts.onChunk({ stream: "stdout", text: "token" });
+        opts.onChunk({ stream: "stderr", text: "\ud83d" });
+        opts.onChunk({ stream: "stderr", text: "\ude42" });
+
+        return { exitCode: 0, timedOut: false };
+      },
+    };
+
+    const surrogateDeferredIo = makeIo({
+      providers: { memory: () => surrogateDeferredProvider },
+    });
+
+    expect(
+      await runCli(["run", "--provider", "memory", "--json", "emoji"], surrogateDeferredIo.io),
+    ).toBe(0);
+
+    const parsedSurrogateDeferred = z
+      .object({ result: z.object({ output: z.string() }) })
+      .parse(JSON.parse(surrogateDeferredIo.getStdout()));
+
+    expect(parsedSurrogateDeferred.result.output).toBe("token🙂");
+
     // Truncated BufferCap head preserves a leading UTF-8 BOM and reports the exact cut count.
     const bomProvider: Provider = {
       ...base,
