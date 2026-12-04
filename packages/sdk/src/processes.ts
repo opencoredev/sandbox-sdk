@@ -536,7 +536,7 @@ export function makeProcesses(
     }
   }
 
-  async function info(name: string): Promise<ProcessInfo> {
+  async function readInfo(name: string): Promise<{ info: ProcessInfo; launchId: string }> {
     const dir = nameOf(name);
 
     const readPid = async (): Promise<string> => {
@@ -560,18 +560,18 @@ export function makeProcesses(
     ]);
 
     const spec = parseProcessRecord(record);
+    let recordLaunchId: string | undefined;
+
+    try {
+      const parsed = JSON.parse(record);
+
+      if (isObject(parsed) && "launchId" in parsed && isString(parsed.launchId))
+        recordLaunchId = parsed.launchId;
+    } catch {}
+
     const cached = shared.knownPids.get(name);
 
     if (cached) {
-      let recordLaunchId: string | undefined;
-
-      try {
-        const parsed = JSON.parse(record);
-
-        if (isObject(parsed) && "launchId" in parsed && isString(parsed.launchId))
-          recordLaunchId = parsed.launchId;
-      } catch {}
-
       if (exit !== null && recordLaunchId === cached.launchId) {
         if (streams) {
           clearKnownPid(name, cached.launchId);
@@ -597,14 +597,21 @@ export function makeProcesses(
     }
 
     return {
-      name,
-      command: redactor.text(spec.command),
-      status: exit === null ? "running" : exit === 0 ? "exited" : "failed",
-      pid: Number(pid),
-      ports: spec.port === undefined ? [] : [spec.port],
-      startedAt: spec.startedAt,
-      exitCode: exit,
+      launchId: recordLaunchId ?? "",
+      info: {
+        name,
+        command: redactor.text(spec.command),
+        status: exit === null ? "running" : exit === 0 ? "exited" : "failed",
+        pid: Number(pid),
+        ports: spec.port === undefined ? [] : [spec.port],
+        startedAt: spec.startedAt,
+        exitCode: exit,
+      },
     };
+  }
+
+  async function info(name: string): Promise<ProcessInfo> {
+    return (await readInfo(name)).info;
   }
 
   async function preview(
@@ -704,6 +711,8 @@ export function makeProcesses(
     let statusEpoch = 0;
     let obsSeq = 0;
     let appliedObsSeq = 0;
+    let observedLaunchId: string | undefined;
+    let terminalLaunchId: string | undefined;
     let url: string | undefined;
     let ready = false;
 
@@ -711,6 +720,8 @@ export function makeProcesses(
       status = value;
       statusEpoch++;
       appliedObsSeq = ++obsSeq;
+      observedLaunchId = undefined;
+      terminalLaunchId = undefined;
     };
 
     const observeStatus = (
@@ -718,15 +729,23 @@ export function makeProcesses(
       seenEpoch: number,
       myObsSeq: number,
       value: ProcessInfo["status"],
+      launchKey: string,
     ) => {
-      if (
-        statusEpoch === seenEpoch &&
-        activeGeneration.get(name) === seenGen &&
-        myObsSeq > appliedObsSeq
-      ) {
-        status = value;
-        appliedObsSeq = myObsSeq;
-      }
+      if (statusEpoch !== seenEpoch || activeGeneration.get(name) !== seenGen) return;
+
+      const isTerminal = value === "exited" || value === "failed";
+
+      if (!isTerminal && terminalLaunchId === launchKey) return;
+
+      const upgradesSameLaunch = isTerminal && observedLaunchId === launchKey;
+
+      if (myObsSeq <= appliedObsSeq && !upgradesSameLaunch) return;
+
+      status = value;
+
+      if (myObsSeq > appliedObsSeq) appliedObsSeq = myObsSeq;
+      observedLaunchId = launchKey;
+      terminalLaunchId = isTerminal ? launchKey : undefined;
     };
 
     async function readEvents(options: { after?: string; maxBytes?: number } = {}) {
@@ -765,9 +784,9 @@ export function makeProcesses(
       const myObsSeq = ++obsSeq;
 
       if (streams) {
-        const currentStatus = (await info(name)).status;
+        const snapshot = await readInfo(name);
 
-        observeStatus(seenGen, seenEpoch, myObsSeq, currentStatus);
+        observeStatus(seenGen, seenEpoch, myObsSeq, snapshot.info.status, snapshot.launchId);
         base = Number(await files.read(`${dir}/base`));
         size = (await files.stat(`${dir}/out.log`)).size;
         start = Math.max(0, (requested ?? base) - base - lookaround);
@@ -810,7 +829,15 @@ export function makeProcesses(
 
         if (separator < 0) invalid("Invalid process record");
         // Validated only: a page from a corrupt record must fail like info() does.
-        parseProcessRecord(wire.slice(0, separator));
+        const rawSpec = wire.slice(0, separator);
+        parseProcessRecord(rawSpec);
+        const parsedSpec = JSON.parse(rawSpec);
+
+        const observedLaunchKey =
+          isObject(parsedSpec) && "launchId" in parsedSpec && isString(parsedSpec.launchId)
+            ? parsedSpec.launchId
+            : "";
+
         const newline = wire.indexOf("\n", separator + 1);
         const header = wire.slice(separator + 1, newline).split(" ");
         base = Number(header[0]);
@@ -826,6 +853,7 @@ export function makeProcesses(
           seenEpoch,
           myObsSeq,
           code === "running" ? "running" : Number(code) === 0 ? "exited" : "failed",
+          observedLaunchKey,
         );
 
         if (
@@ -1504,11 +1532,12 @@ export function makeProcesses(
                     const seenGen = activeGeneration.get(name);
                     const seenEpoch = statusEpoch;
                     const myObsSeq = ++obsSeq;
-                    const current = await info(name);
+                    const snapshot = await readInfo(name);
+                    const current = snapshot.info;
 
                     if (settled) return null;
 
-                    observeStatus(seenGen, seenEpoch, myObsSeq, current.status);
+                    observeStatus(seenGen, seenEpoch, myObsSeq, current.status, snapshot.launchId);
 
                     if (current.exitCode !== null) {
                       return {
@@ -2764,14 +2793,44 @@ export function makeProcesses(
               throw new SandboxError("Process start aborted by stop().", { code: "aborted" });
           };
 
+          const parseOwnedLaunchId = (raw: string): string => {
+            try {
+              parseProcessRecord(raw);
+              const parsed: unknown = JSON.parse(raw);
+
+              if (isObject(parsed) && "launchId" in parsed && isString(parsed.launchId))
+                return parsed.launchId;
+            } catch (error) {
+              throw new SandboxError(
+                `Process readiness outcome unknown for ${options.name}. Could not verify process ownership; the process may still be running. Check process status or call stop().`,
+                { code: "outcome_unknown", cause: redactor.error(error, provider.name, id) },
+              );
+            }
+
+            throw new SandboxError(
+              `Process readiness outcome unknown for ${options.name}. Could not verify process ownership; the process may still be running. Check process status or call stop().`,
+              { code: "outcome_unknown" },
+            );
+          };
+
           const assertReadyOwned = async (): Promise<"running" | "exited"> => {
             assertOwned();
 
             if (!streams) {
+              let wire = "";
+              let oversized = false;
               let checkOutcome: Awaited<ReturnType<typeof exec>> | "aborted";
 
               try {
-                checkOutcome = await raceStartAbort(exec(checkOwnedStateScript({ dir, launchId })));
+                checkOutcome = await raceStartAbort(
+                  exec(checkOwnedStateScript({ dir }), {}, undefined, (text) => {
+                    if (Buffer.byteLength(wire) + Buffer.byteLength(text) > 1_048_576) {
+                      oversized = true;
+                    } else {
+                      wire += text;
+                    }
+                  }),
+                );
               } catch (error) {
                 if (startSignal?.aborted) return await abortOwned();
 
@@ -2786,19 +2845,39 @@ export function makeProcesses(
               if (checkOutcome.exitCode === 42)
                 throw new SandboxError("Process start aborted by stop().", { code: "aborted" });
 
-              if (
-                checkOutcome.timedOut ||
-                (checkOutcome.exitCode !== 0 && checkOutcome.exitCode !== 44)
-              ) {
+              if (checkOutcome.timedOut || checkOutcome.exitCode !== 0 || oversized) {
                 throw new SandboxError(
                   `Process readiness outcome unknown for ${options.name}. Could not verify process ownership; the process may still be running. Check process status or call stop().`,
                   { code: "outcome_unknown" },
                 );
               }
 
+              const separator = wire.indexOf("\0");
+
+              if (separator < 0) {
+                throw new SandboxError(
+                  `Process readiness outcome unknown for ${options.name}. Could not verify process ownership; the process may still be running. Check process status or call stop().`,
+                  { code: "outcome_unknown" },
+                );
+              }
+
+              const state = wire.slice(separator + 1);
+
+              if (state !== "running" && state !== "exited") {
+                throw new SandboxError(
+                  `Process readiness outcome unknown for ${options.name}. Could not verify process ownership; the process may still be running. Check process status or call stop().`,
+                  { code: "outcome_unknown" },
+                );
+              }
+
+              const recordLaunchId = parseOwnedLaunchId(wire.slice(0, separator));
+
+              if (recordLaunchId !== launchId)
+                throw new SandboxError("Process start aborted by stop().", { code: "aborted" });
+
               assertOwned();
 
-              if (checkOutcome.exitCode === 44) return "exited";
+              if (state === "exited") return "exited";
 
               if (hookFailed && early === undefined) {
                 throw new SandboxError(
@@ -2809,6 +2888,49 @@ export function makeProcesses(
 
               return early !== undefined ? "exited" : "running";
             }
+
+            let rawOutcome: { text: string } | "aborted";
+
+            try {
+              rawOutcome = await raceStartAbort(
+                files.read(`${dir}/spec.json`).then((text) => ({ text })),
+              );
+            } catch (error) {
+              if (startSignal?.aborted) return await abortOwned();
+
+              let absent = false;
+
+              if (error instanceof SandboxError) {
+                try {
+                  const absentOutcome = await raceStartAbort(
+                    isAbsent(error, `${dir}/spec.json`).then((v) => ({ v })),
+                  );
+
+                  if (absentOutcome === "aborted" || startSignal?.aborted)
+                    return await abortOwned();
+                  absent = absentOutcome.v;
+                } catch {
+                  if (startSignal?.aborted) return await abortOwned();
+                }
+              }
+
+              if (startSignal?.aborted) return await abortOwned();
+
+              if (absent)
+                throw new SandboxError("Process start aborted by stop().", { code: "aborted" });
+
+              throw new SandboxError(
+                `Process readiness outcome unknown for ${options.name}. Could not verify process ownership; the process may still be running. Check process status or call stop().`,
+                { code: "outcome_unknown", cause: redactor.error(error, provider.name, id) },
+              );
+            }
+
+            if (rawOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
+
+            const recordLaunchId = parseOwnedLaunchId(rawOutcome.text);
+
+            if (recordLaunchId !== launchId)
+              throw new SandboxError("Process start aborted by stop().", { code: "aborted" });
 
             let exitOutcome: { v: boolean } | "aborted";
 
@@ -2824,55 +2946,6 @@ export function makeProcesses(
             }
 
             if (exitOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
-
-            let rawOutcome: { text: string } | "aborted";
-
-            try {
-              rawOutcome = await raceStartAbort(
-                files.read(`${dir}/spec.json`).then((text) => ({ text })),
-              );
-            } catch (error) {
-              if (startSignal?.aborted) return await abortOwned();
-
-              let absent = false;
-
-              if (error instanceof SandboxError) {
-                try {
-                  absent = await isAbsent(error, `${dir}/spec.json`);
-                } catch {}
-              }
-
-              if (absent)
-                throw new SandboxError("Process start aborted by stop().", { code: "aborted" });
-
-              throw new SandboxError(
-                `Process readiness outcome unknown for ${options.name}. Could not verify process ownership; the process may still be running. Check process status or call stop().`,
-                { code: "outcome_unknown", cause: redactor.error(error, provider.name, id) },
-              );
-            }
-
-            if (rawOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
-
-            let parsed: unknown;
-
-            try {
-              parsed = JSON.parse(rawOutcome.text);
-            } catch (error) {
-              throw new SandboxError(
-                `Process readiness outcome unknown for ${options.name}. Could not verify process ownership; the process may still be running. Check process status or call stop().`,
-                { code: "outcome_unknown", cause: redactor.error(error, provider.name, id) },
-              );
-            }
-
-            if (!isObject(parsed) || !("launchId" in parsed) || !isString(parsed.launchId)) {
-              throw new SandboxError(
-                `Process readiness outcome unknown for ${options.name}. Could not verify process ownership; the process may still be running. Check process status or call stop().`,
-                { code: "outcome_unknown" },
-              );
-            }
-
-            if (parsed.launchId !== launchId)
-              throw new SandboxError("Process start aborted by stop().", { code: "aborted" });
 
             assertOwned();
 
@@ -2945,7 +3018,7 @@ export function makeProcesses(
               if (exited && page.truncated) continue;
 
               if (exited) {
-                if (exitRecorded) {
+                if (early !== undefined && exitRecorded) {
                   const recOutcome = await raceStartAbort(exitRecorded);
 
                   if (recOutcome === "aborted" || startSignal?.aborted) return await abortOwned();

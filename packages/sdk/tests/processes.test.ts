@@ -3623,7 +3623,7 @@ test("readiness polling aborts when a replacement starts after polling has begun
       if (
         failCheckOnce &&
         input.command.includes("/tmp/.sandbox-sdk/procs/spec-err/spec.json") &&
-        input.command.includes("exit 44")
+        input.command.includes("printf 'exited'")
       ) {
         failCheckOnce = false;
         throw new SandboxError("transient ownership check error", { code: "provider" });
@@ -3666,7 +3666,7 @@ test("readiness polling aborts when a replacement starts after polling has begun
       if (
         !deadPausedOnce &&
         input.command.includes("/tmp/.sandbox-sdk/procs/dead-ready/spec.json") &&
-        input.command.includes("exit 44")
+        input.command.includes("printf 'exited'")
       ) {
         deadPausedOnce = true;
         deadCheckHit();
@@ -3820,7 +3820,7 @@ test("readiness ownership handles overlapping log replies, cross-client port rep
       if (
         !portPausedOnce &&
         input.command.includes("/tmp/.sandbox-sdk/procs/port-race/spec.json") &&
-        input.command.includes("exit 44")
+        input.command.includes("printf 'exited'")
       ) {
         portPausedOnce = true;
         portCheckHit();
@@ -3970,4 +3970,304 @@ test("readiness ownership handles overlapping log replies, cross-client port rep
   ).rejects.toMatchObject({ code: "outcome_unknown" });
 
   expect(stoppedMalformed).toBe(false);
+}, 30_000);
+
+test("stream exit during ownership read, shell JSON validation, out-of-order log execution, and abort during isAbsent", async () => {
+  // 1. Stream readiness: exit file written during ownership read while monitor is pending
+  // must reject with process_exited rather than publishing ready: true.
+  const streamExitBase = memory();
+  let armExitWrite = false;
+
+  const streamExitProvider: Provider = {
+    ...streamExitBase,
+    processMode: "stream",
+    files: {
+      ...streamExitBase.files,
+      readRange: async (sandboxId, path, range) => {
+        const bytes = await streamExitBase.files.readRange!(sandboxId, path, range);
+
+        if (
+          path === "/tmp/.sandbox-sdk/procs/stream-exit-race/out.log" &&
+          new TextDecoder().decode(bytes).includes("ready")
+        )
+          armExitWrite = true;
+
+        return bytes;
+      },
+      read: async (sandboxId, path) => {
+        if (armExitWrite && path === "/tmp/.sandbox-sdk/procs/stream-exit-race/spec.json") {
+          armExitWrite = false;
+          await streamExitBase.files.write(
+            sandboxId,
+            "/tmp/.sandbox-sdk/procs/stream-exit-race/exit",
+            new TextEncoder().encode("7"),
+          );
+        }
+
+        return streamExitBase.files.read(sandboxId, path);
+      },
+    },
+    startProcess: async (_sandboxId, input) => {
+      input.onChunk({ stream: "stdout", text: "ready\n" });
+
+      return {
+        pid: 3001,
+        wait: () => new Promise<{ exitCode: number | null; signal: string | null }>(() => {}),
+        stop: async () => {},
+      };
+    },
+  };
+
+  await using streamExitBox = await createSandbox(streamExitProvider);
+
+  await expect(
+    streamExitBox.start("sleep 60", {
+      name: "stream-exit-race",
+      ready: { log: /ready/ },
+      readyTimeoutMs: 5_000,
+    }),
+  ).rejects.toMatchObject({ code: "process_exited" });
+
+  // 2. Shell locked check parses real JSON: truncated JSON with own or foreign launchId returns
+  // outcome_unknown (never ready or aborted), while whitespace-formatted valid JSON succeeds.
+  const jsonBase = await shellProvider();
+  let jsonMode: "truncate-own" | "truncate-other" | "whitespace" = "truncate-own";
+
+  const jsonProvider: Provider = {
+    ...jsonBase,
+    exec: async (sandboxId, input) => {
+      if (
+        input.command.includes("/tmp/.sandbox-sdk/procs/json-check/spec.json") &&
+        input.command.includes("printf 'exited'")
+      ) {
+        const raw = await jsonBase.files.read(
+          sandboxId,
+          "/tmp/.sandbox-sdk/procs/json-check/spec.json",
+        );
+
+        const parsed = JSON.parse(new TextDecoder().decode(raw));
+
+        if (jsonMode === "truncate-own") {
+          await jsonBase.files.write(
+            sandboxId,
+            "/tmp/.sandbox-sdk/procs/json-check/spec.json",
+            new TextEncoder().encode(`{"launchId":"${parsed.launchId}"`),
+          );
+        } else if (jsonMode === "truncate-other") {
+          await jsonBase.files.write(
+            sandboxId,
+            "/tmp/.sandbox-sdk/procs/json-check/spec.json",
+            new TextEncoder().encode(`{"launchId":"other-launch"`),
+          );
+        } else {
+          await jsonBase.files.write(
+            sandboxId,
+            "/tmp/.sandbox-sdk/procs/json-check/spec.json",
+            new TextEncoder().encode(JSON.stringify(parsed, null, 2)),
+          );
+        }
+      }
+
+      return jsonBase.exec(sandboxId, input);
+    },
+  };
+
+  await using jsonBox = await createSandbox(jsonProvider);
+
+  for (const mode of ["truncate-own", "truncate-other"] as const) {
+    jsonMode = mode;
+
+    await expect(
+      jsonBox.start("printf 'ready\\n'; sleep 60", {
+        name: "json-check",
+        ready: { log: /ready/ },
+        readyTimeoutMs: 5_000,
+      }),
+    ).rejects.toMatchObject({ code: "outcome_unknown" });
+
+    // Restore a valid spec.json so stop() can clean up before the next mode.
+    await jsonBox.files.write("/tmp/.sandbox-sdk/procs/json-check/exit", "0");
+  }
+
+  jsonMode = "whitespace";
+
+  const wsProc = await jsonBox.start("printf 'ready\\n'; sleep 60", {
+    name: "json-check",
+    ready: { log: /ready/ },
+    readyTimeoutMs: 5_000,
+  });
+
+  expect(wsProc.ready).toBe(true);
+  await wsProc.stop({ graceMs: 0 });
+
+  // 3. Out-of-order execution of overlapping proc.logs(): request A starts first but waits before
+  // executing; request B executes while running and holds its reply; process exits 7; A executes
+  // and sets "failed"; releasing B's older "running" snapshot must keep status "failed", while a
+  // cross-client replacement (new launchId) can still move status back to "running".
+  const oooBase = await shellProvider();
+  let oooCall = 0;
+  let releaseReqA!: () => void;
+  let reqAHit!: () => void;
+  let releaseReqB!: () => void;
+  let reqBHit!: () => void;
+
+  const reqAGate = new Promise<void>((resolve) => {
+    releaseReqA = resolve;
+  });
+
+  const reqAPaused = new Promise<void>((resolve) => {
+    reqAHit = resolve;
+  });
+
+  const reqBGate = new Promise<void>((resolve) => {
+    releaseReqB = resolve;
+  });
+
+  const reqBPaused = new Promise<void>((resolve) => {
+    reqBHit = resolve;
+  });
+
+  const oooProviderA: Provider = {
+    ...oooBase,
+    exec: async (sandboxId, input) => {
+      const isLog =
+        input.command.includes("/tmp/.sandbox-sdk/procs/ooo-logs") &&
+        input.command.includes("printf '\\000'");
+
+      if (!isLog) return oooBase.exec(sandboxId, input);
+      oooCall++;
+
+      if (oooCall === 1) {
+        reqAHit();
+        await reqAGate;
+
+        return oooBase.exec(sandboxId, input);
+      }
+
+      if (oooCall === 2) {
+        const res = await oooBase.exec(sandboxId, input);
+        reqBHit();
+        await reqBGate;
+
+        return res;
+      }
+
+      return oooBase.exec(sandboxId, input);
+    },
+  };
+
+  const oooProviderB: Provider = { ...oooBase };
+  await using oooBoxA = await createSandbox(oooProviderA);
+
+  const oooProc = await oooBoxA.start("while [ ! -f exit-ooo ]; do sleep 0.01; done; exit 7", {
+    name: "ooo-logs",
+  });
+
+  const reqA = oooProc.logs();
+  await reqAPaused;
+
+  const reqB = oooProc.logs();
+  await reqBPaused;
+
+  await oooBoxA.files.write("exit-ooo", "1");
+
+  while (!(await oooBoxA.files.exists("/tmp/.sandbox-sdk/procs/ooo-logs/exit"))) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+
+  releaseReqA();
+  await reqA;
+  expect(oooProc.status).toBe("failed");
+
+  releaseReqB();
+  await reqB;
+  expect(oooProc.status).toBe("failed");
+
+  await using oooBoxB = await connectSandbox(oooProviderB, oooBoxA.id);
+  const oooRepl = await oooBoxB.start("sleep 60", { name: "ooo-logs" });
+  await oooProc.logs();
+  expect(oooProc.status).toBe("running");
+  await oooRepl.stop({ graceMs: 0 });
+
+  // 4. Stream mode: if startSignal aborts while isAbsent() awaits stat after a failed spec read,
+  // abortOwned() must stop the launched process and reject with code "aborted".
+  const cancelBase = memory();
+  let armCancelFail = false;
+  let failCancelStat = false;
+  let cancelStatHit!: () => void;
+  let releaseCancelStat!: () => void;
+  let cancelHookStopped = false;
+
+  const cancelStatPaused = new Promise<void>((resolve) => {
+    cancelStatHit = resolve;
+  });
+
+  const cancelStatGate = new Promise<void>((resolve) => {
+    releaseCancelStat = resolve;
+  });
+
+  const cancelProvider: Provider = {
+    ...cancelBase,
+    processMode: "stream",
+    files: {
+      ...cancelBase.files,
+      readRange: async (sandboxId, path, range) => {
+        const bytes = await cancelBase.files.readRange!(sandboxId, path, range);
+
+        if (
+          path === "/tmp/.sandbox-sdk/procs/cancel-absent/out.log" &&
+          new TextDecoder().decode(bytes).includes("ready")
+        )
+          armCancelFail = true;
+
+        return bytes;
+      },
+      read: async (sandboxId, path) => {
+        if (armCancelFail && path === "/tmp/.sandbox-sdk/procs/cancel-absent/spec.json") {
+          armCancelFail = false;
+          failCancelStat = true;
+          throw new SandboxError("transient read", { code: "provider" });
+        }
+
+        return cancelBase.files.read(sandboxId, path);
+      },
+      stat: async (sandboxId, path) => {
+        if (failCancelStat && path === "/tmp/.sandbox-sdk/procs/cancel-absent/spec.json") {
+          failCancelStat = false;
+          cancelStatHit();
+          await cancelStatGate;
+        }
+
+        return cancelBase.files.stat(sandboxId, path);
+      },
+    },
+    startProcess: async (_sandboxId, input) => {
+      input.onChunk({ stream: "stdout", text: "ready\n" });
+
+      return {
+        pid: 3002,
+        wait: () => new Promise<{ exitCode: number | null; signal: string | null }>(() => {}),
+        stop: async () => {
+          cancelHookStopped = true;
+        },
+      };
+    },
+  };
+
+  await using cancelBox = await createSandbox(cancelProvider);
+  const ac = new AbortController();
+
+  const cancelStart = cancelBox.start("sleep 60", {
+    name: "cancel-absent",
+    ready: { log: /ready/ },
+    readyTimeoutMs: 5_000,
+    signal: ac.signal,
+  });
+
+  await cancelStatPaused;
+  const cancelCheck = expect(cancelStart).rejects.toMatchObject({ code: "aborted" });
+  ac.abort();
+  await cancelCheck;
+  releaseCancelStat();
+  expect(cancelHookStopped).toBe(true);
 }, 30_000);
