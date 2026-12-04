@@ -1671,6 +1671,130 @@ describe("sandbox-sdk CLI", () => {
     expect(parsedOver.result.stdout).toContain("bytes cut]");
     expect(parsedOver.result.stdout.endsWith("-TAIL")).toBe(true);
 
+    // Removing ANSI escapes that pushed raw stdout past 1 MiB must not report truncated: true when
+    // the normalized stdout/stderr/output fit within their 1 MiB / 2 MiB caps.
+    const ansiFitProvider: Provider = {
+      ...base,
+      exec: async (_id, opts) => {
+        opts.onChunk({ stream: "stdout", text: "\x1b[38:2:255:0:0" });
+        opts.onChunk({ stream: "stderr", text: "E".repeat(1_048_576) });
+        opts.onChunk({ stream: "stdout", text: `m${"O".repeat(1_048_576)}` });
+
+        return { exitCode: 0, timedOut: false };
+      },
+    };
+
+    const ansiFitIo = makeIo({ providers: { memory: () => ansiFitProvider } });
+    expect(await runCli(["run", "--provider", "memory", "--json", "ansi-fit"], ansiFitIo.io)).toBe(
+      0,
+    );
+
+    const parsedAnsiFit = z
+      .object({
+        result: z.object({
+          stdout: z.string(),
+          stderr: z.string(),
+          output: z.string(),
+          truncated: z.boolean(),
+        }),
+      })
+      .parse(JSON.parse(ansiFitIo.getStdout()));
+
+    expect(parsedAnsiFit.result.stdout.length).toBe(1_048_576);
+    expect(parsedAnsiFit.result.stderr.length).toBe(1_048_576);
+    expect(parsedAnsiFit.result.output.length).toBe(2_097_152);
+    expect(parsedAnsiFit.result.truncated).toBe(false);
+
+    // Normalized toolOutputFilter holdback truncation must propagate to JSON result.truncated
+    // even when emitted output stays well below the 1 MiB / 2 MiB buffer caps.
+    const holdbackSecret = "HOLD_BACK_SECRET_VALUE_9876543210";
+
+    const holdbackProvider: Provider = {
+      ...base,
+      exec: async (_id, opts) => {
+        // Insert ANSI inside the ambiguous prefix so core chunkRedactor lets it through
+        // untouched while toolOutputFilter stalls stdout waiting on the rest of holdbackSecret.
+        // 1 MiB of stderr fits inside BufferCap while pushing queuedBytes past MAX_HOLD_BYTES (1 MiB).
+        opts.onChunk({ stream: "stdout", text: "HOLD_\x1b[0mBACK_" });
+        opts.onChunk({ stream: "stderr", text: "Z".repeat(1_048_576) });
+        opts.onChunk({ stream: "stdout", text: "other" });
+
+        return { exitCode: 0, timedOut: false };
+      },
+    };
+
+    const holdbackIo = makeIo({
+      env: { HOLD_SECRET: holdbackSecret },
+      providers: { memory: () => holdbackProvider },
+    });
+
+    expect(
+      await runCli(
+        ["run", "--provider", "memory", "--secret-env", "HOLD_SECRET", "--json", "holdback"],
+        holdbackIo.io,
+      ),
+    ).toBe(0);
+
+    const parsedHoldback = z
+      .object({
+        result: z.object({ stderr: z.string(), truncated: z.boolean() }),
+      })
+      .parse(JSON.parse(holdbackIo.getStdout()));
+
+    expect(parsedHoldback.result.stderr.length).toBe(1_048_576);
+    expect(parsedHoldback.result.truncated).toBe(true);
+
+    // Generic credentials longer than the 1 MiB BufferCap must be scrubbed BEFORE head/tail cuts
+    // so the retained tail cannot leak a secret suffix detached from its field label.
+    const longCredProvider: Provider = {
+      ...base,
+      exec: async (_id, opts) => {
+        opts.onChunk({
+          stream: "stdout",
+          text: `token="${"q".repeat(1_200_000)}LEAK_TAIL_999"\n`,
+        });
+
+        return { exitCode: 0, timedOut: false };
+      },
+    };
+
+    const longCredIo = makeIo({ providers: { memory: () => longCredProvider } });
+    expect(
+      await runCli(["run", "--provider", "memory", "--json", "long-cred"], longCredIo.io),
+    ).toBe(0);
+
+    const parsedLongCred = z
+      .object({ result: z.object({ stdout: z.string(), output: z.string() }) })
+      .parse(JSON.parse(longCredIo.getStdout()));
+
+    expect(parsedLongCred.result.stdout).not.toContain("LEAK_TAIL_999");
+    expect(parsedLongCred.result.output).not.toContain("LEAK_TAIL_999");
+    expect(parsedLongCred.result.stdout).toContain("token=[REDACTED]");
+
+    // Truncated BufferCap head preserves a leading UTF-8 BOM and reports the exact cut count.
+    const bomProvider: Provider = {
+      ...base,
+      exec: async (_id, opts) => {
+        opts.onChunk({
+          stream: "stdout",
+          text: `\ufeff${"a".repeat(1_048_576 + 10)}`,
+        });
+
+        return { exitCode: 0, timedOut: false };
+      },
+    };
+
+    const bomIo = makeIo({ providers: { memory: () => bomProvider } });
+    expect(await runCli(["run", "--provider", "memory", "--json", "bom"], bomIo.io)).toBe(0);
+
+    const parsedBom = z
+      .object({ result: z.object({ stdout: z.string(), truncated: z.boolean() }) })
+      .parse(JSON.parse(bomIo.getStdout()));
+
+    expect(parsedBom.result.truncated).toBe(true);
+    expect(parsedBom.result.stdout.startsWith("\ufeff")).toBe(true);
+    expect(parsedBom.result.stdout).toContain("[13 bytes cut]");
+
     // Provider SandboxErrors strip VT / OSC 52 escape sequences before writing to stderr.
     const oscErrorProvider: Provider = {
       ...base,

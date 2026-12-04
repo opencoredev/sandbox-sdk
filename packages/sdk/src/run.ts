@@ -183,7 +183,7 @@ export class BufferCap {
 
     if (!this.truncated) return Buffer.concat([headBuf, tailBuf]).toString();
     // Decode the head in streaming mode to discard an incomplete trailing code point.
-    const head = new TextDecoder().decode(headBuf, { stream: true });
+    const head = new TextDecoder("utf-8", { ignoreBOM: true }).decode(headBuf, { stream: true });
     let start = 0;
 
     while (start < tailBuf.length && ((tailBuf[start] ?? 0) & 0xc0) === 0x80) start++;
@@ -203,6 +203,7 @@ export class OutputBus {
   private ended = false;
   private failure: SandboxError | undefined;
   droppedBytes = 0;
+  redactorTruncated = false;
   emit(chunk: OutputChunk) {
     for (const listener of this.listeners) listener(chunk);
   }
@@ -322,8 +323,13 @@ export function streamDroppedBytes(handle: RunHandle): number {
 export function subscribeRunChunks(
   handle: RunHandle,
   listener: (chunk: OutputChunk) => void,
-): () => void {
-  return runBuses.get(handle)?.subscribe(listener) ?? (() => {});
+): (() => void) | undefined {
+  return runBuses.get(handle)?.subscribe(listener);
+}
+
+/** @internal Whether the core chunk redactors truncated output on this handle. */
+export function runRedactorTruncated(handle: RunHandle): boolean {
+  return runBuses.get(handle)?.redactorTruncated ?? false;
 }
 
 /** `guard` runs before each command: it throws when the handle is closed and waits for secret recovery. baseEnv is read per command. */
@@ -430,6 +436,7 @@ export function makeRun(
           timedOut ||= result.timedOut;
           filter.flush();
           interleaved.flush();
+          bus.redactorTruncated = filter.truncated || interleaved.truncated;
           count(stdout.total + stderr.total);
 
           outcome = {

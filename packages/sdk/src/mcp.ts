@@ -847,9 +847,8 @@ export async function serveMcpStdio(
         return;
       }
 
-      // On 2025-03-26, filter out notifications/client-responses BEFORE tracking so a client
-      // response cannot collide with or remove a live request's controller, then register all
-      // request controllers before applying same-frame cancellations.
+      // On 2025-03-26, filter out notifications/client-responses and same-frame cancellations
+      // BEFORE tracking so overflow members never allocate AbortControllers or Map entries.
       const cancellations: JsonValue[] = [];
       const replyMembers: JsonValue[] = [];
 
@@ -858,57 +857,54 @@ export async function serveMcpStdio(
         else if (expectsReply(entry)) replyMembers.push(entry);
       }
 
-      const trackedAll = replyMembers.map((entry) => track(entry, true));
+      const cancelledIds = new Set<string>();
 
-      for (const cancel of cancellations) applyCancellation(cancel);
+      for (const cancel of cancellations) {
+        applyCancellation(cancel);
+        const params = isJsonObject(cancel) ? cancel.params : undefined;
 
-      const activeMembers = trackedAll.filter((item) => {
-        if (item.controller.signal.aborted) {
-          untrack(item);
-
-          return false;
+        if (
+          isJsonObject(params) &&
+          (params.reason === undefined || isString(params.reason)) &&
+          isRequestId(params.requestId)
+        ) {
+          cancelledIds.add(JSON.stringify(params.requestId));
         }
+      }
 
-        return true;
+      const activeEntries = replyMembers.filter((entry) => {
+        if (!isJsonObject(entry) || !isRequestId(entry.id)) return true;
+
+        return !cancelledIds.has(JSON.stringify(entry.id));
       });
 
-      if (activeMembers.length === 0) return;
+      if (activeEntries.length === 0) return;
 
       const available = Math.max(0, maxInFlight + maxQueued - inFlight.size - queue.length);
-      const admitted = activeMembers.slice(0, available);
-      const overflow = activeMembers.slice(available);
+      const admittedEntries = activeEntries.slice(0, available);
+      const overflowEntries = activeEntries.slice(available);
 
-      if (admitted.length === 0) {
-        const busyErrors = overflow.map((item) => {
-          untrack(item);
-
-          return jsonRpcError(
-            isJsonObject(item.message) && isRequestId(item.message.id) ? item.message.id : null,
+      if (admittedEntries.length === 0) {
+        const busyErrors = overflowEntries.map((entry) =>
+          jsonRpcError(
+            isJsonObject(entry) && isRequestId(entry.id) ? entry.id : null,
             jsonRpcErrorCodes.serverBusy,
             "Server busy",
-          );
-        });
+          ),
+        );
 
         if (busyErrors.length > 0) void send(busyErrors);
 
         return;
       }
 
-      const collected: (JsonObject | undefined)[] = Array.from({ length: activeMembers.length });
+      const admitted = admittedEntries.map((entry) => track(entry, true));
 
-      for (let index = available; index < activeMembers.length; index++) {
-        const item = activeMembers[index];
+      const overflowIds = overflowEntries.map((entry) =>
+        isJsonObject(entry) && isRequestId(entry.id) ? entry.id : null,
+      );
 
-        if (!item) continue;
-
-        untrack(item);
-        collected[index] = jsonRpcError(
-          isJsonObject(item.message) && isRequestId(item.message.id) ? item.message.id : null,
-          jsonRpcErrorCodes.serverBusy,
-          "Server busy",
-        );
-      }
-
+      const collected: (JsonObject | undefined)[] = Array.from({ length: admitted.length });
       let remaining = admitted.length;
 
       for (let index = 0; index < admitted.length; index++) {
@@ -924,6 +920,10 @@ export async function serveMcpStdio(
 
             if (remaining === 0) {
               const out = collected.filter((value): value is JsonObject => value !== undefined);
+
+              for (const id of overflowIds) {
+                out.push(jsonRpcError(id, jsonRpcErrorCodes.serverBusy, "Server busy"));
+              }
 
               if (out.length > 0) await send(out);
             }

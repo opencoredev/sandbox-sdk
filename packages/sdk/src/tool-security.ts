@@ -100,5 +100,8 @@ export function toolOutputFilter(box: SandboxBase<unknown>, emit: (chunk: Output
       filter.flush();
       interleaved.flush();
     },
+    get truncated() {
+      return filter.truncated || interleaved.truncated;
+    },
   };
 }

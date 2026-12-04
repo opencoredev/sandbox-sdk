@@ -6,7 +6,7 @@ import { Redactor, scrubCredentials } from "../errors.js";
 import { unconfirmedCleanupCount, waitPendingCleanups } from "../keys.js";
 import { createSandboxMcpServer, serveMcpStdio } from "../mcp.js";
 import type { Provider } from "../provider.js";
-import { BufferCap, streamDroppedBytes, subscribeRunChunks } from "../run.js";
+import { BufferCap, runRedactorTruncated, streamDroppedBytes, subscribeRunChunks } from "../run.js";
 import { isJsonObject, type JsonObject, type JsonValue } from "../shared/json.js";
 import { isString } from "../shared/narrow.js";
 import { quote } from "../shared/shell.js";
@@ -1429,30 +1429,59 @@ interface CollectedJsonOutput {
 function attachJsonCollector(
   box: SandboxBase<unknown>,
   handle: Parameters<typeof subscribeRunChunks>[0],
+  scrub: (text: string) => string,
 ) {
   const stdout = new BufferCap(JSON_OUTPUT_MAX_BYTES);
   const stderr = new BufferCap(JSON_OUTPUT_MAX_BYTES);
   const output = new BufferCap(JSON_OUTPUT_MAX_BYTES * 2);
+  const stdoutScrubber = createLineScrubber(scrub);
+  const stderrScrubber = createLineScrubber(scrub);
+  const outputScrubber = createLineScrubber(scrub);
 
   const vtFilter = toolOutputFilter(box, (chunk) => {
-    (chunk.stream === "stdout" ? stdout : stderr).add(chunk.text);
-    output.add(chunk.text);
+    const streamScrubbed =
+      chunk.stream === "stdout" ? stdoutScrubber.push(chunk.text) : stderrScrubber.push(chunk.text);
+
+    if (streamScrubbed) (chunk.stream === "stdout" ? stdout : stderr).add(streamScrubbed);
+
+    const combinedScrubbed = outputScrubber.push(chunk.text);
+
+    if (combinedScrubbed) output.add(combinedScrubbed);
   });
 
   const unsubscribe = subscribeRunChunks(handle, (chunk) => {
     vtFilter.push(chunk);
   });
 
+  if (!unsubscribe) return undefined;
+
   return {
     finish(): CollectedJsonOutput {
       unsubscribe();
       vtFilter.flush();
 
+      const stdoutTail = stdoutScrubber.flush();
+
+      if (stdoutTail) stdout.add(stdoutTail);
+
+      const stderrTail = stderrScrubber.flush();
+
+      if (stderrTail) stderr.add(stderrTail);
+
+      const outputTail = outputScrubber.flush();
+
+      if (outputTail) output.add(outputTail);
+
       return {
         stdout: stdout.text(),
         stderr: stderr.text(),
         output: output.text(),
-        truncated: stdout.truncated || stderr.truncated || output.truncated,
+        truncated:
+          stdout.truncated ||
+          stderr.truncated ||
+          output.truncated ||
+          vtFilter.truncated ||
+          runRedactorTruncated(handle),
       };
     },
     dispose() {
@@ -1906,7 +1935,10 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
 
           const scrubHandleSecrets = (text: string) => redactor.text(redactToolText(box, text));
           const scrubWithHandle = (text: string) => scrubCredentials(scrubHandleSecrets(text));
-          const jsonCollector = args.flags.json ? attachJsonCollector(box, handle) : undefined;
+
+          const jsonCollector = args.flags.json
+            ? attachJsonCollector(box, handle, scrubHandleSecrets)
+            : undefined;
 
           if (!args.flags.json) {
             if (await streamScrubbedOutput(box, handle, scrubHandleSecrets, io, linked))
@@ -1938,7 +1970,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
                 stderr: jsonOutput?.stderr ?? result.stderr,
                 output: jsonOutput?.output ?? result.output,
                 durationMs: result.durationMs,
-                truncated: result.truncated || Boolean(jsonOutput?.truncated),
+                truncated: jsonOutput ? jsonOutput.truncated : result.truncated,
                 timedOut: result.timedOut && !abortedBySignal,
                 aborted: abortedBySignal,
                 cwd: result.cwd,
@@ -2025,7 +2057,10 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
 
           const scrubHandleSecrets = (text: string) => redactor.text(redactToolText(box, text));
           const scrubWithHandle = (text: string) => scrubCredentials(scrubHandleSecrets(text));
-          const jsonCollector = args.flags.json ? attachJsonCollector(box, handle) : undefined;
+
+          const jsonCollector = args.flags.json
+            ? attachJsonCollector(box, handle, scrubHandleSecrets)
+            : undefined;
 
           if (!args.flags.json) {
             if (await streamScrubbedOutput(box, handle, scrubHandleSecrets, io, linked))
@@ -2055,7 +2090,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
                 stderr: jsonOutput?.stderr ?? result.stderr,
                 output: jsonOutput?.output ?? result.output,
                 durationMs: result.durationMs,
-                truncated: result.truncated || Boolean(jsonOutput?.truncated),
+                truncated: jsonOutput ? jsonOutput.truncated : result.truncated,
                 timedOut: result.timedOut && !abortedBySignal,
                 aborted: abortedBySignal,
                 cwd: result.cwd,
