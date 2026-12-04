@@ -169,11 +169,13 @@ interface SharedProcessState {
 
 interface InFlightLaunch {
   launchId: string;
+  gen: number;
   stopRequested: boolean;
   stopGraceMs: number;
   hookPromise: Promise<NativeProcess | undefined>;
   resolveHook: (hook: NativeProcess | undefined) => void;
   stopPromise?: Promise<void>;
+  postStopGen?: number;
 }
 
 const sharedProcessStates = new WeakMap<Provider, Map<string, SharedProcessState>>();
@@ -220,7 +222,7 @@ export function makeProcesses(
 
   type NativeHook = NativeProcess;
 
-  const beginFlight = (name: string, launchId: string): InFlightLaunch => {
+  const beginFlight = (name: string, launchId: string, gen: number): InFlightLaunch => {
     let resolveHook!: (hook: NativeHook | undefined) => void;
 
     const hookPromise = new Promise<NativeHook | undefined>((resolve) => {
@@ -229,6 +231,7 @@ export function makeProcesses(
 
     const flight: InFlightLaunch = {
       launchId,
+      gen,
       stopRequested: false,
       stopGraceMs: 1000,
       hookPromise,
@@ -255,7 +258,12 @@ export function makeProcesses(
         await hook.stop({ graceMs: flight.stopGraceMs });
 
         if (native.get(name)?.hook === hook) native.delete(name);
-        activeGeneration.set(name, nextGen());
+
+        if (activeGeneration.get(name) === flight.gen) {
+          const bumped = nextGen();
+          activeGeneration.set(name, bumped);
+          flight.postStopGen = bumped;
+        }
       })();
     }
 
@@ -643,6 +651,7 @@ export function makeProcesses(
         // Always consult an active in-flight native launch first (before trusting any recorded pid
         // or stale exit file from a prior run on same-name restarts).
         let stoppedHook = false;
+        let expectedGen = targetGen;
 
         for (
           let waited = 0;
@@ -675,6 +684,8 @@ export function makeProcesses(
 
             if (arrived.hook) {
               await stopFlightHook(name, flight, arrived.hook);
+
+              if (flight.postStopGen !== undefined) expectedGen = flight.postStopGen;
               stoppedHook = true;
               break;
             }
@@ -684,8 +695,10 @@ export function makeProcesses(
               current = await info(name);
             } catch (error) {
               if (error instanceof SandboxError && error.code === "file_not_found") {
-                status = "exited";
-                ready = false;
+                if (activeGeneration.get(name) === targetGen) {
+                  status = "exited";
+                  ready = false;
+                }
 
                 return;
               }
@@ -719,15 +732,32 @@ export function makeProcesses(
 
             if (hasRedact) {
               const cleanRes = await exec(
-                stopOwnedScript({ dir, launchId: targetLaunchId, graceMs: 0, signalPid: false }),
+                stopOwnedScript({
+                  dir,
+                  launchId: targetLaunchId,
+                  graceMs: 0,
+                  signalPid: false,
+                  onlyIfExited: true,
+                }),
               );
 
               if (cleanRes.exitCode === 42) return;
-            } else if (
-              targetLaunchId !== undefined &&
-              (await readRecordLaunchId()) !== targetLaunchId
-            ) {
-              return;
+
+              if (cleanRes.timedOut || cleanRes.exitCode !== 0)
+                throw new SandboxError(
+                  `Process stop outcome unknown for ${name}. Could not clean up exited process records.`,
+                  { code: "outcome_unknown" },
+                );
+            } else if (targetLaunchId !== undefined) {
+              if ((await readRecordLaunchId()) !== targetLaunchId) return;
+            } else {
+              // Legacy exited record (no launchId): verify no replacement with a launchId or
+              // without an exit file has taken over before updating handle state.
+              if (
+                (await readRecordLaunchId()) !== undefined ||
+                !(await files.exists(`${dir}/exit`))
+              )
+                return;
             }
 
             if (activeGeneration.get(name) === targetGen) {
@@ -741,7 +771,11 @@ export function makeProcesses(
           await withStreamLock(name, async () => {
             const liveLaunchId = await readRecordLaunchId();
 
-            if (targetLaunchId !== undefined && liveLaunchId !== targetLaunchId) return;
+            if (targetLaunchId !== undefined) {
+              if (liveLaunchId !== targetLaunchId) return;
+            } else if (liveLaunchId !== undefined || !(await files.exists(`${dir}/exit`))) {
+              return;
+            }
 
             await provider.files
               .remove(id, `${dir}/redact.sed`, { recursive: false })
@@ -811,13 +845,14 @@ export function makeProcesses(
 
             if (native.get(name)?.hook === entry.hook) native.delete(name);
 
-            if (activeGeneration.get(name) === targetGen) activeGeneration.set(name, nextGen());
+            if (activeGeneration.get(name) === targetGen) {
+              expectedGen = nextGen();
+              activeGeneration.set(name, expectedGen);
+            }
           }
         }
 
         // Finalize exit code, redaction cleanup, and handle state under the matching lock.
-        const postStopGen = activeGeneration.get(name);
-
         if (!streams) {
           const finalRes = await exec(
             stopOwnedScript({ dir, launchId: targetLaunchId, graceMs: 0, signalPid: false }),
@@ -825,7 +860,13 @@ export function makeProcesses(
 
           if (finalRes.exitCode === 42) return;
 
-          if (activeGeneration.get(name) === postStopGen) {
+          if (finalRes.timedOut || finalRes.exitCode !== 0)
+            throw new SandboxError(
+              `Process stop outcome unknown for ${name}. Could not finalize exit record.`,
+              { code: "outcome_unknown" },
+            );
+
+          if (activeGeneration.get(name) === expectedGen) {
             status = "exited";
             ready = false;
           }
@@ -836,7 +877,11 @@ export function makeProcesses(
         await withStreamLock(name, async () => {
           const liveLaunchId = await readRecordLaunchId();
 
-          if (targetLaunchId !== undefined && liveLaunchId !== targetLaunchId) return;
+          if (targetLaunchId !== undefined) {
+            if (liveLaunchId !== targetLaunchId) return;
+          } else if (liveLaunchId !== undefined) {
+            return;
+          }
 
           if (!(await files.exists(`${dir}/exit`))) await files.write(`${dir}/exit`, "143");
 
@@ -847,7 +892,7 @@ export function makeProcesses(
             .remove(id, `${dir}/redact.txt`, { recursive: false })
             .catch(() => {});
 
-          if (activeGeneration.get(name) === postStopGen) {
+          if (activeGeneration.get(name) === expectedGen) {
             status = "exited";
             ready = false;
           }
@@ -1234,7 +1279,7 @@ export function makeProcesses(
           pinnedLaunchId = launchId;
           controller?.state("starting");
           controller?.ready(false);
-          streamFlight = beginFlight(options.name, launchId);
+          streamFlight = beginFlight(options.name, launchId, gen);
 
           try {
             await withStreamLock(options.name, async () => {
@@ -1422,7 +1467,7 @@ export function makeProcesses(
           });
 
           let hook: Awaited<ReturnType<NonNullable<Provider["startProcess"]>>>;
-          const flight = streamFlight ?? beginFlight(options.name, launchId);
+          const flight = streamFlight ?? beginFlight(options.name, launchId, gen);
           streamFlight = undefined;
 
           if (flight.stopRequested) {
@@ -1434,7 +1479,11 @@ export function makeProcesses(
                   await files.write(`${dir}/exit`, "143").catch(() => {});
               }
 
-              if (ownsController()) {
+              if (
+                ownsController() ||
+                (flight.postStopGen !== undefined &&
+                  activeGeneration.get(options.name) === flight.postStopGen)
+              ) {
                 controller?.state("exited");
                 controller?.ready(false);
               }
@@ -1488,7 +1537,11 @@ export function makeProcesses(
                   await files.write(`${dir}/exit`, "143").catch(() => {});
               }
 
-              if (ownsController()) {
+              if (
+                ownsController() ||
+                (flight.postStopGen !== undefined &&
+                  activeGeneration.get(options.name) === flight.postStopGen)
+              ) {
                 controller?.state("exited");
                 controller?.ready(false);
               }
@@ -1612,7 +1665,7 @@ export function makeProcesses(
             launching = true;
 
             if (provider.startProcess) {
-              const flight = beginFlight(options.name, launchId);
+              const flight = beginFlight(options.name, launchId, gen);
               activeFlight = flight;
 
               let hook: NativeHook;
@@ -1651,24 +1704,37 @@ export function makeProcesses(
                   );
                 }
 
-                await withStreamLock(options.name, async () => {
-                  if (await isStillOwned()) {
-                    if (!(await files.exists(`${dir}/exit`)))
-                      await files.write(`${dir}/exit`, "143").catch(() => {});
-                    await provider.files.remove(id, sedPath, { recursive: false }).catch(() => {});
+                let finalRes: Awaited<ReturnType<typeof exec>>;
 
-                    if (secretsPath) {
-                      await provider.files
-                        .remove(id, secretsPath, { recursive: false })
-                        .catch(() => {});
-                    }
-                  }
+                try {
+                  finalRes = await exec(
+                    stopOwnedScript({ dir, launchId, graceMs: 0, signalPid: false }),
+                  );
+                } catch (finalError) {
+                  throw new SandboxError(
+                    "Process stop was requested during launch, and finalizing the stopped process record failed. Check process status or call stop() before retrying.",
+                    {
+                      code: "outcome_unknown",
+                      cause: redactor.error(finalError, provider.name, id),
+                    },
+                  );
+                }
 
-                  if (ownsController()) {
-                    controller?.state("exited");
-                    controller?.ready(false);
-                  }
-                });
+                if (finalRes.timedOut || (finalRes.exitCode !== 0 && finalRes.exitCode !== 42)) {
+                  throw new SandboxError(
+                    "Process stop was requested during launch, and finalizing the stopped process record could not be confirmed. Check process status or call stop() before retrying.",
+                    { code: "outcome_unknown" },
+                  );
+                }
+
+                if (
+                  ownsController() ||
+                  (flight.postStopGen !== undefined &&
+                    activeGeneration.get(options.name) === flight.postStopGen)
+                ) {
+                  controller?.state("exited");
+                  controller?.ready(false);
+                }
 
                 throw new SandboxError("Process start aborted by stop().", { code: "aborted" });
               }
@@ -1713,14 +1779,24 @@ export function makeProcesses(
                 .then(async (result) => {
                   if (!ownsController()) return;
 
-                  await withStreamLock(options.name, async () => {
-                    if (!ownsController() || !(await isStillOwned())) return;
+                  const recRes = await exec(
+                    stopOwnedScript({
+                      dir,
+                      launchId,
+                      graceMs: 0,
+                      signalPid: false,
+                      exitCode: result.exitCode ?? 137,
+                      keepRedact: true,
+                    }),
+                  );
 
-                    if (!(await files.exists(`${dir}/exit`)))
-                      await files.write(`${dir}/exit`, String(result.exitCode ?? 137));
+                  if (recRes.timedOut || (recRes.exitCode !== 0 && recRes.exitCode !== 42)) {
+                    hookFailed = true;
 
-                    if (native.get(options.name)?.hook === hook) native.delete(options.name);
-                  });
+                    return;
+                  }
+
+                  if (native.get(options.name)?.hook === hook) native.delete(options.name);
                 })
                 .catch(() => {
                   // Monitor wait() rejection does not prove the process exited; keep the durable
@@ -1767,15 +1843,18 @@ export function makeProcesses(
               native.delete(options.name);
 
             if (ownsController()) controller?.state("failed");
-            await provider.files.remove(id, sedPath, { recursive: false }).catch(() => {});
 
-            if (secretsPath) {
-              await provider.files.remove(id, secretsPath, { recursive: false }).catch(() => {});
+            if (ownsController() && (await isStillOwned())) {
+              await provider.files.remove(id, sedPath, { recursive: false }).catch(() => {});
+
+              if (secretsPath) {
+                await provider.files.remove(id, secretsPath, { recursive: false }).catch(() => {});
+              }
+
+              await provider.files
+                .remove(id, `${dir}/spec.json`, { recursive: false })
+                .catch(() => {});
             }
-
-            await provider.files
-              .remove(id, `${dir}/spec.json`, { recursive: false })
-              .catch(() => {});
 
             if (startSignal?.aborted)
               throw new SandboxError("Process start aborted.", { code: "aborted" });
@@ -1803,25 +1882,59 @@ export function makeProcesses(
 
               if (native.get(options.name)?.hook === ownedHook) native.delete(options.name);
 
-              await withStreamLock(options.name, async () => {
-                if (await isStillOwned()) {
-                  if (!(await files.exists(`${dir}/exit`)))
-                    await files.write(`${dir}/exit`, "143").catch(() => {});
-                  await provider.files
-                    .remove(id, `${dir}/redact.sed`, { recursive: false })
-                    .catch(() => {});
-                  await provider.files
-                    .remove(id, `${dir}/redact.txt`, { recursive: false })
-                    .catch(() => {});
+              if (!streams) {
+                let finalResult: Awaited<ReturnType<typeof exec>>;
+
+                try {
+                  finalResult = await exec(
+                    stopOwnedScript({ dir, launchId, graceMs: 0, signalPid: false }),
+                  );
+                } catch (stopError) {
+                  throw new SandboxError(
+                    "Process start aborted, but finalizing the stopped process record failed. Check process status or call stop() before retrying.",
+                    {
+                      code: "outcome_unknown",
+                      cause: redactor.error(stopError, provider.name, id),
+                    },
+                  );
                 }
 
-                // Check in-memory generation synchronously with no await before mutating the handle.
+                if (
+                  finalResult.timedOut ||
+                  (finalResult.exitCode !== 0 && finalResult.exitCode !== 42)
+                ) {
+                  throw new SandboxError(
+                    "Process start aborted, but finalizing the stopped process record could not be confirmed. Check process status or call stop() before retrying.",
+                    { code: "outcome_unknown" },
+                  );
+                }
+
                 if (ownsController()) {
                   controller?.state("exited");
                   controller?.ready(false);
                   activeGeneration.set(options.name, nextGen());
                 }
-              });
+              } else {
+                await withStreamLock(options.name, async () => {
+                  if (await isStillOwned()) {
+                    if (!(await files.exists(`${dir}/exit`)))
+                      await files.write(`${dir}/exit`, "143").catch(() => {});
+                    await provider.files
+                      .remove(id, `${dir}/redact.sed`, { recursive: false })
+                      .catch(() => {});
+                    await provider.files
+                      .remove(id, `${dir}/redact.txt`, { recursive: false })
+                      .catch(() => {});
+                  }
+
+                  // Check in-memory generation synchronously with no await before mutating the handle.
+                  if (ownsController()) {
+                    controller?.state("exited");
+                    controller?.ready(false);
+                    activeGeneration.set(options.name, nextGen());
+                  }
+                });
+              }
             } else {
               // Atomically verify launchId and stop under the guest record lock so a
               // replacement started after this launch exited can never be signalled.

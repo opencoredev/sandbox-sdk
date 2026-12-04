@@ -2873,4 +2873,172 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     expect(batchReply[1]).toMatchObject({ id: "b2", result: {} });
     expect(batchReply[2]).toMatchObject({ id: "b3", error: { code: -32000 } });
   });
+
+  test("guards post-hook timeout, legacy exited cleanup, flight cleanup lock, and pending stop generation", async () => {
+    // 1. Post-hook guest timeout rejects with outcome_unknown instead of falsely marking exited.
+    const baseTimeoutProv = await shellProvider();
+    let timeoutNextFinalize = false;
+
+    const timeoutProv: Provider = {
+      ...baseTimeoutProv,
+      exec: async (id, input) => {
+        if (timeoutNextFinalize && input.command.includes("printf '%s' '143'")) {
+          timeoutNextFinalize = false;
+
+          return { stdout: "", stderr: "", exitCode: 124, timedOut: true };
+        }
+
+        return baseTimeoutProv.exec(id, input);
+      },
+      startProcess: async () => ({
+        pid: 88101,
+        wait: () => new Promise(() => {}),
+        stop: async () => {},
+      }),
+    };
+
+    await using tBox = await createSandbox(timeoutProv);
+    const tProc = await tBox.start("sleep 60", { name: "timeout-svc" });
+    timeoutNextFinalize = true;
+    await expect(tProc.stop({ graceMs: 0 })).rejects.toMatchObject({ code: "outcome_unknown" });
+    expect(tProc.status).not.toBe("exited");
+    await tProc.stop({ graceMs: 0 });
+    expect(tProc.status).toBe("exited");
+
+    // 2. Delayed cleanup of an exited legacy record (no launchId) never clobbers a replacement.
+    const baseLegacyProv = await shellProvider();
+    let legacyPause = false;
+    let legacyWaitResolve!: () => void;
+    let legacyRelease!: () => void;
+
+    const legacyWaiting = new Promise<void>((resolve) => {
+      legacyWaitResolve = resolve;
+    });
+
+    const legacyGate = new Promise<void>((resolve) => {
+      legacyRelease = resolve;
+    });
+
+    const legacyProv: Provider = {
+      ...baseLegacyProv,
+      exec: async (id, input) => {
+        if (legacyPause && input.command.includes("redact.sed")) {
+          legacyPause = false;
+          legacyWaitResolve();
+          await legacyGate;
+        }
+
+        return baseLegacyProv.exec(id, input);
+      },
+    };
+
+    await using legBox = await createSandbox(legacyProv);
+    const legDir = `${legacyProv.processRecordRoot ?? "/tmp/.sandbox-sdk/procs"}/legacy-svc`;
+    await legBox.files.write(
+      `${legDir}/spec.json`,
+      JSON.stringify({
+        name: "legacy-svc",
+        command: "echo old",
+        cwd: "/workspace",
+        startedAt: Date.now(),
+      }),
+    );
+    await legBox.files.write(`${legDir}/base`, "0");
+    await legBox.files.write(`${legDir}/out.log`, "");
+    await legBox.files.write(`${legDir}/pid`, "0");
+    await legBox.files.write(`${legDir}/exit`, "0");
+    await legBox.files.write(`${legDir}/redact.sed`, "s/old/x/g\n");
+
+    const legHandle = legBox.process("legacy-svc");
+    legacyPause = true;
+    const delayedLegacyStop = legHandle.stop({ graceMs: 0 });
+    await legacyWaiting;
+
+    const legReplacement = await legBox.start("sleep 60", { name: "legacy-svc" });
+    legacyRelease();
+    await delayedLegacyStop;
+
+    expect(legReplacement.status).toBe("running");
+    expect(await legBox.files.exists(`${legDir}/redact.sed`)).toBe(true);
+    expect(await legBox.files.exists(`${legDir}/exit`)).toBe(false);
+    await legReplacement.stop({ graceMs: 100 });
+
+    // 3. Pending stopFlightHook does not overwrite a replacement launch's activeGeneration.
+    const baseGenProv = await shellProvider();
+    let genCall = 0;
+
+    let releaseFirstHook!: (hook: {
+      pid: number;
+      wait: () => Promise<{ exitCode: number; signal: null }>;
+      stop: () => Promise<void>;
+    }) => void;
+
+    let hookStopStarted!: () => void;
+    let releaseHookStop!: () => void;
+
+    const firstHookPromise = new Promise<{
+      pid: number;
+      wait: () => Promise<{ exitCode: number; signal: null }>;
+      stop: () => Promise<void>;
+    }>((resolve) => {
+      releaseFirstHook = resolve;
+    });
+
+    const hookStopWaiting = new Promise<void>((resolve) => {
+      hookStopStarted = resolve;
+    });
+
+    const hookStopGate = new Promise<void>((resolve) => {
+      releaseHookStop = resolve;
+    });
+
+    const genProv: Provider = {
+      ...baseGenProv,
+      startProcess: async () => {
+        genCall++;
+
+        if (genCall === 1) {
+          return firstHookPromise;
+        }
+
+        return {
+          pid: 88202,
+          wait: () => new Promise(() => {}),
+          stop: async () => {},
+        };
+      },
+    };
+
+    await using genBox = await createSandbox(genProv);
+    const genDir = `${genProv.processRecordRoot ?? "/tmp/.sandbox-sdk/procs"}/gen-svc`;
+    const firstStart = genBox.start("sleep 60", { name: "gen-svc" });
+    await new Promise((r) => setTimeout(r, 40));
+
+    const firstStop = genBox.process("gen-svc").stop({ graceMs: 0 });
+    await new Promise((r) => setTimeout(r, 20));
+
+    releaseFirstHook({
+      pid: 88201,
+      wait: () => new Promise(() => {}),
+      stop: async () => {
+        hookStopStarted();
+        await hookStopGate;
+      },
+    });
+
+    await hookStopWaiting;
+    // Simulate the first launch writing its exit file before hook.stop() completes, allowing a replacement.
+    await genBox.files.write(`${genDir}/exit`, "143");
+
+    const replacement = await genBox.start("sleep 60", { name: "gen-svc" });
+    releaseHookStop();
+
+    await expect(firstStart).rejects.toMatchObject({ code: "aborted" });
+    await firstStop;
+
+    expect(replacement.status).toBe("running");
+    expect(await genBox.files.exists(`${genDir}/redact.sed`)).toBe(true);
+    expect(await genBox.files.exists(`${genDir}/exit`)).toBe(false);
+    await replacement.stop({ graceMs: 0 });
+  });
 });

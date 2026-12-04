@@ -79,24 +79,38 @@ export function stopOwnedScript(input: {
   launchId?: string;
   graceMs: number;
   signalPid?: boolean;
+  onlyIfExited?: boolean;
+  exitCode?: number;
+  keepRedact?: boolean;
 }): string {
   const file = records(input.dir);
   const sed = quote(`${input.dir}/redact.sed`);
   const txt = quote(`${input.dir}/redact.txt`);
   const steps = Math.max(1, Math.ceil(input.graceMs / 50));
+  const code = quote(String(input.exitCode ?? 143));
 
   const lines = [
     `[ -f ${file.spec} ] || exit 0`,
     ...lockLines(file.lock),
     `trap ${quote(unlockCommand(file.lock))} EXIT`,
+    `[ -f ${file.spec} ] || exit 0`,
   ];
 
   if (input.launchId !== undefined) {
     const token = quote(`"launchId":"${input.launchId}"`);
     lines.push(`grep -Fq ${token} ${file.spec} || exit 42`);
+  } else {
+    // Legacy record without launchId: refuse to touch any replacement record that carries one.
+    lines.push(`if grep -Fq ${quote('"launchId":')} ${file.spec}; then exit 42; fi`);
   }
 
-  lines.push(`if [ -f ${file.exit} ]; then rm -f ${sed} ${txt}; exit 0; fi`);
+  if (input.onlyIfExited) {
+    lines.push(`[ -f ${file.exit} ] || exit 42`);
+  }
+
+  const cleanRedact = input.keepRedact ? "" : `rm -f ${sed} ${txt}; `;
+
+  lines.push(`if [ -f ${file.exit} ]; then ${cleanRedact}exit 0; fi`);
 
   if (input.signalPid !== false) {
     lines.push(
@@ -105,7 +119,11 @@ export function stopOwnedScript(input: {
     );
   }
 
-  lines.push(`[ -f ${file.exit} ] || printf 143 > ${file.exit}`, `rm -f ${sed} ${txt}`);
+  lines.push(`[ -f ${file.exit} ] || printf '%s' ${code} > ${file.exit}`);
+
+  if (!input.keepRedact) {
+    lines.push(`rm -f ${sed} ${txt}`);
+  }
 
   return lines.join("; ");
 }
