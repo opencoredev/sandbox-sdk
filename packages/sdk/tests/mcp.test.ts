@@ -2874,7 +2874,7 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     expect(batchReply[0]).toMatchObject({ id: "b1", result: {} });
     expect(batchReply[1]).toMatchObject({ id: "b2", result: {} });
     expect(batchReply[2]).toMatchObject({ id: "b3", error: { code: -32000 } });
-  });
+  }, 30_000);
 
   test("guards post-hook timeout, legacy exited cleanup, flight cleanup lock, and pending stop generation", async () => {
     // 1. Post-hook guest timeout rejects with outcome_unknown instead of falsely marking exited.

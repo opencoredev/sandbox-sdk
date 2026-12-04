@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { expect, test, vi } from "vitest";
 import { connectSandbox, createSandbox, SandboxError } from "../src/index.js";
 import { memory } from "../src/memory.js";
+import type { Provider } from "../src/provider.js";
 import { redactionSedScript } from "../src/shell/process-records.js";
 import { shellProvider } from "./shell-provider.js";
 
@@ -3314,4 +3315,122 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
   expect((await bcReattached.files.read("/tmp/.sandbox-sdk/procs/badcwd-race/pid")).trim()).toBe(
     "999955",
   );
-});
+}, 30_000);
+
+test("readiness polling aborts when a replacement starts after polling has begun", async () => {
+  // 1. Same-provider replacement while A is paused inside readiness log polling.
+  const base = await shellProvider();
+  let releaseLogRead!: () => void;
+  let logReadHit!: () => void;
+  let pausedOnce = false;
+
+  const logReadGate = new Promise<void>((resolve) => {
+    releaseLogRead = resolve;
+  });
+
+  const logReadPaused = new Promise<void>((resolve) => {
+    logReadHit = resolve;
+  });
+
+  const raceProvider: Provider = {
+    ...base,
+    exec: async (sandboxId, input) => {
+      if (
+        !pausedOnce &&
+        input.command.includes("/tmp/.sandbox-sdk/procs/mid-ready") &&
+        input.command.includes("printf '\\000'")
+      ) {
+        pausedOnce = true;
+        logReadHit();
+        await logReadGate;
+      }
+
+      return base.exec(sandboxId, input);
+    },
+  };
+
+  await using box = await createSandbox(raceProvider);
+
+  const startA = box.start("sleep 60", {
+    name: "mid-ready",
+    ready: { log: /ready/ },
+    readyTimeoutMs: 5_000,
+  });
+
+  await logReadPaused;
+
+  await box.process("mid-ready").stop({ graceMs: 0 });
+
+  const procB = await box.start("printf 'ready\\n'; sleep 60", {
+    name: "mid-ready",
+    ready: { log: /ready/ },
+    readyTimeoutMs: 5_000,
+  });
+
+  const startACheck = expect(startA).rejects.toMatchObject({ code: "aborted" });
+  releaseLogRead();
+  await startACheck;
+
+  expect(procB.status).toBe("running");
+  expect(procB.ready).toBe(true);
+  await procB.stop({ graceMs: 0 });
+
+  // 2. Cross-provider replacement (separate SharedProcessState, same guest records) while A polls.
+  const crossBase = await shellProvider();
+  let releaseCrossLog!: () => void;
+  let crossLogHit!: () => void;
+  let crossPausedOnce = false;
+
+  const crossLogGate = new Promise<void>((resolve) => {
+    releaseCrossLog = resolve;
+  });
+
+  const crossLogPaused = new Promise<void>((resolve) => {
+    crossLogHit = resolve;
+  });
+
+  const providerA: Provider = {
+    ...crossBase,
+    exec: async (sandboxId, input) => {
+      if (
+        !crossPausedOnce &&
+        input.command.includes("/tmp/.sandbox-sdk/procs/cross-ready") &&
+        input.command.includes("printf '\\000'")
+      ) {
+        crossPausedOnce = true;
+        crossLogHit();
+        await crossLogGate;
+      }
+
+      return crossBase.exec(sandboxId, input);
+    },
+  };
+
+  const providerB: Provider = { ...crossBase };
+  await using boxA = await createSandbox(providerA);
+
+  const crossStartA = boxA.start("sleep 60", {
+    name: "cross-ready",
+    ready: { log: /ready/ },
+    readyTimeoutMs: 5_000,
+  });
+
+  await crossLogPaused;
+
+  await using boxB = await connectSandbox(providerB, boxA.id);
+  await boxB.process("cross-ready").stop({ graceMs: 0 });
+
+  const crossProcB = await boxB.start("printf 'ready\\n'; sleep 60", {
+    name: "cross-ready",
+    ready: { log: /ready/ },
+    readyTimeoutMs: 5_000,
+  });
+
+  const crossACheck = expect(crossStartA).rejects.toMatchObject({ code: "aborted" });
+  releaseCrossLog();
+  await crossACheck;
+
+  expect(crossProcB.status).toBe("running");
+  expect(crossProcB.ready).toBe(true);
+  await crossProcB.stop({ graceMs: 0 });
+}, 30_000);

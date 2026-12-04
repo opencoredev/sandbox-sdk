@@ -2712,6 +2712,22 @@ export function makeProcesses(
             }
           };
 
+          const assertOwned = () => {
+            if (!ownsController())
+              throw new SandboxError("Process start aborted by stop().", { code: "aborted" });
+          };
+
+          const assertReadyOwned = async () => {
+            assertOwned();
+            const stillOwned = await raceStartAbort(isStillOwned());
+
+            if (stillOwned === "aborted" || startSignal?.aborted) return await abortOwned();
+
+            if (!stillOwned)
+              throw new SandboxError("Process start aborted by stop().", { code: "aborted" });
+            assertOwned();
+          };
+
           try {
             if (startSignal?.aborted) return await abortOwned();
 
@@ -2722,8 +2738,7 @@ export function makeProcesses(
 
               if (startSignal?.aborted) return await abortOwned();
 
-              if (!ownsController())
-                throw new SandboxError("Process start aborted by stop().", { code: "aborted" });
+              assertOwned();
               const code = launched ? early : 1;
               controller?.state(code === undefined ? "running" : code === 0 ? "exited" : "failed");
               controller?.ready(code === undefined || code === 0);
@@ -2731,8 +2746,7 @@ export function makeProcesses(
               return;
             }
 
-            if (!ownsController())
-              throw new SandboxError("Process start aborted by stop().", { code: "aborted" });
+            assertOwned();
 
             if (launched) controller?.state("running");
             const end = Date.now() + (options.readyTimeoutMs ?? 60_000);
@@ -2743,11 +2757,13 @@ export function makeProcesses(
 
             do {
               if (startSignal?.aborted) return await abortOwned();
+              assertOwned();
 
               if (early !== undefined && exitRecorded) {
                 const recOutcome = await raceStartAbort(exitRecorded);
 
                 if (recOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
+                assertOwned();
               }
 
               const pageOutcome = await raceStartAbort(
@@ -2755,6 +2771,7 @@ export function makeProcesses(
               );
 
               if (pageOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
+              assertOwned();
               const page = pageOutcome;
               readyCursor = page.nextCursor;
               readyTail = Buffer.from(readyTail + page.text)
@@ -2764,6 +2781,7 @@ export function makeProcesses(
               const exitedOutcome = await raceStartAbort(files.exists(`${dir}/exit`));
 
               if (exitedOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
+              assertOwned();
               exited = exitedOutcome || early !== undefined;
 
               if (exited && page.truncated) continue;
@@ -2773,6 +2791,7 @@ export function makeProcesses(
                   const recOutcome = await raceStartAbort(exitRecorded);
 
                   if (recOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
+                  assertOwned();
                 }
 
                 // Drain any log bytes flushed by exitRecorded after the earlier page read.
@@ -2784,6 +2803,7 @@ export function makeProcesses(
                   );
 
                   if (drainOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
+                  assertOwned();
                   finalPage = drainOutcome;
                   readyCursor = finalPage.nextCursor;
 
@@ -2797,6 +2817,7 @@ export function makeProcesses(
                 const infoOutcome = await raceStartAbort(info(options.name));
 
                 if (infoOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
+                assertOwned();
                 controller?.state(infoOutcome.status);
                 throw new SandboxError(
                   `Process exited before readiness. Exit ${infoOutcome.exitCode}. Check the last logs: ${lastLines()}`,
@@ -2808,6 +2829,7 @@ export function makeProcesses(
                 options.ready.log.lastIndex = 0;
 
                 if (options.ready.log.test(readyTail)) {
+                  await assertReadyOwned();
                   controller?.ready(true);
 
                   return;
@@ -2829,6 +2851,7 @@ export function makeProcesses(
 
                   if (previewOutcome === "aborted" || startSignal?.aborted)
                     return await abortOwned();
+                  assertOwned();
 
                   // Re-check native exit before publishing readiness so an immediate boot crash is
                   // never masked by a placeholder preview or an exit arriving during the port probe.
@@ -2842,12 +2865,14 @@ export function makeProcesses(
 
                     if (settleOutcome === "aborted" || startSignal?.aborted)
                       return await abortOwned();
+                    assertOwned();
                   }
 
                   const lateExitOutcome = await raceStartAbort(files.exists(`${dir}/exit`));
 
                   if (lateExitOutcome === "aborted" || startSignal?.aborted)
                     return await abortOwned();
+                  assertOwned();
 
                   if (hookFailed && early === undefined && !lateExitOutcome) {
                     throw new SandboxError(
@@ -2861,6 +2886,7 @@ export function makeProcesses(
                     continue;
                   }
 
+                  await assertReadyOwned();
                   const access = previewOutcome;
                   controller?.access(access.url);
                   controller?.ready(true);
@@ -2876,9 +2902,11 @@ export function makeProcesses(
 
               if (Date.now() >= end) break;
               await raceStartAbort(delay(25));
+              assertOwned();
             } while (exited || Date.now() <= end);
 
             if (startSignal?.aborted) return await abortOwned();
+            assertOwned();
 
             throw new SandboxError(
               `Process is still running but readiness timed out. No readiness signal arrived. Inspect logs: ${lastLines()}`,
