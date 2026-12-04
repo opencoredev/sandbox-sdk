@@ -1124,5 +1124,52 @@ describe("files.append, files.copy, files.move, files.chmod", () => {
     });
     expect(await shortBox.files.read("keep.txt")).toBe("0123456789");
     expect(await shortBox.files.exists("lost.txt")).toBe(false);
+
+    // Guest search falling through when a redacted line consumes maxMatches still finds later visible matches.
+    const shProv = await shellProvider();
+
+    await using shBox = await createSandbox(shProv, {
+      secrets: { PRIV: "private_alpha_12345" },
+    });
+
+    await shBox.files.write("hits.txt", "private_alpha_12345\nalpha clean\n");
+    expect(await shBox.files.search("alpha", { maxMatches: 1 })).toEqual([
+      { path: "/workspace/hits.txt", line: 2, text: "alpha clean" },
+    ]);
+
+    // Host search rejects oversized files (> 64 MiB) before downloading them.
+    let readBigCalls = 0;
+
+    const hugeListProvider: Provider = {
+      ...base,
+      files: {
+        ...base.files,
+        listOrder: undefined,
+        list: async (id, path) =>
+          (await base.files.list(id, path)).map((e) =>
+            e.path.endsWith("/huge.bin") ? { ...e, size: 64 * 1024 * 1024 + 1 } : e,
+          ),
+        read: async (id, path) => {
+          if (path.endsWith("/huge.bin")) readBigCalls++;
+
+          return base.files.read(id, path);
+        },
+      },
+    };
+
+    await using hugeBox = await createSandbox(hugeListProvider);
+    await hugeBox.files.write("huge.bin", "small");
+    await expect(hugeBox.files.search("small")).rejects.toMatchObject({ code: "unsupported" });
+    expect(readBigCalls).toBe(0);
+
+    // Standalone base64 of a non-multiple-of-3 secret redacts completely without leaking the trailing char.
+    const key22 = "sk_live_0123456789abcdef";
+    const key22B64 = Buffer.from(key22, "utf8").toString("base64");
+
+    await using b64Box = await createSandbox(memory(), { secrets: { KEY22: key22 } });
+    await b64Box.files.write("b64.txt", `val=${key22B64}\n`);
+    expect(await b64Box.files.search("val=")).toEqual([
+      { path: "/workspace/b64.txt", line: 1, text: "val=[REDACTED]" },
+    ]);
   });
 });

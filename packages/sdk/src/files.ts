@@ -2314,6 +2314,8 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
 
             if (exitCode === 0) {
               let valid = true;
+              let rawRows = 0;
+              let dropped = 0;
 
               for (const line of stdout.split("\n")) {
                 if (!line) continue;
@@ -2335,21 +2337,41 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
                   break;
                 }
 
+                rawRows++;
                 const scrubbed = redactor.text(text);
 
                 if (scrubbed.includes(query)) {
                   result.push({ path: row[0], line: row[1], text: scrubbed });
+                } else {
+                  dropped++;
                 }
               }
 
-              if (valid) return result;
+              // If redaction dropped matches after the guest hit maxMatches, fall through to the
+              // host walk so visible matches later in the tree are not hidden by the guest cap.
+              if (valid && !(dropped > 0 && rawRows >= max && result.length < max)) return result;
+              result.length = 0;
             }
           }
 
           for (const entry of await list(options.path, { recursive: true, glob: options.glob }))
             if (entry.type === "file") {
+              if (entry.size > maxRpcBufferBytes) {
+                throw new SandboxError(
+                  `File search exceeds the 64 MiB host fallback limit at ${entry.path}. Narrow options.path or options.glob to exclude oversized files.`,
+                  { code: "unsupported" },
+                );
+              }
+
               // Strip a leading UTF-8 BOM from line 1 and redact with surrounding lines before selecting matches.
-              const lines = redactFileLines((await read(entry.path)).replace(/^\uFEFF/, ""));
+              const rawContent =
+                hasMultilineSecret && fs.readRange
+                  ? Buffer.from(
+                      await readBoundedRpc(entry.path, entry.path, "File search", entry.size),
+                    ).toString("utf8")
+                  : await read(entry.path);
+
+              const lines = redactFileLines(rawContent.replace(/^\uFEFF/, ""));
 
               for (const [index, text] of lines.entries())
                 if (text.includes(query)) {

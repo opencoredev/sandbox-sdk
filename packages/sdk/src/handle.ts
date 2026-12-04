@@ -839,6 +839,11 @@ export async function makeHandle<N>(
         // Adapters key local resources by sandbox ID, so another open handle still needs them.
         const last = release();
 
+        // Snapshot native hooks before provider.close() detaches them so a concurrent reattach
+        // during close still drops the detached pre-close hooks while keeping newly created ones.
+        const hooksBeforeClose =
+          last && provider.close ? processes.snapshotNativeHooks() : undefined;
+
         try {
           if (last) await provider.close?.(info.id);
         } catch (error) {
@@ -848,7 +853,7 @@ export async function makeHandle<N>(
         }
 
         files[Symbol.dispose]();
-        processes.dispose(false, last);
+        processes.dispose(false, hooksBeforeClose);
         closed = true;
       })().finally(() => {
         closing = undefined;

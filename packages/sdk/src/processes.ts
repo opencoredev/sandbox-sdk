@@ -269,7 +269,15 @@ export function makeProcesses(
     }
   };
 
-  const dispose = (force: boolean, dropNative = false) => {
+  const snapshotNativeHooks = (): Map<string, NativeHook> => {
+    const snap = new Map<string, NativeHook>();
+
+    for (const [name, entry] of native) snap.set(name, entry.hook);
+
+    return snap;
+  };
+
+  const dispose = (force: boolean, detachedHooks?: ReadonlyMap<string, NativeHook>) => {
     handles.clear();
 
     if (!disposed) {
@@ -280,7 +288,12 @@ export function makeProcesses(
     if (force) {
       clearProcessState(provider, id, shared, true);
     } else {
-      if (dropNative && shared.openHandles === 0) native.clear();
+      if (detachedHooks) {
+        for (const [name, hook] of detachedHooks) {
+          if (native.get(name)?.hook === hook) native.delete(name);
+        }
+      }
+
       pruneProcessStateIfIdle(provider, id, shared);
     }
   };
@@ -2328,6 +2341,7 @@ export function makeProcesses(
     start,
     process,
     dispose,
+    snapshotNativeHooks,
     preview: (port: number, options?: { path?: string; waitMs?: number }) =>
       safe(() => preview(port, options)),
     processes: () =>

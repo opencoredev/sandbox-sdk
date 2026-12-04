@@ -262,7 +262,8 @@ function base64Cores(bytes: Buffer): string[] {
 
   for (let lead = 0; lead < 3; lead++) {
     const padded = Buffer.concat([Buffer.alloc(lead), bytes]);
-    const raw = padded.toString("base64").replace(/=+$/, "");
+    const full = padded.toString("base64");
+    const raw = full.replace(/=+$/, "");
     // Offset 0 starts at char 0; offset 1 mixes into chars 0..1 (pure at 2); offset 2 mixes into chars 0..2 (pure at 3).
     const startChars = lead === 0 ? 0 : lead + 1;
     // Drop trailing partial quartet chars whose trailing bits depend on following bytes.
@@ -276,11 +277,15 @@ function base64Cores(bytes: Buffer): string[] {
       if (urlCore !== core) out.push(urlCore);
 
       if (lead === 0) {
+        const rawUrl = raw.replaceAll("+", "-").replaceAll("/", "_");
+        out.push(full, raw);
+
+        if (rawUrl !== raw) out.push(full.replaceAll("+", "-").replaceAll("/", "_"), rawUrl);
+
         for (const width of [64, 76]) {
           out.push(...wrapLines(raw, width));
 
-          if (urlCore !== core)
-            out.push(...wrapLines(raw.replaceAll("+", "-").replaceAll("/", "_"), width));
+          if (rawUrl !== raw) out.push(...wrapLines(rawUrl, width));
         }
       }
     }

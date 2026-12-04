@@ -1730,4 +1730,87 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
   await using reattached = await connectSandbox(daytonaLike, first.id);
   await reattached.process("reattach-stop").stop({ graceMs: 0 });
   expect(staleStops).toBe(0);
+
+  // Reattaching DURING an in-flight provider.close() must still drop the detached pre-close hook.
+  let releaseClose!: () => void;
+
+  const closeGate = new Promise<void>((resolve) => {
+    releaseClose = resolve;
+  });
+
+  let closeStarted!: () => void;
+
+  const closeEntered = new Promise<void>((resolve) => {
+    closeStarted = resolve;
+  });
+
+  let midDetached = false;
+  let midStaleStops = 0;
+
+  const midCloseProvider = {
+    ...baseProvider,
+    close: async () => {
+      closeStarted();
+      await closeGate;
+      midDetached = true;
+    },
+    startProcess: async () => ({
+      pid: 999_998,
+      wait: () => new Promise<{ exitCode: number | null; signal: string | null }>(() => {}),
+      stop: async () => {
+        midStaleStops++;
+
+        if (midDetached) await new Promise(() => {});
+      },
+    }),
+  };
+
+  const midFirst = await createSandbox(midCloseProvider);
+  await midFirst.start("sleep 60", { name: "mid-close-stop" });
+  const closingFirst = midFirst.close();
+  await closeEntered;
+
+  await using midReattached = await connectSandbox(midCloseProvider, midFirst.id);
+  releaseClose();
+  await closingFirst;
+  expect(midDetached).toBe(true);
+  await midReattached.process("mid-close-stop").stop({ graceMs: 0 });
+  expect(midStaleStops).toBe(0);
+
+  // Providers without provider.close (like memory) keep live stream hooks across last close + reconnect.
+  let memoryHandlerAborted = false;
+
+  const mem = memory({
+    handlers: {
+      "hold-signal": async (ctx) => {
+        await new Promise<void>((resolve) => {
+          if (ctx.signal.aborted) {
+            memoryHandlerAborted = true;
+            resolve();
+
+            return;
+          }
+
+          ctx.signal.addEventListener(
+            "abort",
+            () => {
+              memoryHandlerAborted = true;
+              resolve();
+            },
+            { once: true },
+          );
+        });
+
+        return 143;
+      },
+    },
+  });
+
+  const memFirst = await createSandbox(mem);
+  await memFirst.start("hold-signal", { name: "mem-svc" });
+  await memFirst.close();
+
+  await using memReattached = await connectSandbox(mem, memFirst.id);
+  await memReattached.process("mem-svc").stop({ graceMs: 0 });
+  expect(memoryHandlerAborted).toBe(true);
 });
