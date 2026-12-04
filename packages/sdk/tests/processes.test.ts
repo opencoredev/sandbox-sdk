@@ -2874,8 +2874,21 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
     (await ztReattached.files.read("/tmp/.sandbox-sdk/procs/zero-timedout-stop/pid")).trim(),
   ).toBe("999982");
 
-  // Neither a delayed PID-write rejection from launch A nor a delayed processes() read of launch A
-  // may overwrite or delete launch B's fallback PID.
+  // Neither a delayed detached PID-write rejection from launch A, nor a delayed processes() read
+  // of launch A, nor a torn info() read pairing A's exit with B's spec may overwrite or evict
+  // launch B's fallback PID.
+  let releaseStartA!: () => void;
+
+  const startAGate = new Promise<void>((resolve) => {
+    releaseStartA = resolve;
+  });
+
+  let startAHitResolve!: () => void;
+
+  const startAHit = new Promise<void>((resolve) => {
+    startAHitResolve = resolve;
+  });
+
   let releaseDelayedRejectA!: () => void;
 
   const delayedRejectAGate = new Promise<void>((resolve) => {
@@ -2900,6 +2913,18 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
     staleReadHitResolve = resolve;
   });
 
+  let releaseTornSpecRead!: () => void;
+
+  const tornSpecGate = new Promise<void>((resolve) => {
+    releaseTornSpecRead = resolve;
+  });
+
+  let tornSpecHitResolve!: () => void;
+
+  const tornSpecHit = new Promise<void>((resolve) => {
+    tornSpecHitResolve = resolve;
+  });
+
   let releaseStartB!: () => void;
 
   const startBGate = new Promise<void>((resolve) => {
@@ -2913,6 +2938,7 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
   });
 
   let blockStaleSpecRead = false;
+  let blockTornSpecBeforeRead = false;
   let failPidBOnce = true;
   let raceCalls = 0;
 
@@ -2922,6 +2948,12 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
     files: {
       ...baseProvider.files,
       read: async (id: string, path: string) => {
+        if (blockTornSpecBeforeRead && path.endsWith("/fallback-race/spec.json")) {
+          blockTornSpecBeforeRead = false;
+          tornSpecHitResolve();
+          await tornSpecGate;
+        }
+
         const result = await baseProvider.files.read(id, path);
 
         if (blockStaleSpecRead && path.endsWith("/fallback-race/spec.json")) {
@@ -2954,6 +2986,11 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
     startProcess: async () => {
       raceCalls++;
 
+      if (raceCalls === 1) {
+        startAHitResolve();
+        await startAGate;
+      }
+
       if (raceCalls === 2) {
         startBHitResolve();
         await startBGate;
@@ -2969,17 +3006,27 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
     },
   };
 
+  // Detach A BEFORE A reaches writeOwnedPidScript so A genuinely hits the detached rememberKnownPid path.
   const frBoxA = await createSandbox(fallbackRaceProvider);
   const frStartA = frBoxA.start("sleep 60", { name: "fallback-race" });
-  await delayedRejectAHit;
+  await startAHit;
   await frBoxA.close();
+  releaseStartA();
+  await delayedRejectAHit;
 
-  // Start a stale processes() read on A while A has exited on disk, pause it after reading A's spec.
+  // Start two readers while A has exited on disk:
+  // 1) staleProcessesPromise pauses AFTER reading A's spec.
+  // 2) tornProcessesPromise pauses BEFORE reading spec.json (while exitCode already read A's exit=0),
+  //    so once released after B starts it pairs A's exit=0 with B's spec.json.
   const frBoxReader = await connectSandbox(fallbackRaceProvider, frBoxA.id);
   await frBoxReader.files.write("/tmp/.sandbox-sdk/procs/fallback-race/exit", "0");
   blockStaleSpecRead = true;
   const staleProcessesPromise = frBoxReader.processes();
   await staleReadHit;
+
+  blockTornSpecBeforeRead = true;
+  const tornProcessesPromise = frBoxReader.processes();
+  await tornSpecHit;
 
   // Start replacement B, close all handles so B's hook detaches, then fail B's PID write -> B caches 999972.
   const frBoxB = await connectSandbox(fallbackRaceProvider, frBoxA.id);
@@ -2991,12 +3038,14 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
   releaseStartB();
   await frStartBCheck;
 
-  // Now both A's delayed PID write rejection AND the stale processes() read complete!
-  const frStartACheck = expect(frStartA).rejects.toMatchObject({ code: "unavailable" });
+  // Now A's delayed detached PID rejection, the stale processes() read, AND the torn info() read all complete!
+  const frStartACheck = expect(frStartA).rejects.toMatchObject({ code: "outcome_unknown" });
   releaseDelayedRejectA();
   await frStartACheck;
   releaseStaleRead();
   await staleProcessesPromise;
+  releaseTornSpecRead();
+  await tornProcessesPromise;
 
   // Reattach and stop B: must still succeed with B's fallback PID 999972!
   await using frReattached = await connectSandbox(fallbackRaceProvider, frBoxA.id);

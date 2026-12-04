@@ -572,7 +572,26 @@ export function makeProcesses(
       } catch {}
 
       if (exit !== null && recordLaunchId === cached.launchId) {
-        clearKnownPid(name, cached.launchId);
+        if (streams) {
+          clearKnownPid(name, cached.launchId);
+        } else {
+          // Verify exit atomically under the guest record lock so a torn parallel read pairing an
+          // earlier launch's exit file with a replacement's spec.json never evicts the replacement's PID.
+          const confirmed = await exec(
+            stopOwnedScript({
+              dir,
+              launchId: cached.launchId,
+              graceMs: 0,
+              signalPid: false,
+              onlyIfExited: true,
+              keepRedact: true,
+            }),
+          ).catch(() => undefined);
+
+          if (confirmed && !confirmed.timedOut && confirmed.exitCode === 0) {
+            clearKnownPid(name, cached.launchId);
+          }
+        }
       }
     }
 
@@ -979,14 +998,14 @@ export function makeProcesses(
         // Already exited with no native hook: avoid signalling or running a guest shell exec when
         // no redaction files exist, and always verify launchId + generation before mutating state.
         if (!stoppedHook && current.exitCode !== null && !native.get(name)) {
-          clearKnownPid(name, targetLaunchId);
-
           if (!streams) {
             const hasRedact =
               (await files.exists(`${dir}/redact.sed`)) ||
               (await files.exists(`${dir}/redact.txt`));
 
-            if (hasRedact) {
+            const hasKnownPid = getKnownPid(name, targetLaunchId) !== undefined;
+
+            if (hasRedact || hasKnownPid) {
               const cleanRes = await runStopScript(
                 stopOwnedScript({
                   dir,
@@ -998,56 +1017,68 @@ export function makeProcesses(
                 `Process stop outcome unknown for ${name}. Could not clean up exited process records.`,
               );
 
-              if (cleanRes.exitCode === 42) return;
-
-              if (cleanRes.timedOut || cleanRes.exitCode !== 0)
+              if (cleanRes.exitCode === 42) {
+                if (targetLaunchId === undefined || (await readRecordLaunchId()) !== targetLaunchId)
+                  return;
+              } else if (cleanRes.timedOut || cleanRes.exitCode !== 0) {
                 throw new SandboxError(
                   `Process stop outcome unknown for ${name}. Could not clean up exited process records.`,
                   { code: "outcome_unknown" },
                 );
-            } else if (targetLaunchId !== undefined) {
-              if ((await readRecordLaunchId()) !== targetLaunchId) return;
+              } else {
+                clearKnownPid(name, targetLaunchId);
+
+                if (activeGeneration.get(name) === targetGen) {
+                  status = current.status;
+                  ready = false;
+                }
+
+                return;
+              }
             } else {
-              // Legacy exited record (no launchId): verify no replacement with a launchId or
-              // without an exit file has taken over before updating handle state.
-              if (
+              if (targetLaunchId !== undefined) {
+                if ((await readRecordLaunchId()) !== targetLaunchId) return;
+              } else if (
+                // Legacy exited record (no launchId): verify no replacement with a launchId or
+                // without an exit file has taken over before updating handle state.
                 (await readRecordLaunchId()) !== undefined ||
                 !(await files.exists(`${dir}/exit`))
-              )
+              ) {
                 return;
-            }
+              }
 
-            if (activeGeneration.get(name) === targetGen) {
-              status = current.status;
-              ready = false;
+              if (activeGeneration.get(name) === targetGen) {
+                status = current.status;
+                ready = false;
+              }
+
+              return;
             }
+          } else {
+            await withStreamLock(name, async () => {
+              const liveLaunchId = await readRecordLaunchId();
+
+              if (targetLaunchId !== undefined) {
+                if (liveLaunchId !== targetLaunchId) return;
+              } else if (liveLaunchId !== undefined || !(await files.exists(`${dir}/exit`))) {
+                return;
+              }
+
+              await provider.files
+                .remove(id, `${dir}/redact.sed`, { recursive: false })
+                .catch(() => {});
+              await provider.files
+                .remove(id, `${dir}/redact.txt`, { recursive: false })
+                .catch(() => {});
+
+              if (activeGeneration.get(name) === targetGen) {
+                status = current.status;
+                ready = false;
+              }
+            });
 
             return;
           }
-
-          await withStreamLock(name, async () => {
-            const liveLaunchId = await readRecordLaunchId();
-
-            if (targetLaunchId !== undefined) {
-              if (liveLaunchId !== targetLaunchId) return;
-            } else if (liveLaunchId !== undefined || !(await files.exists(`${dir}/exit`))) {
-              return;
-            }
-
-            await provider.files
-              .remove(id, `${dir}/redact.sed`, { recursive: false })
-              .catch(() => {});
-            await provider.files
-              .remove(id, `${dir}/redact.txt`, { recursive: false })
-              .catch(() => {});
-
-            if (activeGeneration.get(name) === targetGen) {
-              status = current.status;
-              ready = false;
-            }
-          });
-
-          return;
         }
 
         // Shell-backed providers without a native hook run atomically under the guest record lock
