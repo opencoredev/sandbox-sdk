@@ -1066,4 +1066,63 @@ describe("files.append, files.copy, files.move, files.chmod", () => {
     ).rejects.toMatchObject({ code: "unsupported" });
     expect(reads).toBeLessThanOrEqual(10_000);
   });
+
+  test("files.search redacts wrapped multiline derived secrets and readBoundedRpc handles short readRange replies safely", async () => {
+    const token = "wrap_secret_token_".repeat(4);
+    const b64 = Buffer.from(token, "utf8").toString("base64");
+    const wrapped = `${b64.slice(0, 64)}\n${b64.slice(64)}`;
+
+    await using box = await createSandbox(memory(), { secrets: { WRAP_TOK: token } });
+    await box.files.write("wrapped.txt", `header\n${wrapped}\nafter-line\n`);
+
+    expect(await box.files.search(b64.slice(0, 16))).toEqual([]);
+    expect(await box.files.search(b64.slice(64, 76))).toEqual([]);
+    expect(await box.files.search("after-line")).toEqual([
+      { path: "/workspace/wrapped.txt", line: 4, text: "after-line" },
+    ]);
+
+    // Capped readRange adapter (at most 3 bytes per call) must move and append a 10-byte file intact.
+    const base = memory();
+
+    const cappedProvider: Provider = {
+      ...base,
+      files: {
+        ...base.files,
+        readRange: async (id, path, range) => {
+          const full = await base.files.read(id, path);
+          const end = Math.min(full.length, range.offset + Math.min(range.length, 3));
+
+          return range.offset >= full.length ? new Uint8Array(0) : full.subarray(range.offset, end);
+        },
+      },
+    };
+
+    await using cappedBox = await createSandbox(cappedProvider);
+    await cappedBox.files.write("ten.txt", "0123456789");
+    await cappedBox.files.move("ten.txt", "moved.txt");
+    expect(await cappedBox.files.read("moved.txt")).toBe("0123456789");
+    await cappedBox.files.append("moved.txt", "!");
+    expect(await cappedBox.files.read("moved.txt")).toBe("0123456789!");
+
+    // Truncated readRange adapter (stops early at 3 of 10 bytes) must reject before mutating or deleting source.
+    const shortProvider: Provider = {
+      ...base,
+      files: {
+        ...base.files,
+        readRange: async (id, path, range) => {
+          if (range.offset > 0) return new Uint8Array(0);
+
+          return (await base.files.read(id, path)).subarray(0, 3);
+        },
+      },
+    };
+
+    await using shortBox = await createSandbox(shortProvider);
+    await shortBox.files.write("keep.txt", "0123456789");
+    await expect(shortBox.files.move("keep.txt", "lost.txt")).rejects.toMatchObject({
+      code: "provider",
+    });
+    expect(await shortBox.files.read("keep.txt")).toBe("0123456789");
+    expect(await shortBox.files.exists("lost.txt")).toBe(false);
+  });
 });

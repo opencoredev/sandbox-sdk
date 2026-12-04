@@ -848,7 +848,7 @@ export async function makeHandle<N>(
         }
 
         files[Symbol.dispose]();
-        processes.dispose(false);
+        processes.dispose(false, last);
         closed = true;
       })().finally(() => {
         closing = undefined;

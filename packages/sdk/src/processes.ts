@@ -269,7 +269,7 @@ export function makeProcesses(
     }
   };
 
-  const dispose = (force: boolean) => {
+  const dispose = (force: boolean, dropNative = false) => {
     handles.clear();
 
     if (!disposed) {
@@ -280,6 +280,7 @@ export function makeProcesses(
     if (force) {
       clearProcessState(provider, id, shared, true);
     } else {
+      if (dropNative && shared.openHandles === 0) native.clear();
       pruneProcessStateIfIdle(provider, id, shared);
     }
   };
@@ -565,8 +566,20 @@ export function makeProcesses(
         invalid("Invalid log cursor or maxBytes");
 
       // A page includes a record-sized lookbehind/lookahead, never the full log.
-      const budget = Math.min(max, 65_536),
-        lookaround = 32_770;
+      // Scale lookaround above the 32,770-byte default only when a large registered secret's
+      // derived form (such as hex/base64 of a >16 KiB secret) requires wider page context.
+      const contextWindow =
+        redactor.secrets.length > 0 ? Math.min(1_048_576, Math.max(256, redactor.maxLength)) : 256;
+
+      const budget = Math.min(max, 65_536);
+
+      const lookaround =
+        contextWindow <= 16_384
+          ? 32_770
+          : Math.min(1_572_864, Math.ceil(contextWindow * 1.5) + 4_096);
+
+      const wireLimit =
+        lookaround === 32_770 ? 262_144 : Math.ceil(((budget + lookaround * 2) * 4) / 3) + 65_536;
 
       let base: number, start: number, size: number, bytes: Uint8Array;
 
@@ -594,7 +607,7 @@ export function makeProcesses(
               wire += chunk.text;
               const separator = wire.indexOf("\0");
 
-              if (separator >= 0 && Buffer.byteLength(wire.slice(separator + 1)) > 262_144)
+              if (separator >= 0 && Buffer.byteLength(wire.slice(separator + 1)) > wireLimit)
                 invalid("Oversized log page");
             }
           },
@@ -646,7 +659,6 @@ export function makeProcesses(
       );
 
       const offset = base + start + decoded.offset;
-      const contextWindow = Math.min(16_384, Math.max(256, redactor.maxLength));
 
       // Decode bounded lookbehind (including any partial record ending at relOffset) and lookahead
       // from the already-fetched buffer so secrets spanning page or line boundaries are still scrubbed.
@@ -1017,7 +1029,11 @@ export function makeProcesses(
         let cursor = position.offset;
         const pending = position.pending;
         const recent = { stdout: "", stderr: "" };
-        const contextWindow = Math.min(16_384, Math.max(256, redactor.maxLength));
+
+        const contextWindow =
+          redactor.secrets.length > 0
+            ? Math.min(1_048_576, Math.max(256, redactor.maxLength))
+            : 256;
 
         const remember = (stream: "stdout" | "stderr", raw: string) => {
           const next = recent[stream] + raw;

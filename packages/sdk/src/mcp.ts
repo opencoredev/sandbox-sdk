@@ -1701,6 +1701,9 @@ export async function serveMcpStdio(
         pullingUnderBackpressure = false;
       }
     }
+  } catch (error) {
+    stopController.abort();
+    throw error;
   } finally {
     if (!signal?.aborted) {
       flushInputEof();

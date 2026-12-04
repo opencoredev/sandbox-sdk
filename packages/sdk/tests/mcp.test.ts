@@ -3455,5 +3455,72 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
       id: "admitted",
       result: {},
     });
+
+    // When the stdio input iterator rejects, serveMcpStdio aborts active work and drops queued calls.
+    await using errBox = await createSandbox(memory());
+    const errServer = createSandboxMcpServer(errBox);
+    let activeAborted = false;
+
+    const guardedServer = {
+      async handle(msg: Parameters<typeof errServer.handle>[0], ctx?: { signal?: AbortSignal }) {
+        if (isJsonObject(msg) && msg.id === "stuck") {
+          await new Promise<void>((resolve) => {
+            if (ctx?.signal?.aborted) {
+              activeAborted = true;
+              resolve();
+
+              return;
+            }
+
+            ctx?.signal?.addEventListener(
+              "abort",
+              () => {
+                activeAborted = true;
+                resolve();
+              },
+              { once: true },
+            );
+          });
+
+          return undefined;
+        }
+
+        return errServer.handle(msg, ctx);
+      },
+    };
+
+    async function* failingInput() {
+      yield `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: "init-err",
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-06-18",
+          capabilities: {},
+          clientInfo: { name: "err", version: "1.0.0" },
+        },
+      })}\n`;
+      yield `${JSON.stringify({ jsonrpc: "2.0", id: "stuck", method: "ping" })}\n`;
+      yield `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: "queued-write",
+        method: "tools/call",
+        params: { name: "write_file", arguments: { path: "should-not-exist.txt", content: "bad" } },
+      })}\n`;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      throw new Error("stdin broken");
+    }
+
+    await expect(
+      serveMcpStdio(guardedServer, {
+        input: failingInput(),
+        maxInFlight: 1,
+        maxQueued: 8,
+        write: () => {},
+      }),
+    ).rejects.toThrow("stdin broken");
+
+    expect(activeAborted).toBe(true);
+    expect(await errBox.files.exists("should-not-exist.txt")).toBe(false);
   });
 });

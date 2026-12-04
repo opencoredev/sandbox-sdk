@@ -1104,7 +1104,7 @@ export function makeFiles(
 
   const maxRpcBufferBytes = 64 * 1024 * 1024;
 
-  /** Read and validate an entire source directory tree into memory (bounded to 64 MiB) before mutating any destination. */
+  /** Read a file in bounded range chunks up to `limit` bytes, failing on oversize or truncated reads. */
   async function readBoundedRpc(
     path: string,
     label: string,
@@ -1128,16 +1128,33 @@ export function makeFiles(
       );
     }
 
-    const bytes = await readRange(id, path, { offset: 0, length: limit + 1 });
+    const chunks: Uint8Array[] = [];
+    let offset = 0;
 
-    if (bytes.length > limit) {
+    while (offset <= limit) {
+      const chunk = await readRange(id, path, { offset, length: limit + 1 - offset });
+
+      if (chunk.length === 0) break;
+
+      if (offset + chunk.length > limit) {
+        throw new SandboxError(
+          `${opLabel} exceeds the 64 MiB RPC fallback limit at ${label}. Use a provider with shell file operations or split the transfer.`,
+          { code: "unsupported" },
+        );
+      }
+
+      chunks.push(chunk);
+      offset += chunk.length;
+    }
+
+    if (knownSize !== undefined && offset < knownSize) {
       throw new SandboxError(
-        `${opLabel} exceeds the 64 MiB RPC fallback limit at ${label}. Use a provider with shell file operations or split the transfer.`,
-        { code: "unsupported" },
+        `${opLabel} read was truncated at ${label} (received ${offset} of ${knownSize} bytes).`,
+        { code: "provider" },
       );
     }
 
-    return bytes;
+    return chunks.length === 1 ? (chunks[0] ?? new Uint8Array(0)) : Buffer.concat(chunks, offset);
   }
 
   /**
@@ -1722,28 +1739,11 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
               );
             }
 
-            const readRange = fs.readRange;
-
-            if (existing && !readRange) {
-              throw new SandboxError(
-                `Appending to an existing file on an RPC-only provider requires bounded range reads (files.readRange) to enforce the 64 MiB limit at ${path}.`,
-                { code: "unsupported" },
-              );
-            }
-
             const maxExisting = maxRpcBufferBytes - bytes.length;
 
-            const before =
-              existing && readRange
-                ? await readRange(id, dest, { offset: 0, length: maxExisting + 1 })
-                : new Uint8Array(0);
-
-            if (before.length + bytes.length > maxRpcBufferBytes) {
-              throw new SandboxError(
-                `File append exceeds the 64 MiB RPC fallback limit at ${path}. Use a provider with shell append or rotate the file.`,
-                { code: "unsupported" },
-              );
-            }
+            const before = existing
+              ? await readBoundedRpc(dest, path, "File append", existing.size, maxExisting)
+              : new Uint8Array(0);
 
             const combined = new Uint8Array(before.length + bytes.length);
             combined.set(before, 0);
@@ -2261,10 +2261,36 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
           if (!Number.isSafeInteger(max) || max < 1) invalid("maxMatches must be positive");
 
           const root = pathOf(options.path);
+          const hasMultilineSecret = redactor.secrets.some((secret) => secret.includes("\n"));
+
+          const redactFileLines = (content: string): string[] => {
+            if (redactor.secrets.length === 0) return content.split("\n");
+            const { segments } = redactor.redactSegments(content);
+            const out: string[] = [""];
+
+            for (const seg of segments) {
+              if (seg.redacted) {
+                const span = content.slice(seg.start, seg.end);
+                const newlineCount = span.split("\n").length - 1;
+                out[out.length - 1] = `${out[out.length - 1] ?? ""}[REDACTED]`;
+
+                for (let i = 0; i < newlineCount; i++) out.push("[REDACTED]");
+              } else {
+                const parts = seg.text.split("\n");
+                out[out.length - 1] = `${out[out.length - 1] ?? ""}${parts[0] ?? ""}`;
+
+                for (let i = 1; i < parts.length; i++) out.push(parts[i] ?? "");
+              }
+            }
+
+            return out;
+          };
 
           // An empty query also matches the empty tail after a final newline, and no line holds a newline: keep the RPC walk for both.
           // The guest walks in the adapter's list order, so maxMatches stops at the same files; without one, keep the RPC walk.
+          // When multiline or wrapped derived secrets are registered, redact with full file context on the host before matching.
           if (
+            !hasMultilineSecret &&
             fs.listOrder &&
             query &&
             !query.includes("\n") &&
@@ -2287,12 +2313,15 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
             );
 
             if (exitCode === 0) {
+              let valid = true;
+
               for (const line of stdout.split("\n")) {
                 if (!line) continue;
                 const row: unknown = JSON.parse(line);
 
                 if (!isSearchRow(row)) {
                   result.length = 0;
+                  valid = false;
                   break;
                 }
 
@@ -2302,24 +2331,29 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
 
                 if (!text.includes(query)) {
                   result.length = 0;
+                  valid = false;
                   break;
                 }
 
-                result.push({ path: row[0], line: row[1], text: redactor.text(text) });
+                const scrubbed = redactor.text(text);
+
+                if (scrubbed.includes(query)) {
+                  result.push({ path: row[0], line: row[1], text: scrubbed });
+                }
               }
 
-              if (result.length || !stdout) return result;
+              if (valid) return result;
             }
           }
 
           for (const entry of await list(options.path, { recursive: true, glob: options.glob }))
             if (entry.type === "file") {
-              // Strip a leading UTF-8 BOM from line 1 so matching behaves consistently on BOM files.
-              const lines = (await read(entry.path)).replace(/^\uFEFF/, "").split("\n");
+              // Strip a leading UTF-8 BOM from line 1 and redact with surrounding lines before selecting matches.
+              const lines = redactFileLines((await read(entry.path)).replace(/^\uFEFF/, ""));
 
               for (const [index, text] of lines.entries())
                 if (text.includes(query)) {
-                  result.push({ path: entry.path, line: index + 1, text: redactor.text(text) });
+                  result.push({ path: entry.path, line: index + 1, text });
 
                   if (result.length >= max) return result;
                 }

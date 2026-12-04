@@ -1683,3 +1683,51 @@ test("lines() resume cursor redacts pending secrets when reattaching with newly 
     true,
   );
 });
+
+test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last close drops detached native hooks", async () => {
+  const secret = "S0123456789abcdef".repeat(1200).slice(0, 20_480);
+  const hex = Buffer.from(secret, "utf8").toString("hex");
+  const baseProvider = await shellProvider();
+
+  await using box = await createSandbox(baseProvider, { secrets: { BIG_SECRET: secret } });
+
+  const proc = await box.start(
+    `node -e "process.stdout.write(Buffer.from(process.env.BIG_SECRET || '').toString('hex'))"`,
+    { name: "hex-big" },
+  );
+
+  await proc.wait();
+  const page = await proc.logs({ maxBytes: 1024 });
+  expect(page.text).not.toContain(hex.slice(0, 64));
+  expect(page.text).toContain("[REDACTED]");
+
+  // Closing the last handle on a provider whose close() detaches native monitors must drop
+  // the detached hook so a reattached handle's stop() does not hang on the dead hook.
+  let detached = false;
+  let staleStops = 0;
+
+  const daytonaLike = {
+    ...baseProvider,
+    close: async () => {
+      detached = true;
+    },
+    startProcess: async () => ({
+      pid: 999_999,
+      wait: () => new Promise<{ exitCode: number | null; signal: string | null }>(() => {}),
+      stop: async () => {
+        staleStops++;
+
+        if (detached) await new Promise(() => {});
+      },
+    }),
+  };
+
+  const first = await createSandbox(daytonaLike);
+  await first.start("sleep 60", { name: "reattach-stop" });
+  await first.close();
+  expect(detached).toBe(true);
+
+  await using reattached = await connectSandbox(daytonaLike, first.id);
+  await reattached.process("reattach-stop").stop({ graceMs: 0 });
+  expect(staleStops).toBe(0);
+});
