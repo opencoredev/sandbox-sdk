@@ -896,13 +896,34 @@ export async function serveMcpStdio(
 
       if (activeEntries.length === 0) return;
 
-      const available =
-        activeBytes > 0 && activeBytes + lineBytes > maxActiveBytes
-          ? 0
-          : Math.max(0, maxInFlight + maxQueued - inFlight.size - queue.length);
+      const slotBudget = Math.max(0, maxInFlight + maxQueued - inFlight.size - queue.length);
 
-      const admittedEntries = activeEntries.slice(0, available);
-      const overflowEntries = activeEntries.slice(available);
+      const entryBytes = activeEntries.map((entry) =>
+        Buffer.byteLength(JSON.stringify(entry), "utf8"),
+      );
+
+      const admittedEntries: JsonValue[] = [];
+      const admittedSizes: number[] = [];
+      const overflowEntries: JsonValue[] = [];
+      let projectedBytes = activeBytes;
+
+      for (let index = 0; index < activeEntries.length; index++) {
+        const entry = activeEntries[index];
+        const size = entryBytes[index] ?? 0;
+
+        if (!entry) continue;
+
+        if (
+          admittedEntries.length < slotBudget &&
+          (projectedBytes === 0 || projectedBytes + size <= maxActiveBytes)
+        ) {
+          admittedEntries.push(entry);
+          admittedSizes.push(size);
+          projectedBytes += size;
+        } else {
+          overflowEntries.push(entry);
+        }
+      }
 
       if (admittedEntries.length === 0) {
         const busyErrors = overflowEntries.map((entry) =>
@@ -919,9 +940,7 @@ export async function serveMcpStdio(
       }
 
       const admitted = admittedEntries.map((entry) => track(entry, true));
-      activeBytes += lineBytes;
-      const baseBytes = Math.floor(lineBytes / admitted.length);
-      const remBytes = lineBytes - baseBytes * admitted.length;
+      activeBytes = projectedBytes;
 
       const overflowIds = overflowEntries.map((entry) =>
         isJsonObject(entry) && isRequestId(entry.id) ? entry.id : null,
@@ -937,7 +956,7 @@ export async function serveMcpStdio(
 
         queue.push({
           item,
-          bytes: index === 0 ? baseBytes + remBytes : baseBytes,
+          bytes: admittedSizes[index] ?? 0,
           async settle(response) {
             collected[index] = response && !Array.isArray(response) ? response : undefined;
             remaining--;

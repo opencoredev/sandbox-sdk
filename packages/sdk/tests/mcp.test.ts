@@ -3525,4 +3525,98 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
     expect(activeAborted).toBe(true);
     expect(await errBox.files.exists("should-not-exist.txt")).toBe(false);
   });
+
+  test("serveMcpStdio charges uneven batch members by their own retained bytes", async () => {
+    await using box = await createSandbox(memory());
+    let releaseLarge!: () => void;
+    let largeStarted!: () => void;
+
+    const largeGate = new Promise<void>((resolve) => {
+      releaseLarge = resolve;
+    });
+
+    const largeEntered = new Promise<void>((resolve) => {
+      largeStarted = resolve;
+    });
+
+    const baseServer = createSandboxMcpServer(box);
+
+    const server: SandboxMcpServer = {
+      ...baseServer,
+      async handle(message, context) {
+        if (isJsonObject(message) && isString(message.id)) {
+          if (message.id === "big") {
+            largeStarted();
+            await largeGate;
+          } else if (message.id.startsWith("m")) {
+            await largeGate;
+          }
+        }
+
+        return baseServer.handle(message, context);
+      },
+    };
+
+    // With default 1 MiB maxMessageBytes and 32 slots (maxInFlight=2, maxQueued=30), the 16 MiB
+    // byte cap kicks in well before the 32-slot cap. Batch has 1 x ~900 KiB "big" member + 9 tiny
+    // members. Once the 9 tiny members finish, "big" must retain ~900 KiB (not ~90 KiB equal share),
+    // so the 17th ~950 KiB follow-up (900 + 17*950 = 17,050 KiB > 16,384 KiB) gets -32000 Server busy.
+    const bigPayload = "x".repeat(900 * 1024);
+    const medPayload = "y".repeat(950 * 1024);
+    const outputs: string[] = [];
+
+    const batch = [
+      { jsonrpc: "2.0", id: "big", method: "ping", params: { pad: bigPayload } },
+      ...Array.from({ length: 9 }, (_, i) => ({
+        jsonrpc: "2.0",
+        id: `tiny-${i}`,
+        method: "ping",
+      })),
+    ];
+
+    async function* input() {
+      yield `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: "init",
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-03-26",
+          capabilities: {},
+          clientInfo: { name: "byte-cap", version: "1.0.0" },
+        },
+      })}\n`;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      yield `${JSON.stringify(batch)}\n`;
+      await largeEntered;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      for (let i = 1; i <= 17; i++) {
+        yield `${JSON.stringify({ jsonrpc: "2.0", id: `m${i}`, method: "ping", params: { pad: medPayload } })}\n`;
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      releaseLarge();
+    }
+
+    await serveMcpStdio(server, {
+      input: input(),
+      maxInFlight: 2,
+      maxQueued: 30,
+      write: (line) => {
+        outputs.push(line);
+      },
+    });
+
+    const parsed = outputs.flatMap((line) => {
+      const value = JSON.parse(line.trim());
+
+      return Array.isArray(value) ? expectObjectArray(value) : [expectObject(value)];
+    });
+
+    const busyIds = parsed.flatMap((entry) =>
+      isJsonObject(entry.error) && entry.error.code === -32000 ? [entry.id] : [],
+    );
+
+    expect(busyIds).toContain("m17");
+  });
 });

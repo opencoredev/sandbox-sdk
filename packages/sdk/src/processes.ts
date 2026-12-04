@@ -553,16 +553,34 @@ export function makeProcesses(
       }
     };
 
-    const [record, rawExit, pid] = streams
+    const [record, rawExit, pid, inFlightBefore] = streams
       ? await (async () => {
           // Read spec.json before exit in stream mode so a replacement cannot be paired with its
           // predecessor's exit file.
           const specText = await files.read(`${dir}/spec.json`);
-          const [exitVal, pidVal] = await Promise.all([exitCode(dir), readPid()]);
+          let specLaunchId: string | undefined;
 
-          return [specText, exitVal, pidVal] as const;
+          try {
+            const parsed = JSON.parse(specText);
+
+            if (isObject(parsed) && "launchId" in parsed && isString(parsed.launchId))
+              specLaunchId = parsed.launchId;
+          } catch {}
+
+          const wasInFlight =
+            specLaunchId !== undefined && inFlightLaunches.get(name)?.launchId === specLaunchId;
+
+          const [exitVal, pidVal] = await Promise.all([
+            wasInFlight ? Promise.resolve(null) : exitCode(dir),
+            readPid(),
+          ]);
+
+          return [specText, exitVal, pidVal, wasInFlight] as const;
         })()
-      : await Promise.all([files.read(`${dir}/spec.json`), exitCode(dir), readPid()]);
+      : ([
+          ...(await Promise.all([files.read(`${dir}/spec.json`), exitCode(dir), readPid()])),
+          false,
+        ] as const);
 
     const spec = parseProcessRecord(record);
     let recordLaunchId: string | undefined;
@@ -578,8 +596,8 @@ export function makeProcesses(
     // so any exit file present belongs to its predecessor rather than this launch.
     const exit =
       streams &&
-      recordLaunchId !== undefined &&
-      inFlightLaunches.get(name)?.launchId === recordLaunchId
+      (inFlightBefore ||
+        (recordLaunchId !== undefined && inFlightLaunches.get(name)?.launchId === recordLaunchId))
         ? null
         : rawExit;
 
@@ -725,8 +743,10 @@ export function makeProcesses(
     let statusEpoch = 0;
     let obsSeq = 0;
     let appliedObsSeq = 0;
+    let completedClock = 0;
     let observedLaunchId: string | undefined;
     let terminalLaunchId: string | undefined;
+    let terminalClock = 0;
     let url: string | undefined;
     let ready = false;
 
@@ -734,32 +754,52 @@ export function makeProcesses(
       status = value;
       statusEpoch++;
       appliedObsSeq = ++obsSeq;
+      completedClock++;
       observedLaunchId = undefined;
       terminalLaunchId = undefined;
+      terminalClock = 0;
     };
 
+    const beginObservation = () => ({
+      seenGen: activeGeneration.get(name),
+      seenEpoch: statusEpoch,
+      myObsSeq: ++obsSeq,
+      startClock: completedClock,
+    });
+
     const observeStatus = (
-      seenGen: number | undefined,
-      seenEpoch: number,
-      myObsSeq: number,
+      obs: {
+        seenGen: number | undefined;
+        seenEpoch: number;
+        myObsSeq: number;
+        startClock: number;
+      },
       value: ProcessInfo["status"],
       launchKey: string,
     ) => {
-      if (statusEpoch !== seenEpoch || activeGeneration.get(name) !== seenGen) return;
+      if (statusEpoch !== obs.seenEpoch || activeGeneration.get(name) !== obs.seenGen) return;
 
       const isTerminal = value === "exited" || value === "failed";
 
-      if (!isTerminal && terminalLaunchId === launchKey) return;
+      if (!isTerminal && terminalLaunchId === launchKey && obs.startClock < terminalClock) return;
 
       const upgradesSameLaunch = isTerminal && observedLaunchId === launchKey;
 
-      if (myObsSeq <= appliedObsSeq && !upgradesSameLaunch) return;
+      if (obs.myObsSeq <= appliedObsSeq && !upgradesSameLaunch) return;
 
       status = value;
 
-      if (myObsSeq > appliedObsSeq) appliedObsSeq = myObsSeq;
+      if (obs.myObsSeq > appliedObsSeq) appliedObsSeq = obs.myObsSeq;
+      completedClock++;
       observedLaunchId = launchKey;
-      terminalLaunchId = isTerminal ? launchKey : undefined;
+
+      if (isTerminal) {
+        terminalLaunchId = launchKey;
+        terminalClock = completedClock;
+      } else {
+        terminalLaunchId = undefined;
+        terminalClock = 0;
+      }
     };
 
     async function readEvents(options: { after?: string; maxBytes?: number } = {}) {
@@ -793,14 +833,12 @@ export function makeProcesses(
         lookaround === 32_770 ? 262_144 : Math.ceil(((budget + lookaround * 2) * 4) / 3) + 65_536;
 
       let base: number, start: number, size: number, bytes: Uint8Array;
-      const seenGen = activeGeneration.get(name);
-      const seenEpoch = statusEpoch;
-      const myObsSeq = ++obsSeq;
+      const obs = beginObservation();
 
       if (streams) {
         const snapshot = await readInfo(name);
 
-        observeStatus(seenGen, seenEpoch, myObsSeq, snapshot.info.status, snapshot.launchId);
+        observeStatus(obs, snapshot.info.status, snapshot.launchId);
         base = Number(await files.read(`${dir}/base`));
         size = (await files.stat(`${dir}/out.log`)).size;
         start = Math.max(0, (requested ?? base) - base - lookaround);
@@ -863,9 +901,7 @@ export function makeProcesses(
           invalid("Invalid remote process status");
 
         observeStatus(
-          seenGen,
-          seenEpoch,
-          myObsSeq,
+          obs,
           code === "running" ? "running" : Number(code) === 0 ? "exited" : "failed",
           observedLaunchKey,
         );
@@ -1543,15 +1579,13 @@ export function makeProcesses(
                   if (await files.exists(`${dir}/exit`)) {
                     if (settled) return null;
 
-                    const seenGen = activeGeneration.get(name);
-                    const seenEpoch = statusEpoch;
-                    const myObsSeq = ++obsSeq;
+                    const obs = beginObservation();
                     const snapshot = await readInfo(name);
                     const current = snapshot.info;
 
                     if (settled) return null;
 
-                    observeStatus(seenGen, seenEpoch, myObsSeq, current.status, snapshot.launchId);
+                    observeStatus(obs, current.status, snapshot.launchId);
 
                     if (current.exitCode !== null) {
                       return {

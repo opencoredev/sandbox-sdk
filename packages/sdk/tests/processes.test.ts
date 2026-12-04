@@ -4032,6 +4032,7 @@ test("stream exit during ownership read, shell JSON validation, out-of-order log
   // outcome_unknown (never ready or aborted), while whitespace-formatted valid JSON succeeds.
   const jsonBase = await shellProvider();
   let jsonMode: "truncate-own" | "truncate-other" | "whitespace" = "truncate-own";
+  let savedSpecBytes: Uint8Array | undefined;
 
   const jsonProvider: Provider = {
     ...jsonBase,
@@ -4045,6 +4046,7 @@ test("stream exit during ownership read, shell JSON validation, out-of-order log
           "/tmp/.sandbox-sdk/procs/json-check/spec.json",
         );
 
+        savedSpecBytes = raw;
         const parsed = JSON.parse(new TextDecoder().decode(raw));
 
         if (jsonMode === "truncate-own") {
@@ -4060,10 +4062,16 @@ test("stream exit during ownership read, shell JSON validation, out-of-order log
             new TextEncoder().encode(`{"launchId":"other-launch"`),
           );
         } else {
+          // Include a newline after the colon to verify multi-line JSON formatting works for stop().
+          const multiline = JSON.stringify(parsed, null, 2).replace(
+            '"launchId": ',
+            '"launchId":\n  ',
+          );
+
           await jsonBase.files.write(
             sandboxId,
             "/tmp/.sandbox-sdk/procs/json-check/spec.json",
-            new TextEncoder().encode(JSON.stringify(parsed, null, 2)),
+            new TextEncoder().encode(multiline),
           );
         }
       }
@@ -4076,17 +4084,23 @@ test("stream exit during ownership read, shell JSON validation, out-of-order log
 
   for (const mode of ["truncate-own", "truncate-other"] as const) {
     jsonMode = mode;
+    savedSpecBytes = undefined;
 
-    await expect(
-      jsonBox.start("printf 'ready\\n'; sleep 60", {
-        name: "json-check",
-        ready: { log: /ready/ },
-        readyTimeoutMs: 5_000,
-      }),
-    ).rejects.toMatchObject({ code: "outcome_unknown" });
+    try {
+      await expect(
+        jsonBox.start("printf 'ready\\n'; sleep 60", {
+          name: "json-check",
+          ready: { log: /ready/ },
+          readyTimeoutMs: 5_000,
+        }),
+      ).rejects.toMatchObject({ code: "outcome_unknown" });
+    } finally {
+      if (savedSpecBytes) {
+        await jsonBox.files.write("/tmp/.sandbox-sdk/procs/json-check/spec.json", savedSpecBytes);
+      }
 
-    // Restore a valid spec.json so stop() can clean up before the next mode.
-    await jsonBox.files.write("/tmp/.sandbox-sdk/procs/json-check/exit", "0");
+      await jsonBox.process("json-check").stop({ graceMs: 0 });
+    }
   }
 
   jsonMode = "whitespace";
@@ -4352,13 +4366,17 @@ test("stream exit during ownership read, shell JSON validation, out-of-order log
   await failStopCheck;
   releaseFailStat();
 
-  // 6. Stream mode: concurrent logs() during a same-name replacement must not pair replacement
-  // B's spec.json with predecessor A's exit file and permanently reject running status for B.
+  // 6. Stream mode: a torn concurrent logs() (on a separate attached handle or same client)
+  // whose predecessor exit reply arrives AFTER replacement B has finished starting must not leave
+  // the handle stuck at "failed" on subsequent fresh logs() calls.
   const tearBase = memory();
   let tearLaunches = 0;
   let releaseExitRemove!: () => void;
   let exitRemoveHit!: () => void;
   let pauseExitRemove = false;
+  let releaseDelayedExitRead!: () => void;
+  let delayedExitReadHit!: () => void;
+  let pauseDelayedExitRead = false;
 
   const exitRemoveGate = new Promise<void>((resolve) => {
     releaseExitRemove = resolve;
@@ -4368,11 +4386,30 @@ test("stream exit during ownership read, shell JSON validation, out-of-order log
     exitRemoveHit = resolve;
   });
 
+  const delayedExitReadGate = new Promise<void>((resolve) => {
+    releaseDelayedExitRead = resolve;
+  });
+
+  const delayedExitReadPaused = new Promise<void>((resolve) => {
+    delayedExitReadHit = resolve;
+  });
+
   const tearProvider: Provider = {
     ...tearBase,
     processMode: "stream",
     files: {
       ...tearBase.files,
+      read: async (sandboxId, path) => {
+        const result = await tearBase.files.read(sandboxId, path);
+
+        if (pauseDelayedExitRead && path === "/tmp/.sandbox-sdk/procs/stream-tear/exit") {
+          pauseDelayedExitRead = false;
+          delayedExitReadHit();
+          await delayedExitReadGate;
+        }
+
+        return result;
+      },
       remove: async (sandboxId, path, options) => {
         if (pauseExitRemove && path === "/tmp/.sandbox-sdk/procs/stream-tear/exit") {
           pauseExitRemove = false;
@@ -4394,7 +4431,14 @@ test("stream exit during ownership read, shell JSON validation, out-of-order log
     },
   };
 
+  // Separate provider instance sharing the same underlying store simulates a cross-client
+  // connected handle whose logs() reads replacement B's spec.json and predecessor A's exit.
+  const tearWatcherProvider: Provider = {
+    ...tearProvider,
+  };
+
   await using tearBox = await createSandbox(tearProvider);
+  await using tearWatcher = await connectSandbox(tearWatcherProvider, tearBox.id);
   const tearA = await tearBox.start("sleep 60", { name: "stream-tear" });
   await tearA.stop({ graceMs: 0 });
 
@@ -4402,13 +4446,25 @@ test("stream exit during ownership read, shell JSON validation, out-of-order log
   const tearBStart = tearBox.start("sleep 60", { name: "stream-tear" });
   await exitRemovePaused;
 
-  // Concurrent logs() while B has written spec.json but not yet removed A's exit file.
-  const midLogs = tearBox.process("stream-tear").logs();
+  // Watcher reads B's spec.json and predecessor A's exit=143, delaying the exit reply until
+  // AFTER B has completely finished starting and left inFlightLaunches.
+  pauseDelayedExitRead = true;
+  const watcherProc = tearWatcher.process("stream-tear");
+  const tornWatcherLogs = watcherProc.logs();
+  await delayedExitReadPaused;
+
+  // Same-client concurrent logs() while B is still in inFlightLaunches must also stay running.
+  const sameClientLogs = tearBox.process("stream-tear").logs();
+
   releaseExitRemove();
   const tearB = await tearBStart;
-  await midLogs;
+  await sameClientLogs;
+  expect(tearB.status).toBe("running");
 
-  expect(tearB.status).toBe("running");
-  await tearB.logs();
-  expect(tearB.status).toBe("running");
+  releaseDelayedExitRead();
+  await tornWatcherLogs;
+
+  // A fresh logs() call on the watcher handle must recover to "running" (never stuck at "failed").
+  await watcherProc.logs();
+  expect(watcherProc.status).toBe("running");
 }, 30_000);

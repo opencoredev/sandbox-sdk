@@ -106,12 +106,14 @@ export function stopOwnedScript(input: {
 
   if (input.launchId !== undefined) {
     lines.push(
-      `grep -Eq ${launchIdPattern(input.launchId)} ${file.spec}; r=$?; [ "$r" -eq 0 ] || { [ "$r" -eq 1 ] && exit 42 || exit 1; }`,
+      `[ -r ${file.spec} ] || exit 1`,
+      `tr '\\n\\r\\t' '   ' < ${file.spec} | grep -Eq ${launchIdPattern(input.launchId)}; r=$?; [ "$r" -eq 0 ] || { [ "$r" -eq 1 ] && exit 42 || exit 1; }`,
     );
   } else {
     // Legacy record without launchId: refuse to touch any replacement record that carries one.
     lines.push(
-      `grep -Eq ${quote('(^|[^\\\\])"launchId"[[:space:]]*:')} ${file.spec}; r=$?; [ "$r" -eq 1 ] || { [ "$r" -eq 0 ] && exit 42 || exit 1; }`,
+      `[ -r ${file.spec} ] || exit 1`,
+      `tr '\\n\\r\\t' '   ' < ${file.spec} | grep -Eq ${quote('(^|[^\\\\])"launchId"[[:space:]]*:')}; r=$?; [ "$r" -eq 1 ] || { [ "$r" -eq 0 ] && exit 42 || exit 1; }`,
     );
   }
 
@@ -157,7 +159,8 @@ export function writeOwnedPidScript(input: { dir: string; launchId: string; pid:
     ...lockLines(file.lock),
     `trap ${quote(unlockCommand(file.lock))} EXIT`,
     `[ -f ${file.spec} ] || exit 42`,
-    `grep -Eq ${launchIdPattern(input.launchId)} ${file.spec}; r=$?; [ "$r" -eq 0 ] || { [ "$r" -eq 1 ] && exit 42 || exit 1; }`,
+    `[ -r ${file.spec} ] || exit 1`,
+    `tr '\\n\\r\\t' '   ' < ${file.spec} | grep -Eq ${launchIdPattern(input.launchId)}; r=$?; [ "$r" -eq 0 ] || { [ "$r" -eq 1 ] && exit 42 || exit 1; }`,
     `[ -f ${file.exit} ] && exit 0`,
     `printf '%s' ${quote(String(input.pid))} > ${file.pid} || exit 1`,
   ].join("; ");
