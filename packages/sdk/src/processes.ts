@@ -734,9 +734,12 @@ export function makeProcesses(
         lookaround === 32_770 ? 262_144 : Math.ceil(((budget + lookaround * 2) * 4) / 3) + 65_536;
 
       let base: number, start: number, size: number, bytes: Uint8Array;
+      const seenGen = activeGeneration.get(name);
 
       if (streams) {
-        status = (await info(name)).status;
+        const currentStatus = (await info(name)).status;
+
+        if (activeGeneration.get(name) === seenGen) status = currentStatus;
         base = Number(await files.read(`${dir}/base`));
         size = (await files.stat(`${dir}/out.log`)).size;
         start = Math.max(0, (requested ?? base) - base - lookaround);
@@ -789,7 +792,9 @@ export function makeProcesses(
 
         if (code !== "running" && (code === undefined || !Number.isInteger(Number(code))))
           invalid("Invalid remote process status");
-        status = code === "running" ? "running" : Number(code) === 0 ? "exited" : "failed";
+
+        if (activeGeneration.get(name) === seenGen)
+          status = code === "running" ? "running" : Number(code) === 0 ? "exited" : "failed";
 
         if (
           newline < 0 ||
@@ -1477,10 +1482,12 @@ export function makeProcesses(
 
                 if (settled) return null;
 
+                const seenGen = activeGeneration.get(name);
                 const current = await info(name);
 
                 if (settled) return null;
-                status = current.status;
+
+                if (activeGeneration.get(name) === seenGen) status = current.status;
 
                 return {
                   exitCode: current.exitCode,
@@ -2791,8 +2798,9 @@ export function makeProcesses(
                   const recOutcome = await raceStartAbort(exitRecorded);
 
                   if (recOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
-                  assertOwned();
                 }
+
+                await assertReadyOwned();
 
                 // Drain any log bytes flushed by exitRecorded after the earlier page read.
                 let finalPage: { text: string; nextCursor: string; truncated: boolean };
@@ -2817,7 +2825,7 @@ export function makeProcesses(
                 const infoOutcome = await raceStartAbort(info(options.name));
 
                 if (infoOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
-                assertOwned();
+                await assertReadyOwned();
                 controller?.state(infoOutcome.status);
                 throw new SandboxError(
                   `Process exited before readiness. Exit ${infoOutcome.exitCode}. Check the last logs: ${lastLines()}`,
@@ -2906,7 +2914,7 @@ export function makeProcesses(
             } while (exited || Date.now() <= end);
 
             if (startSignal?.aborted) return await abortOwned();
-            assertOwned();
+            await assertReadyOwned();
 
             throw new SandboxError(
               `Process is still running but readiness timed out. No readiness signal arrived. Inspect logs: ${lastLines()}`,

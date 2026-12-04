@@ -3318,34 +3318,51 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
 }, 30_000);
 
 test("readiness polling aborts when a replacement starts after polling has begun", async () => {
-  // 1. Same-provider replacement while A is paused inside readiness log polling.
+  // 1. Same-provider replacement while A's stale log reply (carrying A's failed exit status)
+  // is delayed in flight: A must abort without overwriting B's running handle status.
   const base = await shellProvider();
-  let releaseLogRead!: () => void;
-  let logReadHit!: () => void;
+  let releaseLogReply!: () => void;
+  let logReplyHit!: () => void;
+  let logDelayArmed = false;
   let pausedOnce = false;
 
-  const logReadGate = new Promise<void>((resolve) => {
-    releaseLogRead = resolve;
+  const logReplyGate = new Promise<void>((resolve) => {
+    releaseLogReply = resolve;
   });
 
-  const logReadPaused = new Promise<void>((resolve) => {
-    logReadHit = resolve;
+  const logReplyPaused = new Promise<void>((resolve) => {
+    logReplyHit = resolve;
   });
 
   const raceProvider: Provider = {
     ...base,
     exec: async (sandboxId, input) => {
-      if (
-        !pausedOnce &&
+      const isLogRead =
         input.command.includes("/tmp/.sandbox-sdk/procs/mid-ready") &&
-        input.command.includes("printf '\\000'")
-      ) {
+        input.command.includes("printf '\\000'");
+
+      let captured = "";
+
+      const result = await base.exec(
+        sandboxId,
+        isLogRead
+          ? {
+              ...input,
+              onChunk(chunk) {
+                if (chunk.stream === "stdout") captured += chunk.text;
+                input.onChunk(chunk);
+              },
+            }
+          : input,
+      );
+
+      if (logDelayArmed && !pausedOnce && isLogRead && captured.includes(" 143\n")) {
         pausedOnce = true;
-        logReadHit();
-        await logReadGate;
+        logReplyHit();
+        await logReplyGate;
       }
 
-      return base.exec(sandboxId, input);
+      return result;
     },
   };
 
@@ -3357,9 +3374,15 @@ test("readiness polling aborts when a replacement starts after polling has begun
     readyTimeoutMs: 5_000,
   });
 
-  await logReadPaused;
+  // Wait until A is running, then stop A so A's next log page reads exit 143 ("failed"),
+  // and pause THAT completed reply until replacement B is already running.
+  while (box.process("mid-ready").status !== "running") {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
 
+  logDelayArmed = true;
   await box.process("mid-ready").stop({ graceMs: 0 });
+  await logReplyPaused;
 
   const procB = await box.start("printf 'ready\\n'; sleep 60", {
     name: "mid-ready",
@@ -3367,15 +3390,17 @@ test("readiness polling aborts when a replacement starts after polling has begun
     readyTimeoutMs: 5_000,
   });
 
+  expect(procB.status).toBe("running");
+
   const startACheck = expect(startA).rejects.toMatchObject({ code: "aborted" });
-  releaseLogRead();
+  releaseLogReply();
   await startACheck;
 
   expect(procB.status).toBe("running");
   expect(procB.ready).toBe(true);
   await procB.stop({ graceMs: 0 });
 
-  // 2. Cross-provider replacement (separate SharedProcessState, same guest records) while A polls.
+  // 2. Cross-provider replacement (running + matching ready log) while A polls.
   const crossBase = await shellProvider();
   let releaseCrossLog!: () => void;
   let crossLogHit!: () => void;
@@ -3433,4 +3458,56 @@ test("readiness polling aborts when a replacement starts after polling has begun
   expect(crossProcB.status).toBe("running");
   expect(crossProcB.ready).toBe(true);
   await crossProcB.stop({ graceMs: 0 });
+
+  // 3. Cross-provider replacement that exits with its own exit code and logs while A polls:
+  // A must reject with code "aborted", never "process_exited" with B's exit code/logs.
+  const exitBase = await shellProvider();
+  let releaseExitLog!: () => void;
+  let exitLogHit!: () => void;
+  let exitPausedOnce = false;
+
+  const exitLogGate = new Promise<void>((resolve) => {
+    releaseExitLog = resolve;
+  });
+
+  const exitLogPaused = new Promise<void>((resolve) => {
+    exitLogHit = resolve;
+  });
+
+  const exitProviderA: Provider = {
+    ...exitBase,
+    exec: async (sandboxId, input) => {
+      if (
+        !exitPausedOnce &&
+        input.command.includes("/tmp/.sandbox-sdk/procs/cross-exit") &&
+        input.command.includes("printf '\\000'")
+      ) {
+        exitPausedOnce = true;
+        exitLogHit();
+        await exitLogGate;
+      }
+
+      return exitBase.exec(sandboxId, input);
+    },
+  };
+
+  const exitProviderB: Provider = { ...exitBase };
+  await using exitBoxA = await createSandbox(exitProviderA);
+
+  const exitStartA = exitBoxA.start("sleep 60", {
+    name: "cross-exit",
+    ready: { log: /ready/ },
+    readyTimeoutMs: 5_000,
+  });
+
+  await exitLogPaused;
+
+  await using exitBoxB = await connectSandbox(exitProviderB, exitBoxA.id);
+  await exitBoxB.process("cross-exit").stop({ graceMs: 0 });
+  const exitProcB = await exitBoxB.start("printf 'B crash\\n'; exit 7", { name: "cross-exit" });
+  expect((await exitProcB.wait()).exitCode).toBe(7);
+
+  const exitACheck = expect(exitStartA).rejects.toMatchObject({ code: "aborted" });
+  releaseExitLog();
+  await exitACheck;
 }, 30_000);
