@@ -3323,5 +3323,80 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
       id: "p1",
       result: {},
     });
+
+    // Forwarding wrapper object preserves stdio admission, while deferred calls after stdio returns
+    // still enforce inner server concurrency limits.
+    const innerServer = createSandboxMcpServer(box, { maxInFlight: 1, maxQueued: 0 });
+    let deferredPromise: Promise<Awaited<ReturnType<typeof innerServer.handle>>[]> | undefined;
+
+    const forwardingWrapper = {
+      handle(msg: Parameters<typeof innerServer.handle>[0], ctx?: { signal?: AbortSignal }) {
+        if (JSON.stringify(msg).includes('"p-fwd"')) {
+          deferredPromise = new Promise((resolve) => {
+            setTimeout(() => {
+              const slow = innerServer.handle({
+                jsonrpc: "2.0",
+                id: "def-1",
+                method: "tools/call",
+                params: { name: "run", arguments: { command: "echo a" } },
+              });
+
+              const busy = innerServer.handle({
+                jsonrpc: "2.0",
+                id: "def-2",
+                method: "ping",
+              });
+
+              resolve(Promise.all([slow, busy]));
+            }, 20);
+          });
+        }
+
+        return innerServer.handle(msg, ctx);
+      },
+    };
+
+    const fwdOut: string[] = [];
+
+    async function* fwdStream() {
+      yield `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: "init-f",
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-06-18",
+          capabilities: {},
+          clientInfo: { name: "fwd", version: "1.0.0" },
+        },
+      })}\n`;
+      await new Promise((r) => setTimeout(r, 15));
+      yield `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: "slow-fwd",
+        method: "tools/call",
+        params: { name: "run", arguments: { command: "echo ok" } },
+      })}\n${JSON.stringify({ jsonrpc: "2.0", id: "p-fwd", method: "ping" })}\n`;
+    }
+
+    await serveMcpStdio(forwardingWrapper, {
+      input: fwdStream(),
+      maxInFlight: 2,
+      maxQueued: 0,
+      write: (line) => {
+        fwdOut.push(line);
+      },
+    });
+
+    const fwdReplies = fwdOut.map((line) => expectObject(JSON.parse(line)));
+    expect(fwdReplies.find((r) => r.id === "slow-fwd")).toHaveProperty("result");
+    expect(fwdReplies.find((r) => r.id === "p-fwd")).toEqual({
+      jsonrpc: "2.0",
+      id: "p-fwd",
+      result: {},
+    });
+
+    const [defSlow, defBusy] = (await deferredPromise) ?? [];
+    expect(expectObject(defSlow)).toHaveProperty("result");
+    expect(expectObject(defBusy)).toMatchObject({ id: "def-2", error: { code: -32000 } });
   });
 });

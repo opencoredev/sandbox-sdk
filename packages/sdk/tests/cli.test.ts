@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, test } from "vitest";
 import { z } from "zod";
-import { createSandbox } from "../src/index.js";
+import { createSandbox, SandboxError } from "../src/index.js";
 import { memory } from "../src/memory.js";
 import type { Provider } from "../src/provider.js";
 import { isString } from "../src/shared/narrow.js";
@@ -1586,5 +1586,49 @@ describe("sandbox-sdk CLI", () => {
       .parse(JSON.parse(ansiExecJsonIo.getStdout()));
 
     expect(parsedAnsiExecJson.result.stdout).toBe("[REDACTED]\nAPI_KEY=[REDACTED]\nbeforeafter\n");
+
+    // Interleaved stdout incomplete VT escape + stderr "warning" must not corrupt stderr in result.output.
+    const interleaveProvider: Provider = {
+      ...base,
+      exec: async (_id, opts) => {
+        opts.onChunk({ stream: "stdout", text: "\x1b[" });
+        opts.onChunk({ stream: "stderr", text: "warning\n" });
+        opts.onChunk({ stream: "stdout", text: "0mok\n" });
+
+        return { exitCode: 0, timedOut: false };
+      },
+    };
+
+    const interleaveRunIo = makeIo({ providers: { memory: () => interleaveProvider } });
+    expect(await runCli(["run", "--provider", "memory", "--json", "mix"], interleaveRunIo.io)).toBe(
+      0,
+    );
+
+    const parsedInterleave = z
+      .object({
+        result: z.object({ stdout: z.string(), stderr: z.string(), output: z.string() }),
+      })
+      .parse(JSON.parse(interleaveRunIo.getStdout()));
+
+    expect(parsedInterleave.result.stdout).toBe("ok\n");
+    expect(parsedInterleave.result.stderr).toBe("warning\n");
+    expect(parsedInterleave.result.output).toBe("warning\nok\n");
+
+    // Provider SandboxErrors strip VT / OSC 52 escape sequences before writing to stderr.
+    const oscErrorProvider: Provider = {
+      ...base,
+      exec: async () => {
+        throw new SandboxError(
+          "boom \x1b]52;c;ZGF0YQ==\x07\x1b[31mred\x1b[0m API_\x1b[0mKEY=sk-err-1",
+          { code: "provider" },
+        );
+      },
+    };
+
+    const errIo = makeIo({ providers: { memory: () => oscErrorProvider } });
+    expect(await runCli(["run", "--provider", "memory", "fail"], errIo.io)).toBe(1);
+    expect(errIo.getStderr()).not.toContain("\x1b");
+    expect(errIo.getStderr()).not.toContain("sk-err-1");
+    expect(errIo.getStderr()).toContain("boom red API_KEY=[REDACTED]");
   });
 });

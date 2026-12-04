@@ -11,7 +11,7 @@ import { isJsonObject, type JsonObject, type JsonValue } from "../shared/json.js
 import { isString } from "../shared/narrow.js";
 import { quote } from "../shared/shell.js";
 import { allToolNames, type ToolName } from "../tool-core.js";
-import { redactToolText, toolOutputFilter } from "../tool-security.js";
+import { redactToolText, stripVtSequences, toolOutputFilter } from "../tool-security.js";
 import type { SandboxBase } from "../types.js";
 import { version as sdkVersion } from "../version.js";
 import {
@@ -1417,6 +1417,64 @@ function createLineScrubber(scrubSecrets: (text: string) => string) {
   };
 }
 
+const JSON_OUTPUT_MAX_BYTES = 1_048_576;
+
+interface CollectedJsonOutput {
+  stdout: string;
+  stderr: string;
+  output: string;
+}
+
+async function collectJsonOutput(
+  box: SandboxBase<unknown>,
+  handle: AsyncIterable<{ stream: "stdout" | "stderr"; text: string }>,
+): Promise<CollectedJsonOutput> {
+  const parts: Record<"stdout" | "stderr" | "output", string[]> = {
+    stdout: [],
+    stderr: [],
+    output: [],
+  };
+
+  const bytes = { stdout: 0, stderr: 0, output: 0 };
+
+  const appendBounded = (key: "stdout" | "stderr" | "output", text: string) => {
+    if (!text) return;
+    const remaining = JSON_OUTPUT_MAX_BYTES - bytes[key];
+
+    if (remaining <= 0) return;
+
+    const encoded = Buffer.from(text, "utf8");
+
+    if (encoded.length <= remaining) {
+      parts[key].push(text);
+      bytes[key] += encoded.length;
+    } else {
+      let cut = remaining;
+
+      while (cut > 0 && ((encoded[cut] ?? 0) & 0xc0) === 0x80) cut--;
+      parts[key].push(encoded.subarray(0, cut).toString("utf8"));
+      bytes[key] = JSON_OUTPUT_MAX_BYTES;
+    }
+  };
+
+  const vtFilter = toolOutputFilter(box, (chunk) => {
+    appendBounded(chunk.stream, chunk.text);
+    appendBounded("output", chunk.text);
+  });
+
+  for await (const chunk of handle) {
+    vtFilter.push(chunk);
+  }
+
+  vtFilter.flush();
+
+  return {
+    stdout: parts.stdout.join(""),
+    stderr: parts.stderr.join(""),
+    output: parts.output.join(""),
+  };
+}
+
 async function streamScrubbedOutput(
   box: SandboxBase<unknown>,
   handle: AsyncIterable<{ stream: "stdout" | "stderr"; text: string }>,
@@ -1604,6 +1662,7 @@ async function writeFinalJsonOutput(
 /** Run the `sandbox-sdk` CLI with injected I/O. Returns exit code (0 ok, 1/exitCode failure, 2 usage). */
 export async function runCli(argv: readonly string[], io: CliIo): Promise<number> {
   const redactor = new Redactor();
+  const scrubHost = (text: string) => scrubCredentials(redactor.text(stripVtSequences(text)));
   const cleanupBaseline = unconfirmedCleanupCount();
 
   const writeOut = (text: string) => writeChunkWithBackpressure(io.stdout, text, io.signal);
@@ -1631,7 +1690,6 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
     validateCommandOptions(args.command, args);
 
     const resolvePeer = io.resolvePeer ?? isPeerResolvable;
-    const scrubHost = (text: string) => scrubCredentials(redactor.text(text));
 
     switch (args.command) {
       case "providers": {
@@ -1862,10 +1920,13 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
 
           const scrubHandleSecrets = (text: string) => redactor.text(redactToolText(box, text));
           const scrubWithHandle = (text: string) => scrubCredentials(scrubHandleSecrets(text));
+          let jsonOutput: { stdout: string; stderr: string; output: string } | undefined;
 
           if (!args.flags.json) {
             if (await streamScrubbedOutput(box, handle, scrubHandleSecrets, io, linked))
               brokenPipe = true;
+          } else {
+            jsonOutput = await collectJsonOutput(box, handle);
           }
 
           const result = await handle;
@@ -1880,9 +1941,9 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
               result: {
                 ok: result.ok,
                 exitCode: result.exitCode,
-                stdout: result.stdout,
-                stderr: result.stderr,
-                output: result.output,
+                stdout: jsonOutput?.stdout ?? result.stdout,
+                stderr: jsonOutput?.stderr ?? result.stderr,
+                output: jsonOutput?.output ?? result.output,
                 durationMs: result.durationMs,
                 truncated: result.truncated,
                 timedOut: result.timedOut && !abortedBySignal,
@@ -1971,10 +2032,13 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
 
           const scrubHandleSecrets = (text: string) => redactor.text(redactToolText(box, text));
           const scrubWithHandle = (text: string) => scrubCredentials(scrubHandleSecrets(text));
+          let jsonOutput: { stdout: string; stderr: string; output: string } | undefined;
 
           if (!args.flags.json) {
             if (await streamScrubbedOutput(box, handle, scrubHandleSecrets, io, linked))
               brokenPipe = true;
+          } else {
+            jsonOutput = await collectJsonOutput(box, handle);
           }
 
           const result = await handle;
@@ -1987,9 +2051,9 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
               result: {
                 ok: result.ok,
                 exitCode: result.exitCode,
-                stdout: result.stdout,
-                stderr: result.stderr,
-                output: result.output,
+                stdout: jsonOutput?.stdout ?? result.stdout,
+                stderr: jsonOutput?.stderr ?? result.stderr,
+                output: jsonOutput?.output ?? result.output,
                 durationMs: result.durationMs,
                 truncated: result.truncated,
                 timedOut: result.timedOut && !abortedBySignal,
@@ -2116,21 +2180,21 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
     }
   } catch (error) {
     if (error instanceof UsageError) {
-      await writeErr(`${scrubCredentials(redactor.text(error.message))}\n`);
+      await writeErr(`${scrubHost(error.message)}\n`);
 
       return 2;
     }
 
     if (error instanceof SandboxError) {
-      const safeMsg = scrubCredentials(redactor.text(error.message));
-      const safeHint = scrubCredentials(redactor.text(error.hint));
+      const safeMsg = scrubHost(error.message);
+      const safeHint = scrubHost(error.hint);
       await writeErr(`Error [${error.code}]: ${safeMsg}\nHint: ${safeHint}\n`);
 
       return error.code === "aborted" && io.signal?.aborted ? 130 : 1;
     }
 
     const message = error instanceof Error ? error.message : String(error);
-    await writeErr(`Error: ${scrubCredentials(redactor.text(message))}\n`);
+    await writeErr(`Error: ${scrubHost(message)}\n`);
 
     return 1;
   } finally {

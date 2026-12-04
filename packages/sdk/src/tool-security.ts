@@ -70,8 +70,12 @@ function redactorOf(box: SandboxBase<unknown>) {
   return redactor;
 }
 
+export function stripVtSequences(text: string): string {
+  return stepVtStrip(text, "plain").text;
+}
+
 export function redactToolText(box: SandboxBase<unknown>, text: string) {
-  return redactorOf(box).text(stepVtStrip(text, "plain").text);
+  return redactorOf(box).text(stripVtSequences(text));
 }
 
 export function redactHandleText(box: SandboxBase<unknown>, text: string) {

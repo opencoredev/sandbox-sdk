@@ -89,7 +89,12 @@ const serverSingleHandler = new WeakMap<
   (message: JsonValue, context: McpRequestContext) => Promise<JsonObject | undefined>
 >();
 
-const stdioAdmittedServer = new AsyncLocalStorage<SandboxMcpServer>();
+interface StdioAdmissionToken {
+  active: boolean;
+  consumed: boolean;
+}
+
+const stdioAdmission = new AsyncLocalStorage<StdioAdmissionToken>();
 
 function isSupportedProtocolVersion(value: string): value is McpProtocolVersion {
   return supportedProtocolVersions.some((version) => version === value);
@@ -413,7 +418,13 @@ export function createSandboxMcpServer(
 
     if (!expectsReply(entry)) return undefined;
 
-    if (stdioAdmittedServer.getStore() === server) return handleSingle(entry, context);
+    const token = stdioAdmission.getStore();
+
+    if (token && token.active && !token.consumed) {
+      token.consumed = true;
+
+      return handleSingle(entry, context);
+    }
 
     if (inFlightCount >= maxInFlight) {
       if (waitQueue.length >= maxQueued) {
@@ -744,18 +755,21 @@ export async function serveMcpStdio(
   }
 
   async function execute(item: TrackedRequest): Promise<McpResponse | undefined> {
+    const token: StdioAdmissionToken = { active: true, consumed: false };
+
     try {
       if (item.controller.signal.aborted || signal?.aborted) return undefined;
 
       const response =
         item.singleOnly && singleHandler
           ? await singleHandler(item.message, { signal: item.controller.signal })
-          : await stdioAdmittedServer.run(server, () =>
+          : await stdioAdmission.run(token, () =>
               server.handle(item.message, { signal: item.controller.signal }),
             );
 
       return item.controller.signal.aborted || signal?.aborted ? undefined : response;
     } finally {
+      token.active = false;
       untrack(item);
     }
   }
