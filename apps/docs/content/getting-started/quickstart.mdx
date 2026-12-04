@@ -114,7 +114,7 @@ const result = await box.run("node --version && uname -sm");
 console.log(result.exitCode, result.output);
 ```
 
-Install `@vercel/sandbox`. Inside Vercel it uses OIDC. Outside, set `VERCEL_TOKEN`, `VERCEL_TEAM_ID`, and `VERCEL_PROJECT_ID`. See [Vercel Sandbox](/providers/vercel).
+Install `@vercel/sandbox` 3.x (`^3.8.0`; Vercel now publishes 5.x, which is outside that range). Inside Vercel it uses OIDC. Outside, set `VERCEL_TOKEN`, `VERCEL_TEAM_ID`, and `VERCEL_PROJECT_ID`. See [Vercel Sandbox](/providers/vercel).
 
 </ProviderTab>
 <ProviderTab provider="daytona">
