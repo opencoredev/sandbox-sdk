@@ -1638,8 +1638,27 @@ function attachJsonCollector(
       return;
     }
 
+    // Preserve a trailing high surrogate at the very end of the queue across UTF-8 compaction
+    // so a matching low surrogate in the next chunk still reassembles the original code point.
+    let trailingHi = "";
+    const lastMerged = merged[merged.length - 1];
+
+    if (
+      lastMerged &&
+      lastMerged.kind === "ready" &&
+      lastMerged.text.length > 0 &&
+      isHighSurrogate(lastMerged.text.charCodeAt(lastMerged.text.length - 1))
+    ) {
+      trailingHi = lastMerged.text.slice(-1);
+      lastMerged.text = lastMerged.text.slice(0, -1);
+      lastMerged.bytes -= 3;
+      mergedReadyBytes -= 3;
+
+      if (lastMerged.text.length === 0) merged.pop();
+    }
+
     const headKeep = JSON_OUTPUT_MAX_BYTES;
-    const tailSkipTarget = mergedReadyBytes - JSON_OUTPUT_MAX_BYTES;
+    const tailSkipTarget = Math.max(headKeep, mergedReadyBytes - JSON_OUTPUT_MAX_BYTES);
     let seenReady = 0;
     const nextQueue: OutputQueueItem[] = [];
     let nextReadyBytes = 0;
@@ -1701,6 +1720,19 @@ function attachJsonCollector(
       if (keepTailStart > keepHeadEnd) pushSkipped(keepTailStart - keepHeadEnd);
 
       if (keepTailStart < len) pushReadySlice(buf.subarray(keepTailStart));
+    }
+
+    if (trailingHi) {
+      const prev = nextQueue[nextQueue.length - 1];
+
+      if (prev && prev.kind === "ready") {
+        prev.text += trailingHi;
+        prev.bytes += 3;
+      } else {
+        nextQueue.push({ kind: "ready", text: trailingHi, bytes: 3 });
+      }
+
+      nextReadyBytes += 3;
     }
 
     outputQueue.length = 0;

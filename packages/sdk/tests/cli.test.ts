@@ -1989,6 +1989,40 @@ describe("sandbox-sdk CLI", () => {
 
     expect(parsedSurrogateDeferred.result.output).toBe("token🙂");
 
+    // Compaction triggered directly between a trailing high surrogate and its matching low surrogate
+    // must still reassemble 🙂 and report the exact discarded byte count.
+    const compactSurrogateProvider: Provider = {
+      ...base,
+      exec: async (_id, opts) => {
+        opts.onChunk({ stream: "stdout", text: "token" });
+        opts.onChunk({ stream: "stderr", text: "X".repeat(1_048_576) });
+        opts.onChunk({ stream: "stderr", text: "Y".repeat(1_114_111) });
+        opts.onChunk({ stream: "stderr", text: "\ud83d" });
+        opts.onChunk({ stream: "stderr", text: "\ude42" });
+
+        return { exitCode: 0, timedOut: false };
+      },
+    };
+
+    const compactSurrogateIo = makeIo({
+      providers: { memory: () => compactSurrogateProvider },
+    });
+
+    expect(
+      await runCli(
+        ["run", "--provider", "memory", "--json", "compact-emoji"],
+        compactSurrogateIo.io,
+      ),
+    ).toBe(0);
+
+    const parsedCompactSurrogate = z
+      .object({ result: z.object({ output: z.string(), truncated: z.boolean() }) })
+      .parse(JSON.parse(compactSurrogateIo.getStdout()));
+
+    expect(parsedCompactSurrogate.result.truncated).toBe(true);
+    expect(parsedCompactSurrogate.result.output.endsWith("YY🙂")).toBe(true);
+    expect(parsedCompactSurrogate.result.output).toContain("[65544 bytes cut]");
+
     // Truncated BufferCap head preserves a leading UTF-8 BOM and reports the exact cut count.
     const bomProvider: Provider = {
       ...base,
