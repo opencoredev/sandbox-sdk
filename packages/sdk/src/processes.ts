@@ -18,6 +18,7 @@ import {
   secretLinesText,
   stopOwnedScript,
   supervisorScript,
+  writeOwnedPidScript,
 } from "./shell/process-records.js";
 
 export { waitDeadlineErrors };
@@ -2038,34 +2039,93 @@ export function makeProcesses(
                   detachedShellHook = true;
 
                   if (flight.stopRequested) {
-                    if (hook.pid > 0) {
-                      await files.write(`${dir}/pid`, String(hook.pid)).catch(() => {});
-                    }
+                    stoppedByFlight = true;
+                    let finalRes: Awaited<ReturnType<typeof exec>>;
 
-                    finishFlight(options.name, flight, undefined);
-                  } else {
                     try {
-                      await files.write(`${dir}/pid`, String(hook.pid));
-                    } catch (error) {
+                      finalRes = await exec(
+                        stopOwnedScript({
+                          dir,
+                          launchId,
+                          graceMs: flight.stopGraceMs,
+                          signalPid: true,
+                          requirePid: true,
+                          pid: hook.pid,
+                        }),
+                      );
+                    } catch (finalError) {
                       finishFlight(options.name, flight, undefined);
                       activeFlight = undefined;
                       throw new SandboxError(
-                        "Process start failed while recording PID, and the provider monitor was detached before termination could be confirmed. Check process status or call stop() before retrying.",
+                        "Process stop was requested during launch, and finalizing the stopped process record failed. Check process status or call stop() before retrying.",
                         {
                           code: "outcome_unknown",
-                          cause: redactor.error(error, provider.name, id),
+                          cause: redactor.error(finalError, provider.name, id),
                         },
                       );
                     }
 
                     finishFlight(options.name, flight, undefined);
+                    activeFlight = undefined;
+
+                    if (
+                      finalRes.timedOut ||
+                      (finalRes.exitCode !== 0 && finalRes.exitCode !== 42)
+                    ) {
+                      throw new SandboxError(
+                        "Process stop was requested during launch, and finalizing the stopped process record could not be confirmed. Check process status or call stop() before retrying.",
+                        { code: "outcome_unknown" },
+                      );
+                    }
+
+                    if (
+                      ownsController() ||
+                      (flight.postStopGen !== undefined &&
+                        activeGeneration.get(options.name) === flight.postStopGen)
+                    ) {
+                      controller?.state("exited");
+                      controller?.ready(false);
+                    }
+
+                    throw new SandboxError("Process start aborted by stop().", { code: "aborted" });
                   }
+
+                  let pidRes: Awaited<ReturnType<typeof exec>>;
+
+                  try {
+                    pidRes = await exec(writeOwnedPidScript({ dir, launchId, pid: hook.pid }));
+                  } catch (error) {
+                    finishFlight(options.name, flight, undefined);
+                    activeFlight = undefined;
+                    throw new SandboxError(
+                      "Process start failed while recording PID, and the provider monitor was detached before termination could be confirmed. Check process status or call stop() before retrying.",
+                      {
+                        code: "outcome_unknown",
+                        cause: redactor.error(error, provider.name, id),
+                      },
+                    );
+                  }
+
+                  if (pidRes.timedOut || (pidRes.exitCode !== 0 && pidRes.exitCode !== 42)) {
+                    finishFlight(options.name, flight, undefined);
+                    activeFlight = undefined;
+                    throw new SandboxError(
+                      "Process start failed while recording PID, and the provider monitor was detached before termination could be confirmed. Check process status or call stop() before retrying.",
+                      { code: "outcome_unknown" },
+                    );
+                  }
+
+                  finishFlight(options.name, flight, undefined);
                 } else {
                   // Live hook: publish native entry and complete the flight immediately so a stalled
                   // PID write never blocks stop() from invoking the live hook.
-                  ownedHook = hook;
-                  native.set(options.name, { hook, launchId, closeSeq: launchCloseSeq });
-                  finishFlight(options.name, flight, hook);
+                  if (ownsController()) {
+                    ownedHook = hook;
+                    native.set(options.name, { hook, launchId, closeSeq: launchCloseSeq });
+                    finishFlight(options.name, flight, hook);
+                  } else {
+                    finishFlight(options.name, flight, undefined);
+                  }
                 }
 
                 activeFlight = undefined;
@@ -2073,18 +2133,16 @@ export function makeProcesses(
                 if (flight.stopRequested) {
                   stoppedByFlight = true;
 
-                  if (!hookDetached) {
-                    try {
-                      await stopFlightHook(options.name, flight, hook);
-                    } catch (stopError) {
-                      throw new SandboxError(
-                        "Process stop was requested during launch, and stopping the arrived process failed. Check process status or call stop() before retrying.",
-                        {
-                          code: "outcome_unknown",
-                          cause: redactor.error(stopError, provider.name, id),
-                        },
-                      );
-                    }
+                  try {
+                    await stopFlightHook(options.name, flight, hook);
+                  } catch (stopError) {
+                    throw new SandboxError(
+                      "Process stop was requested during launch, and stopping the arrived process failed. Check process status or call stop() before retrying.",
+                      {
+                        code: "outcome_unknown",
+                        cause: redactor.error(stopError, provider.name, id),
+                      },
+                    );
                   }
 
                   let finalRes: Awaited<ReturnType<typeof exec>>;
@@ -2094,9 +2152,8 @@ export function makeProcesses(
                       stopOwnedScript({
                         dir,
                         launchId,
-                        graceMs: hookDetached ? flight.stopGraceMs : 0,
-                        signalPid: hookDetached,
-                        requirePid: hookDetached,
+                        graceMs: 0,
+                        signalPid: false,
                       }),
                     );
                   } catch (finalError) {
@@ -2128,7 +2185,7 @@ export function makeProcesses(
                   throw new SandboxError("Process start aborted by stop().", { code: "aborted" });
                 }
 
-                if (!hookDetached && ownsController()) {
+                if (!hookDetached && ownsController() && (await isStillOwned())) {
                   try {
                     await files.write(`${dir}/pid`, String(hook.pid));
                   } catch (error) {

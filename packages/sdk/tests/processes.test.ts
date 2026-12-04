@@ -2282,8 +2282,8 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
   expect(neInfo?.exitCode).toBe(0);
   expect(neProc.status).toBe("exited");
 
-  // A detached shell launch stopped while in flight must write its PID at most once (before
-  // finishFlight), so a replacement launch's PID can never be overwritten after stop() returns.
+  // A detached shell launch stopped while in flight must never write PID outside the locked
+  // launchId-verified stopOwnedScript, so a replacement launch's PID can never be overwritten.
   let singlePidWrites = 0;
   let releaseSingleFlight!: () => void;
 
@@ -2332,7 +2332,69 @@ test("logs() redacts 20 KiB hex-encoded secrets across 1 KiB pages and last clos
   releaseSingleFlight();
   await spStartCheck;
   await spStop;
-  expect(singlePidWrites).toBe(1);
+  expect(singlePidWrites).toBe(0);
+
+  // A delayed detached startProcess reply from launch A after launch B reused the name must not
+  // overwrite launch B's PID record.
+  let releaseDelayedA!: () => void;
+
+  const delayedAGate = new Promise<void>((resolve) => {
+    releaseDelayedA = resolve;
+  });
+
+  let delayedAHitResolve!: () => void;
+
+  const delayedAHit = new Promise<void>((resolve) => {
+    delayedAHitResolve = resolve;
+  });
+
+  let delayedCalls = 0;
+
+  const delayedReplaceProvider = {
+    ...baseProvider,
+    close: async () => {},
+    startProcess: async () => {
+      delayedCalls++;
+
+      if (delayedCalls === 1) {
+        delayedAHitResolve();
+        await delayedAGate;
+
+        return {
+          pid: 999_901,
+          wait: () => new Promise<{ exitCode: number | null; signal: string | null }>(() => {}),
+          stop: async () => {},
+        };
+      }
+
+      return {
+        pid: 999_902,
+        wait: () => new Promise<{ exitCode: number | null; signal: string | null }>(() => {}),
+        stop: async () => {},
+      };
+    },
+  };
+
+  const drBox = await createSandbox(delayedReplaceProvider);
+  const drStartA = drBox.start("sleep 60", { name: "delayed-replace" });
+  await delayedAHit;
+  await drBox.close();
+
+  // Launch A exits on guest, then launch B starts under the same name with PID 999902.
+  await using drBoxB = await connectSandbox(delayedReplaceProvider, drBox.id);
+  await drBoxB.files.write("/tmp/.sandbox-sdk/procs/delayed-replace/exit", "0");
+  await drBoxB.start("sleep 60", { name: "delayed-replace" });
+  expect((await drBoxB.files.read("/tmp/.sandbox-sdk/procs/delayed-replace/pid")).trim()).toBe(
+    "999902",
+  );
+
+  // Now launch A's delayed startProcess reply returns with PID 999901; B's PID must stay 999902.
+  const drStartACheck = expect(drStartA).rejects.toMatchObject({ code: "aborted" });
+  releaseDelayedA();
+  await drStartACheck;
+  expect((await drBoxB.files.read("/tmp/.sandbox-sdk/procs/delayed-replace/pid")).trim()).toBe(
+    "999902",
+  );
 
   // restart() must balance activeStarts so a concurrent launch paused in initial spec lookup
   // keeps its live hook across close+reconnect.

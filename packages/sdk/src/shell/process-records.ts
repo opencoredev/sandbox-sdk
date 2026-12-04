@@ -81,6 +81,7 @@ export function stopOwnedScript(input: {
   signalPid?: boolean;
   onlyIfExited?: boolean;
   requirePid?: boolean;
+  pid?: number;
   exitCode?: number;
   keepRedact?: boolean;
 }): string {
@@ -115,9 +116,15 @@ export function stopOwnedScript(input: {
 
   if (input.signalPid !== false) {
     const missingPidAction = input.requirePid ? "else exit 1; " : "";
+
+    const fallbackPid =
+      input.pid !== undefined && Number.isSafeInteger(input.pid) && input.pid > 0
+        ? `if [ -z "$p" ] || ! [ "$p" -gt 0 ] 2>/dev/null; then p=${input.pid}; fi; `
+        : "";
+
     lines.push(
       `p=$(cat ${file.pid} 2>/dev/null || echo 0)`,
-      `if [ -n "$p" ] && [ "$p" -gt 0 ] 2>/dev/null; then command -v kill >/dev/null 2>&1 || exit 127; kill -TERM -"$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null || true; i=0; while (kill -0 -"$p" 2>/dev/null || kill -0 "$p" 2>/dev/null) && [ "$i" -lt ${steps} ]; do sleep .05; i=$((i+1)); done; kill -KILL -"$p" 2>/dev/null || kill -KILL "$p" 2>/dev/null || true; (kill -0 -"$p" 2>/dev/null || kill -0 "$p" 2>/dev/null) && exit 1 || true; ${missingPidAction}fi`,
+      `${fallbackPid}if [ -n "$p" ] && [ "$p" -gt 0 ] 2>/dev/null; then command -v kill >/dev/null 2>&1 || exit 127; kill -TERM -"$p" 2>/dev/null || kill -TERM "$p" 2>/dev/null || true; i=0; while (kill -0 -"$p" 2>/dev/null || kill -0 "$p" 2>/dev/null) && [ "$i" -lt ${steps} ]; do sleep .05; i=$((i+1)); done; kill -KILL -"$p" 2>/dev/null || kill -KILL "$p" 2>/dev/null || true; (kill -0 -"$p" 2>/dev/null || kill -0 "$p" 2>/dev/null) && exit 1 || true; ${missingPidAction}fi`,
     );
   }
 
@@ -128,6 +135,22 @@ export function stopOwnedScript(input: {
   }
 
   return lines.join("; ");
+}
+
+/** Atomically record a shell-launched process PID under the guest record lock only while
+ * spec.json still carries `launchId` and no exit file has been recorded yet. */
+export function writeOwnedPidScript(input: { dir: string; launchId: string; pid: number }): string {
+  const file = records(input.dir);
+  const token = quote(`"launchId":"${input.launchId}"`);
+
+  return [
+    `[ -f ${file.spec} ] || exit 42`,
+    ...lockLines(file.lock),
+    `trap ${quote(unlockCommand(file.lock))} EXIT`,
+    `[ -f ${file.spec} ] && grep -Fq ${token} ${file.spec} || exit 42`,
+    `[ -f ${file.exit} ] && exit 0`,
+    `printf '%s' ${quote(String(input.pid))} > ${file.pid} || exit 1`,
+  ].join("; ");
 }
 
 /** Print spec.json, a NUL, a `base start size status` header line, then a base64 log window.
