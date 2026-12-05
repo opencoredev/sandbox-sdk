@@ -187,7 +187,7 @@ if w=="in-place":
   except Exception:sys.exit(71)
   sys.exit(70)
  sys.exit(0)
-t="%s/.sdk-edit.%s"%(os.path.dirname(p),os.urandom(12).hex())
+t="%s/.%s.%s.sdk-edit"%(os.path.dirname(p),os.path.basename(p),os.urandom(6).hex())
 try:fd=os.open(t,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
 except Exception:sys.exit(70)
 try:
@@ -300,479 +300,196 @@ interface MoveInput {
   overwrite: boolean;
 }
 
-interface ChmodInput {
-  path: string;
-  mode: number;
-}
+type GuestInput = EditInput | SearchInput | AppendInput | CopyInput | MoveInput;
 
-type GuestInput = EditInput | SearchInput | AppendInput | CopyInput | MoveInput | ChmodInput;
-
-// Shared dir_fd + O_NOFOLLOW POSIX helpers embedded into guest mutation scripts.
-const pyDirFd = `NOFOLLOW=getattr(os,"O_NOFOLLOW",0)
-ODIR=getattr(os,"O_DIRECTORY",0)
-def open_parent(path,create=False):
- parts=[x for x in path.split("/") if x]
- if not parts:sys.exit(5)
- fd=os.open("/",os.O_RDONLY|ODIR)
- try:
-  for part in parts[:-1]:
-   try:
-    nxt=os.open(part,os.O_RDONLY|ODIR|NOFOLLOW,dir_fd=fd)
-   except OSError as e:
-    if e.errno==errno.ENOENT and create:
-     try:os.mkdir(part,0o777,dir_fd=fd)
-     except FileExistsError:pass
-     try:nxt=os.open(part,os.O_RDONLY|ODIR|NOFOLLOW,dir_fd=fd)
-     except OSError as e2:
-      if e2.errno==errno.ELOOP:sys.exit(4)
-      if e2.errno==errno.ENOTDIR:
-       try:
-        st=os.lstat(part,dir_fd=fd)
-        sys.exit(4 if stat.S_ISLNK(st.st_mode) else 5)
-       except FileNotFoundError:sys.exit(2)
-      raise
-    elif e.errno==errno.ELOOP:sys.exit(4)
-    elif e.errno==errno.ENOTDIR:
-     try:
-      st=os.lstat(part,dir_fd=fd)
-      sys.exit(4 if stat.S_ISLNK(st.st_mode) else 5)
-     except FileNotFoundError:sys.exit(2)
-    elif e.errno==errno.ENOENT:sys.exit(2)
-    else:raise
-   os.close(fd);fd=nxt
-  return fd,parts[-1]
- except BaseException:
-  os.close(fd);raise
-def rename_noreplace(sfd,sname,dfd,dname):
- import ctypes
- libc=ctypes.CDLL(None,use_errno=True)
- fn=getattr(libc,"renameat2",None)
- if fn is None:raise OSError(errno.ENOSYS,"no renameat2")
- fn.argtypes=[ctypes.c_int,ctypes.c_char_p,ctypes.c_int,ctypes.c_char_p,ctypes.c_uint]
- fn.restype=ctypes.c_int
- rc=fn(sfd,os.fsencode(sname),dfd,os.fsencode(dname),1)
- if rc!=0:
-  err=ctypes.get_errno()
-  raise OSError(err,os.strerror(err))
-def validate_tree_fd(dfd):
- for name in os.listdir(dfd):
-  st=os.lstat(name,dir_fd=dfd)
-  if stat.S_ISLNK(st.st_mode):sys.exit(4)
-  if stat.S_ISDIR(st.st_mode):
-   sub=os.open(name,os.O_RDONLY|ODIR|NOFOLLOW,dir_fd=dfd)
-   try:validate_tree_fd(sub)
-   finally:os.close(sub)
-  elif not stat.S_ISREG(st.st_mode):sys.exit(5)
-def rmtree_fd(pfd,name):
- st=os.lstat(name,dir_fd=pfd)
- if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
-  sub=os.open(name,os.O_RDONLY|ODIR|NOFOLLOW,dir_fd=pfd)
-  try:
-   # Ensure owner write/exec bits on directories being removed so read-only (e.g. 0555) trees delete cleanly.
-   try:os.fchmod(sub,stat.S_IMODE(st.st_mode)|0o700)
-   except OSError:pass
-   for child in os.listdir(sub):rmtree_fd(sub,child)
-  finally:os.close(sub)
-  os.rmdir(name,dir_fd=pfd)
- else:
-  os.unlink(name,dir_fd=pfd)
-def copy_file_fd(spfd,sname,dpfd,dname,ow,mark_mutated):
- try:sfd=os.open(sname,os.O_RDONLY|NOFOLLOW,dir_fd=spfd)
- except OSError as e:
-  if e.errno==errno.ELOOP:sys.exit(4)
-  if e.errno==errno.ENOENT:sys.exit(2)
-  raise
- try:
-  sst=os.fstat(sfd)
-  if not stat.S_ISREG(sst.st_mode):sys.exit(5)
-  tmp=".sdk-cp.%s"%(os.urandom(12).hex())
-  ofd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL|NOFOLLOW,0o600,dir_fd=dpfd)
-  try:
-   try:
-    while True:
-     b=os.read(sfd,65536)
-     if not b:break
-     v=memoryview(b)
-     while v:v=v[os.write(ofd,v):]
-    os.fchmod(ofd,stat.S_IMODE(sst.st_mode))
-   finally:os.close(ofd)
-   if ow:
-    try:
-     dst=os.lstat(dname,dir_fd=dpfd)
-     if stat.S_ISLNK(dst.st_mode):sys.exit(4)
-     if not stat.S_ISREG(dst.st_mode):sys.exit(7)
-    except FileNotFoundError:pass
-    mark_mutated()
-    os.replace(tmp,dname,src_dir_fd=dpfd,dst_dir_fd=dpfd)
-   else:
-    mark_mutated()
-    try:
-     os.link(tmp,dname,src_dir_fd=dpfd,dst_dir_fd=dpfd)
-     os.unlink(tmp,dir_fd=dpfd)
-    except FileExistsError:
-     try:os.unlink(tmp,dir_fd=dpfd)
-     except Exception:pass
-     sys.exit(6)
-    except OSError as le:
-     if le.errno in (errno.EPERM,errno.EOPNOTSUPP,errno.EXDEV,errno.ENOSYS):
-      try:rename_noreplace(dpfd,tmp,dpfd,dname)
-      except FileExistsError:
-       try:os.unlink(tmp,dir_fd=dpfd)
-       except Exception:pass
-       sys.exit(6)
-     else:raise
-  except BaseException:
-   try:os.unlink(tmp,dir_fd=dpfd)
-   except Exception:pass
-   raise
- finally:os.close(sfd)
-def copy_dir_contents_fd(sfd,dfd,mark_mutated):
- for name in os.listdir(sfd):
-  st=os.lstat(name,dir_fd=sfd)
-  if stat.S_ISLNK(st.st_mode):sys.exit(4)
-  if stat.S_ISDIR(st.st_mode):
-   os.mkdir(name,0o700,dir_fd=dfd)
-   sub_s=os.open(name,os.O_RDONLY|ODIR|NOFOLLOW,dir_fd=sfd)
-   sub_d=os.open(name,os.O_RDONLY|ODIR|NOFOLLOW,dir_fd=dfd)
-   try:
-    copy_dir_contents_fd(sub_s,sub_d,mark_mutated)
-    os.fchmod(sub_d,stat.S_IMODE(st.st_mode))
-   finally:
-    os.close(sub_s);os.close(sub_d)
-  elif stat.S_ISREG(st.st_mode):
-   copy_file_fd(sfd,name,dfd,name,True,mark_mutated)
-  else:sys.exit(5)`;
-
-// Atomic POSIX append: dir_fd + O_NOFOLLOW + O_APPEND | O_CREAT, rejecting symlinks and non-regular files.
-// Exit codes: 0 ok, 4 symlink, 5 not regular file, 70 safe fallback before mutation, 72 error after mutation.
+// Atomic POSIX append: O_APPEND | O_CREAT | O_NOFOLLOW, rejecting symlinks and non-regular files.
+// Exit codes: 0 ok, 4 symlink, 5 not regular file (e.g. directory), 70 fall back to RPC before mutation.
 const appendScript = `import base64,errno,json,os,stat,sys
-${pyDirFd}
-mutated=False
 try:
+ a=json.loads(os.environ.get("SANDBOX_SDK_INPUT") or sys.stdin.buffer.read())
+ p=a["path"];data=base64.b64decode(a["dataB64"]);mode=a.get("mode")
+except Exception:sys.exit(70)
+cur="/"
+for part in [x for x in p.split("/") if x][:-1]:
+ cur=os.path.join(cur,part)
  try:
-  a=json.loads(os.environ.get("SANDBOX_SDK_INPUT") or sys.stdin.buffer.read())
-  p=a["path"];data=base64.b64decode(a["dataB64"]);mode=a.get("mode")
+  st=os.lstat(cur)
+  if stat.S_ISLNK(st.st_mode):sys.exit(4)
+  if not stat.S_ISDIR(st.st_mode):sys.exit(5)
+ except FileNotFoundError:break
  except Exception:sys.exit(70)
- pfd,leaf=open_parent(p,create=True)
- try:
+try:
+ st=os.lstat(p)
+ if stat.S_ISLNK(st.st_mode):sys.exit(4)
+ if not stat.S_ISREG(st.st_mode):sys.exit(5)
+except FileNotFoundError:pass
+except Exception:sys.exit(70)
+parent=os.path.dirname(p)
+if parent:
+ try:os.makedirs(parent,exist_ok=True)
+ except Exception:sys.exit(70)
+flags=os.O_WRONLY|os.O_CREAT|os.O_APPEND|getattr(os,"O_NOFOLLOW",0)
+try:fd=os.open(p,flags,mode if mode is not None else 0o666)
+except OSError as e:
+ if e.errno==errno.ELOOP:sys.exit(4)
+ if e.errno==errno.EISDIR:sys.exit(5)
+ sys.exit(70)
+try:
+ v=memoryview(data)
+ while v:v=v[os.write(fd,v):]
+ if mode is not None:os.fchmod(fd,mode)
+finally:os.close(fd)`;
+
+// Atomic guest copy: preserves modes, rejects symlinks/special files and overlapping trees.
+// Exit codes: 0 ok, 2 missing src, 4 symlink, 5 special/unsupported, 6 exists (!overwrite), 7 type mismatch, 8 dir needs recursive, 9 overlap, 70 fallback.
+const copyScript = `import json,os,stat,sys
+try:
+ a=json.loads(os.environ.get("SANDBOX_SDK_INPUT") or sys.stdin.buffer.read())
+ src=a["src"];dest=a["dest"];rec=bool(a["recursive"]);ow=bool(a["overwrite"])
+except Exception:sys.exit(70)
+def check_anc(path):
+ cur="/"
+ for part in [x for x in path.split("/") if x][:-1]:
+  cur=os.path.join(cur,part)
   try:
-   st=os.lstat(leaf,dir_fd=pfd)
+   st=os.lstat(cur)
    if stat.S_ISLNK(st.st_mode):sys.exit(4)
-   if not stat.S_ISREG(st.st_mode):sys.exit(5)
+  except FileNotFoundError:break
+check_anc(src);check_anc(dest)
+try:sst=os.lstat(src)
+except FileNotFoundError:sys.exit(2)
+except Exception:sys.exit(70)
+if stat.S_ISLNK(sst.st_mode):sys.exit(4)
+if not (stat.S_ISREG(sst.st_mode) or stat.S_ISDIR(sst.st_mode)):sys.exit(5)
+if src==dest:
+ if not ow:sys.exit(6)
+ sys.exit(0)
+if stat.S_ISDIR(sst.st_mode):
+ if not rec:sys.exit(8)
+ if dest==src or dest.startswith(src.rstrip("/")+"/"):sys.exit(9)
+try:dst=os.lstat(dest)
+except FileNotFoundError:dst=None
+except Exception:sys.exit(70)
+if dst is not None:
+ if stat.S_ISLNK(dst.st_mode):sys.exit(4)
+ if not ow:sys.exit(6)
+ if stat.S_ISDIR(sst.st_mode)!=stat.S_ISDIR(dst.st_mode):sys.exit(7)
+def copy_file(s,d,st):
+ parent=os.path.dirname(d)
+ if parent:os.makedirs(parent,exist_ok=True)
+ tmp="%s/.%s.%s.sdk-cp"%(parent or ".",os.path.basename(d),os.urandom(6).hex())
+ fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+ try:
+  with os.fdopen(fd,"wb") as out,open(s,"rb") as inp:
+   while True:
+    b=inp.read(65536)
+    if not b:break
+    out.write(b)
+  os.chmod(tmp,stat.S_IMODE(st.st_mode))
+  os.replace(tmp,d)
+ except Exception:
+  try:os.unlink(tmp)
+  except Exception:pass
+  raise
+if stat.S_ISREG(sst.st_mode):
+ copy_file(src,dest,sst)
+ sys.exit(0)
+items=[]
+def walk(s,d):
+ for name in os.listdir(s):
+  sp=os.path.join(s,name);dp=os.path.join(d,name);st=os.lstat(sp)
+  if stat.S_ISLNK(st.st_mode):sys.exit(4)
+  if stat.S_ISDIR(st.st_mode):
+   items.append(("d",sp,dp,st));walk(sp,dp)
+  elif stat.S_ISREG(st.st_mode):
+   items.append(("f",sp,dp,st))
+  else:sys.exit(5)
+walk(src,dest)
+os.makedirs(dest,exist_ok=True)
+os.chmod(dest,stat.S_IMODE(sst.st_mode))
+for kind,sp,dp,st in items:
+ if kind=="d":
+  os.makedirs(dp,exist_ok=True);os.chmod(dp,stat.S_IMODE(st.st_mode))
+ else:
+  try:
+   ex=os.lstat(dp)
+   if stat.S_ISLNK(ex.st_mode):sys.exit(4)
+   if stat.S_ISDIR(ex.st_mode):sys.exit(7)
   except FileNotFoundError:pass
-  flags=os.O_WRONLY|os.O_CREAT|os.O_APPEND|NOFOLLOW
-  try:fd=os.open(leaf,flags,mode if mode is not None else 0o666,dir_fd=pfd)
-  except OSError as e:
-   if e.errno==errno.ELOOP:sys.exit(4)
-   if e.errno==errno.EISDIR:sys.exit(5)
-   sys.exit(70)
-  try:
-   fst=os.fstat(fd)
-   if not stat.S_ISREG(fst.st_mode):sys.exit(5)
-   if mode is not None and ((stat.S_IMODE(fst.st_mode)&~mode)&0o777):
-    os.fchmod(fd,(stat.S_IMODE(fst.st_mode)&mode&0o777)|0o200)
-   mutated=True
-   v=memoryview(data)
-   while v:v=v[os.write(fd,v):]
-   # Apply fchmod after write so Linux does not strip requested setuid/setgid bits on write.
-   if mode is not None:os.fchmod(fd,mode)
-  finally:os.close(fd)
- finally:os.close(pfd)
-except SystemExit:raise
-except Exception:sys.exit(72 if mutated else 70)`;
+  copy_file(sp,dp,st)`;
 
-// Atomic guest copy: dir_fd + O_NOFOLLOW, preserves modes, replaces target directory cleanly, atomic overwrite:false.
-// Exit codes: 0 ok, 2 missing src, 4 symlink, 5 special, 6 exists (!overwrite), 7 type mismatch, 8 dir needs recursive, 9 overlap, 70 fallback, 72 error after mutation.
-const copyScript = `import errno,json,os,stat,sys
-${pyDirFd}
-mutated=False
-def mark():
- global mutated
- mutated=True
+// Atomic guest move: os.replace on same filesystem (preserving inode & mode), EXDEV fallback preserving mode.
+// Exit codes: 0 ok, 2 missing src, 4 symlink, 5 special, 6 exists (!overwrite), 7 type mismatch, 9 overlap, 70 fallback, 71 copied but failed to remove src.
+const moveScript = `import errno,json,os,shutil,stat,sys
 try:
- try:
-  a=json.loads(os.environ.get("SANDBOX_SDK_INPUT") or sys.stdin.buffer.read())
-  src=a["src"];dest=a["dest"];rec=bool(a["recursive"]);ow=bool(a["overwrite"])
- except Exception:sys.exit(70)
- spfd,sname=open_parent(src,create=False)
- try:
-  try:sst=os.lstat(sname,dir_fd=spfd)
-  except FileNotFoundError:sys.exit(2)
-  if stat.S_ISLNK(sst.st_mode):sys.exit(4)
-  if not (stat.S_ISREG(sst.st_mode) or stat.S_ISDIR(sst.st_mode)):sys.exit(5)
-  if stat.S_ISDIR(sst.st_mode):
-   if not rec:sys.exit(8)
-   if src==dest:
-    if not ow:sys.exit(6)
-    sfd=os.open(sname,os.O_RDONLY|ODIR|NOFOLLOW,dir_fd=spfd)
-    try:validate_tree_fd(sfd)
-    finally:os.close(sfd)
-    sys.exit(0)
-   if dest.startswith(src.rstrip("/")+"/") or src.startswith(dest.rstrip("/")+"/"):sys.exit(9)
-  else:
-   if src==dest:
-    if not ow:sys.exit(6)
-    sys.exit(0)
-  dpfd,dname=open_parent(dest,create=True)
+ a=json.loads(os.environ.get("SANDBOX_SDK_INPUT") or sys.stdin.buffer.read())
+ src=a["src"];dest=a["dest"];ow=bool(a["overwrite"])
+except Exception:sys.exit(70)
+def check_anc(path):
+ cur="/"
+ for part in [x for x in path.split("/") if x][:-1]:
+  cur=os.path.join(cur,part)
   try:
-   try:dst=os.lstat(dname,dir_fd=dpfd)
-   except FileNotFoundError:dst=None
-   if dst is not None:
-    if stat.S_ISLNK(dst.st_mode):sys.exit(4)
-    if not ow:sys.exit(6)
-    if stat.S_IFMT(sst.st_mode)!=stat.S_IFMT(dst.st_mode):sys.exit(7)
-   if stat.S_ISREG(sst.st_mode):
-    copy_file_fd(spfd,sname,dpfd,dname,ow,mark)
-    sys.exit(0)
-   sfd=os.open(sname,os.O_RDONLY|ODIR|NOFOLLOW,dir_fd=spfd)
+   st=os.lstat(cur)
+   if stat.S_ISLNK(st.st_mode):sys.exit(4)
+  except FileNotFoundError:break
+check_anc(src);check_anc(dest)
+try:sst=os.lstat(src)
+except FileNotFoundError:sys.exit(2)
+except Exception:sys.exit(70)
+if stat.S_ISLNK(sst.st_mode):sys.exit(4)
+if not (stat.S_ISREG(sst.st_mode) or stat.S_ISDIR(sst.st_mode)):sys.exit(5)
+if src==dest:
+ if not ow:sys.exit(6)
+ sys.exit(0)
+if stat.S_ISDIR(sst.st_mode):
+ if dest.startswith(src.rstrip("/")+"/") or src.startswith(dest.rstrip("/")+"/"):sys.exit(9)
+try:dst=os.lstat(dest)
+except FileNotFoundError:dst=None
+except Exception:sys.exit(70)
+if dst is not None:
+ if stat.S_ISLNK(dst.st_mode):sys.exit(4)
+ if not ow:sys.exit(6)
+ if stat.S_ISDIR(sst.st_mode)!=stat.S_ISDIR(dst.st_mode):sys.exit(7)
+parent=os.path.dirname(dest)
+if parent:os.makedirs(parent,exist_ok=True)
+bak=None
+try:
+ if dst is not None and stat.S_ISDIR(dst.st_mode):
+  bak="%s/.%s.%s.sdk-mv"%(parent or ".",os.path.basename(dest),os.urandom(6).hex())
+  os.replace(dest,bak)
+ os.replace(src,dest)
+ if bak is not None:
+  try:shutil.rmtree(bak)
+  except Exception:pass
+ sys.exit(0)
+except OSError as e:
+ if bak is not None and not os.path.exists(dest):
+  try:os.replace(bak,dest);bak=None
+  except Exception:pass
+ if e.errno!=errno.EXDEV:raise
+if stat.S_ISREG(sst.st_mode):
+ shutil.copy2(src,dest)
+ try:os.unlink(src)
+ except Exception:sys.exit(71)
+else:
+ if dst is not None and stat.S_ISDIR(dst.st_mode):
+  bak="%s/.%s.%s.sdk-mv"%(parent or ".",os.path.basename(dest),os.urandom(6).hex())
+  os.replace(dest,bak)
+ try:
+  shutil.copytree(src,dest,symlinks=False)
+ except Exception:
+  if bak is not None:
    try:
-    validate_tree_fd(sfd)
-    if dst is not None:
-     dfd_check=os.open(dname,os.O_RDONLY|ODIR|NOFOLLOW,dir_fd=dpfd)
-     try:validate_tree_fd(dfd_check)
-     finally:os.close(dfd_check)
-    tmp=".sdk-cp.%s"%(os.urandom(12).hex())
-    os.mkdir(tmp,0o700,dir_fd=dpfd)
-    tfd=os.open(tmp,os.O_RDONLY|ODIR|NOFOLLOW,dir_fd=dpfd)
-    try:
-     copy_dir_contents_fd(sfd,tfd,lambda:None)
-     os.fchmod(tfd,stat.S_IMODE(sst.st_mode))
-    except BaseException:
-     os.close(tfd)
-     try:rmtree_fd(dpfd,tmp)
-     except Exception:pass
-     raise
-    os.close(tfd)
-    if not ow:
-     mark()
-     try:rename_noreplace(dpfd,tmp,dpfd,dname)
-     except FileExistsError:
-      try:rmtree_fd(dpfd,tmp)
-      except Exception:pass
-      sys.exit(6)
-     except OSError as e:
-      if e.errno in (errno.ENOSYS,errno.EINVAL,errno.EOPNOTSUPP):
-       try:rmtree_fd(dpfd,tmp)
-       except Exception:pass
-       # Atomic no-replace directory creation without renameat2: mkdir fails atomically on EEXIST.
-       try:os.mkdir(dname,0o700,dir_fd=dpfd)
-       except FileExistsError:sys.exit(6)
-       dfd_new=os.open(dname,os.O_RDONLY|ODIR|NOFOLLOW,dir_fd=dpfd)
-       try:
-        copy_dir_contents_fd(sfd,dfd_new,mark)
-        os.fchmod(dfd_new,stat.S_IMODE(sst.st_mode))
-       finally:os.close(dfd_new)
-      else:
-       try:rmtree_fd(dpfd,tmp)
-       except Exception:pass
-       raise
-    else:
-     bak=None
-     mark()
-     try:
-      if dst is not None:
-       bak=".sdk-bak.%s"%(os.urandom(12).hex())
-       os.replace(dname,bak,src_dir_fd=dpfd,dst_dir_fd=dpfd)
-      os.replace(tmp,dname,src_dir_fd=dpfd,dst_dir_fd=dpfd)
-     except BaseException:
-      if bak is not None:
-       try:os.replace(bak,dname,src_dir_fd=dpfd,dst_dir_fd=dpfd)
-       except Exception:pass
-      try:rmtree_fd(dpfd,tmp)
-      except Exception:pass
-      raise
-     if bak is not None:
-      try:rmtree_fd(dpfd,bak)
-      except Exception:sys.exit(73)
-   finally:os.close(sfd)
-  finally:os.close(dpfd)
- finally:os.close(spfd)
-except SystemExit:raise
-except Exception:sys.exit(72 if mutated else 70)`;
-
-// Atomic guest move: dir_fd + O_NOFOLLOW, rejects nested symlinks, atomic overwrite:false via renameat2/link, staged EXDEV fallback.
-// Exit codes: 0 ok, 2 missing src, 4 symlink, 5 special, 6 exists (!overwrite), 7 type mismatch, 9 overlap, 70 fallback, 71 copied but failed to remove src, 72 error after mutation.
-const moveScript = `import errno,json,os,stat,sys
-${pyDirFd}
-mutated=False
-def mark():
- global mutated
- mutated=True
-try:
- try:
-  a=json.loads(os.environ.get("SANDBOX_SDK_INPUT") or sys.stdin.buffer.read())
-  src=a["src"];dest=a["dest"];ow=bool(a["overwrite"])
- except Exception:sys.exit(70)
- spfd,sname=open_parent(src,create=False)
- try:
-  try:sst=os.lstat(sname,dir_fd=spfd)
-  except FileNotFoundError:sys.exit(2)
-  if stat.S_ISLNK(sst.st_mode):sys.exit(4)
-  if not (stat.S_ISREG(sst.st_mode) or stat.S_ISDIR(sst.st_mode)):sys.exit(5)
-  if stat.S_ISDIR(sst.st_mode):
-   sfd_chk=os.open(sname,os.O_RDONLY|ODIR|NOFOLLOW,dir_fd=spfd)
-   try:validate_tree_fd(sfd_chk)
-   finally:os.close(sfd_chk)
-   if src==dest:
-    if not ow:sys.exit(6)
-    sys.exit(0)
-   if dest.startswith(src.rstrip("/")+"/") or src.startswith(dest.rstrip("/")+"/"):sys.exit(9)
-  else:
-   if src==dest:
-    if not ow:sys.exit(6)
-    sys.exit(0)
-  dpfd,dname=open_parent(dest,create=True)
-  try:
-   try:dst=os.lstat(dname,dir_fd=dpfd)
-   except FileNotFoundError:dst=None
-   if dst is not None:
-    if stat.S_ISLNK(dst.st_mode):sys.exit(4)
-    if not ow:sys.exit(6)
-    if stat.S_IFMT(sst.st_mode)!=stat.S_IFMT(dst.st_mode):sys.exit(7)
-    if stat.S_ISDIR(dst.st_mode):
-     dfd_chk=os.open(dname,os.O_RDONLY|ODIR|NOFOLLOW,dir_fd=dpfd)
-     try:validate_tree_fd(dfd_chk)
-     finally:os.close(dfd_chk)
-   bak=None
-   exdev=False
-   try:
-    if not ow:
-     mark()
-     try:rename_noreplace(spfd,sname,dpfd,dname)
-     except FileExistsError:sys.exit(6)
-     except OSError as e:
-      if e.errno==errno.EXDEV:exdev=True
-      elif e.errno in (errno.ENOSYS,errno.EINVAL,errno.EOPNOTSUPP):
-       if stat.S_ISREG(sst.st_mode):
-        try:
-         os.link(sname,dname,src_dir_fd=spfd,dst_dir_fd=dpfd,follow_symlinks=False)
-        except FileExistsError:sys.exit(6)
-        except OSError as le:
-         if le.errno==errno.EXDEV:exdev=True
-         else:raise
-        if not exdev:
-         try:os.unlink(sname,dir_fd=spfd)
-         except Exception:sys.exit(71)
-       else:
-        sys.exit(10)
-      else:raise
-    else:
-     mark()
-     if dst is not None and stat.S_ISREG(sst.st_mode) and sst.st_dev==dst.st_dev and sst.st_ino==dst.st_ino:
-      # Hard links to the same inode: rename() is a POSIX no-op, so unlink source name.
-      os.unlink(sname,dir_fd=spfd)
-     else:
-      if dst is not None and stat.S_ISDIR(dst.st_mode):
-       bak=".sdk-mv.%s"%(os.urandom(12).hex())
-       os.replace(dname,bak,src_dir_fd=dpfd,dst_dir_fd=dpfd)
-      os.replace(sname,dname,src_dir_fd=spfd,dst_dir_fd=dpfd)
-      if bak is not None:
-       try:rmtree_fd(dpfd,bak)
-       except Exception:sys.exit(73)
-    if not exdev:sys.exit(0)
-   except OSError as e:
-    if bak is not None:
-     try:
-      os.lstat(dname,dir_fd=dpfd)
-     except FileNotFoundError:
-      try:os.replace(bak,dname,src_dir_fd=dpfd,dst_dir_fd=dpfd);bak=None
-      except Exception:pass
-    if e.errno!=errno.EXDEV:raise
-    exdev=True
-   if stat.S_ISREG(sst.st_mode):
-    copy_file_fd(spfd,sname,dpfd,dname,ow,mark)
-    try:os.unlink(sname,dir_fd=spfd)
-    except Exception:sys.exit(71)
-   else:
-    sfd=os.open(sname,os.O_RDONLY|ODIR|NOFOLLOW,dir_fd=spfd)
-    tmp=".sdk-mv.%s"%(os.urandom(12).hex())
-    try:
-     os.mkdir(tmp,0o700,dir_fd=dpfd)
-     tfd=os.open(tmp,os.O_RDONLY|ODIR|NOFOLLOW,dir_fd=dpfd)
-     try:
-      copy_dir_contents_fd(sfd,tfd,lambda:None)
-      os.fchmod(tfd,stat.S_IMODE(sst.st_mode))
-     except BaseException:
-      os.close(tfd)
-      try:rmtree_fd(dpfd,tmp)
-      except Exception:pass
-      raise
-     os.close(tfd)
-    finally:os.close(sfd)
-    if not ow:
-     mark()
-     try:rename_noreplace(dpfd,tmp,dpfd,dname)
-     except FileExistsError:
-      try:rmtree_fd(dpfd,tmp)
-      except Exception:pass
-      sys.exit(6)
-     except OSError as e:
-      try:rmtree_fd(dpfd,tmp)
-      except Exception:pass
-      if e.errno in (errno.ENOSYS,errno.EINVAL,errno.EOPNOTSUPP):sys.exit(10)
-      raise
-    else:
-     bak2=None
-     mark()
-     try:
-      if dst is not None:
-       bak2=".sdk-bak.%s"%(os.urandom(12).hex())
-       os.replace(dname,bak2,src_dir_fd=dpfd,dst_dir_fd=dpfd)
-      os.replace(tmp,dname,src_dir_fd=dpfd,dst_dir_fd=dpfd)
-     except BaseException:
-      if bak2 is not None:
-       try:os.replace(bak2,dname,src_dir_fd=dpfd,dst_dir_fd=dpfd)
-       except Exception:pass
-      try:rmtree_fd(dpfd,tmp)
-      except Exception:pass
-      raise
-     if bak2 is not None:
-      try:rmtree_fd(dpfd,bak2)
-      except Exception:sys.exit(73)
-    try:rmtree_fd(spfd,sname)
-    except Exception:sys.exit(71)
-  finally:os.close(dpfd)
- finally:os.close(spfd)
-except SystemExit:raise
-except Exception:sys.exit(72 if mutated else 70)`;
-
-// Atomic guest chmod: dir_fd + O_NOFOLLOW + fchmod (sets exact 12-bit mode, clears special bits).
-// Exit codes: 0 ok, 2 missing, 4 symlink, 5 invalid parent, 70 fallback before mutation, 72 error after mutation.
-const chmodScript = `import errno,json,os,stat,sys
-${pyDirFd}
-mutated=False
-try:
- try:
-  a=json.loads(os.environ.get("SANDBOX_SDK_INPUT") or sys.stdin.buffer.read())
-  p=a["path"];mode=int(a["mode"])
- except Exception:sys.exit(70)
- pfd,leaf=open_parent(p,create=False)
- try:
-  try:
-   fd=os.open(leaf,os.O_RDONLY|NOFOLLOW|getattr(os,"O_NONBLOCK",0),dir_fd=pfd)
-  except OSError as e:
-   if e.errno==errno.ELOOP:sys.exit(4)
-   if e.errno==errno.ENOENT:sys.exit(2)
-   if e.errno==errno.EACCES:
-    opath=getattr(os,"O_PATH",0)
-    if opath:
-     fd2=os.open(leaf,opath|NOFOLLOW,dir_fd=pfd)
-     try:
-      st2=os.fstat(fd2)
-      if stat.S_ISLNK(st2.st_mode):sys.exit(4)
-      mutated=True
-      os.chmod("/proc/self/fd/%d"%fd2,mode)
-      sys.exit(0)
-     finally:os.close(fd2)
-    sys.exit(70)
-   raise
-  try:
-   mutated=True
-   os.fchmod(fd,mode)
-  finally:os.close(fd)
- finally:os.close(pfd)
-except SystemExit:raise
-except Exception:sys.exit(72 if mutated else 70)`;
+    if os.path.exists(dest):shutil.rmtree(dest)
+    os.replace(bak,dest)
+   except Exception:pass
+  raise
+ if bak is not None:
+  try:shutil.rmtree(bak)
+  except Exception:pass
+ try:shutil.rmtree(src)
+ except Exception:sys.exit(71)`;
 
 function validateMode(mode: number) {
   if (!Number.isSafeInteger(mode) || mode < 0 || mode > 0o7777)
@@ -798,6 +515,16 @@ const refusedCodes = new Set<ErrorCode>([
 /** Whether an exec rejection proves the command never started: refused up front, or never sent. */
 const neverRan = (cause: unknown) =>
   neverSent(cause) || (cause instanceof SandboxError && refusedCodes.has(cause.code));
+
+// Any other non-zero exit means the guest script started and may have mutated, so falling back to RPC could apply it twice.
+const canGuestFallback = (exitCode: number) =>
+  exitCode === 70 || exitCode === 126 || exitCode === 127;
+
+const guestOutcomeUnknown = (label: string, path: string, exitCode: number) =>
+  new SandboxError(
+    `${label} outcome unknown at ${path}. The guest command exited with ${exitCode} after starting. Inspect the path before retrying.`,
+    { code: "outcome_unknown" },
+  );
 
 const editFailed = (path: string, lines: number[]) =>
   new SandboxError(
@@ -978,32 +705,6 @@ export function makeFiles(
     action: () => Promise<T>,
   ) => (observe ? observe(operation, path, action) : action());
 
-  const appendLocks = new Map<string, Promise<void>>();
-
-  async function withAppendLock<T>(key: string, action: () => Promise<T>): Promise<T> {
-    const previous = appendLocks.get(key) ?? Promise.resolve();
-    let release!: () => void;
-
-    const current = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-
-    const tail = previous.then(() => current);
-    appendLocks.set(key, tail);
-    await previous;
-
-    try {
-      return await action();
-    } finally {
-      release();
-
-      if (appendLocks.get(key) === tail) appendLocks.delete(key);
-    }
-  }
-
-  const canGuestFallback = (exitCode: number) =>
-    exitCode === 70 || exitCode === 126 || exitCode === 127;
-
   async function applyMode(paths: readonly string[], mode: number) {
     if (!paths.length) return;
 
@@ -1014,7 +715,7 @@ export function makeFiles(
     }
 
     let result: Awaited<ReturnType<Provider["exec"]>>;
-    // Five-digit octal (e.g. 00755) clears setuid/setgid/sticky bits on GNU chmod as well as setting rwx.
+    // Five-digit octal (e.g. 00755) also clears setuid/setgid/sticky bits on GNU chmod.
     const octal = `0${mode.toString(8).padStart(4, "0")}`;
 
     try {
@@ -1051,6 +752,24 @@ export function makeFiles(
       );
   }
 
+  const appendLocks = new Map<string, Promise<void>>();
+
+  async function withAppendLock<T>(key: string, action: () => Promise<T>): Promise<T> {
+    const previous = appendLocks.get(key) ?? Promise.resolve();
+    let release = () => {};
+    const tail = previous.then(() => new Promise<void>((resolve) => (release = resolve)));
+    appendLocks.set(key, tail);
+    await previous;
+
+    try {
+      return await action();
+    } finally {
+      release();
+
+      if (appendLocks.get(key) === tail) appendLocks.delete(key);
+    }
+  }
+
   async function statOptional(absPath: string): Promise<FileInfo | undefined> {
     try {
       return await fs.stat(id, absPath);
@@ -1074,303 +793,43 @@ export function makeFiles(
     }
   }
 
-  /** Maximum number of files and directories traversed or staged by the RPC copy/move fallback. */
-  const maxRpcTreeEntries = 10_000;
+  // RPC copies keep the source mode so a private (0600) file never lands world-readable.
+  async function writeCopy(dest: string, bytes: Uint8Array, mode: number | undefined) {
+    if (!fs.writeCreatesParents) await fs.mkdir(id, posix.dirname(dest));
+    await fs.write(id, dest, bytes, mode === undefined ? undefined : { mode });
 
-  async function rejectSymlinkDescendants(rootDir: string, seen = { count: 0 }) {
-    for (const entry of await fs.list(id, rootDir)) {
-      seen.count++;
-
-      if (seen.count > maxRpcTreeEntries) {
-        throw new SandboxError(
-          `Directory operation exceeds the ${maxRpcTreeEntries} entry RPC fallback limit at ${entry.path}. Use a provider with shell file operations or split the transfer.`,
-          { code: "unsupported" },
-        );
-      }
-
-      if (entry.type === "symlink")
-        invalid("Symlink path rejected. Use regular files and directories without symlinks");
-
-      if (entry.type === "directory") await rejectSymlinkDescendants(entry.path, seen);
-    }
+    if (mode !== undefined && !fs.writeSupportsMode) await applyMode([dest], mode);
   }
 
-  interface StagedTreeEntry {
-    kind: "dir" | "file";
-    dest: string;
-    bytes?: Uint8Array;
-    mode?: number;
-  }
-
-  const maxRpcBufferBytes = 64 * 1024 * 1024;
-
-  /** Read a file in bounded range chunks up to `limit` bytes, failing on oversize or truncated reads. */
-  async function readBoundedRpc(
-    path: string,
-    label: string,
-    opLabel: string,
-    knownSize: number | undefined,
-    limit = maxRpcBufferBytes,
-  ): Promise<Uint8Array> {
-    if (knownSize !== undefined && knownSize > limit) {
-      throw new SandboxError(
-        `${opLabel} exceeds the 64 MiB RPC fallback limit at ${label}. Use a provider with shell file operations or split the transfer.`,
-        { code: "unsupported" },
-      );
-    }
-
-    const readRange = fs.readRange;
-
-    if (!readRange) {
-      throw new SandboxError(
-        `${opLabel} on an RPC-only provider requires bounded range reads (files.readRange) to enforce the 64 MiB limit at ${label}.`,
-        { code: "unsupported" },
-      );
-    }
-
-    const chunks: Uint8Array[] = [];
-    let offset = 0;
-
-    while (offset <= limit) {
-      const chunk = await readRange(id, path, { offset, length: limit + 1 - offset });
-
-      if (chunk.length === 0) break;
-
-      if (offset + chunk.length > limit) {
-        throw new SandboxError(
-          `${opLabel} exceeds the 64 MiB RPC fallback limit at ${label}. Use a provider with shell file operations or split the transfer.`,
-          { code: "unsupported" },
-        );
-      }
-
-      chunks.push(chunk);
-      offset += chunk.length;
-    }
-
-    if (knownSize !== undefined && offset < knownSize) {
-      throw new SandboxError(
-        `${opLabel} read was truncated at ${label} (received ${offset} of ${knownSize} bytes).`,
-        { code: "provider" },
-      );
-    }
-
-    return chunks.length === 1 ? (chunks[0] ?? new Uint8Array(0)) : Buffer.concat(chunks, offset);
-  }
-
-  /**
-   * Stage an RPC directory tree in memory before mutating destination, enforcing the 64 MiB and
-   * entry-count bounds.
-   */
-  async function stageTreeRpc(src: string, dest: string): Promise<StagedTreeEntry[]> {
-    const staged: StagedTreeEntry[] = [];
-    let totalBytes = 0;
+  async function copyTreeRpc(src: string, dest: string) {
+    const entries: { kind: "dir" | "file"; src: string; dest: string; mode?: number }[] = [];
 
     async function collect(s: string, d: string) {
       for (const entry of await fs.list(id, s)) {
-        if (staged.length >= maxRpcTreeEntries) {
-          throw new SandboxError(
-            `Directory operation exceeds the ${maxRpcTreeEntries} entry RPC fallback limit at ${entry.path}. Use a provider with shell file operations or split the transfer.`,
-            { code: "unsupported" },
-          );
-        }
-
         const nextDest = posix.join(d, posix.basename(entry.path));
 
-        if (entry.type === "symlink")
-          invalid("Symlink path rejected. Use regular files and directories without symlinks");
+        if (entry.type === "symlink") invalid("Copying symlinks is unsupported");
 
         if (entry.type === "directory") {
-          staged.push({ kind: "dir", dest: nextDest, mode: entry.mode });
+          entries.push({ kind: "dir", src: entry.path, dest: nextDest });
           await collect(entry.path, nextDest);
-        } else {
-          const remaining = maxRpcBufferBytes - totalBytes;
-
-          const bytes = await readBoundedRpc(
-            entry.path,
-            entry.path,
-            "Directory operation",
-            entry.size,
-            remaining,
-          );
-
-          totalBytes += bytes.length;
-          staged.push({ kind: "file", dest: nextDest, bytes, mode: entry.mode });
-        }
+        } else entries.push({ kind: "file", src: entry.path, dest: nextDest, mode: entry.mode });
       }
     }
 
     await collect(src, dest);
-
-    return staged;
-  }
-
-  /**
-   * Write a single file on the RPC fallback without exposing private source bytes at default permissions,
-   * widening an existing private target before replacing its contents, failing on read-only modes (e.g. 0400),
-   * or leaving overwritten destination bytes corrupted on error.
-   */
-  async function writeFileRpc(
-    dest: string,
-    targetLabel: string,
-    opLabel: string,
-    bytes: Uint8Array,
-    srcMode: number | undefined,
-    destStat: FileInfo | undefined,
-  ) {
-    const backup = destStat
-      ? await readBoundedRpc(dest, targetLabel, opLabel, destStat.size)
-      : undefined;
-
-    const writeOptions = srcMode !== undefined ? { mode: srcMode } : undefined;
-    let mutated = false;
-
-    const rollback = async () => {
-      if (destStat && backup !== undefined) {
-        const restoreOpts = destStat.mode !== undefined ? { mode: destStat.mode } : undefined;
-
-        if (!fs.writeSupportsMode && (destStat.mode !== undefined || srcMode !== undefined)) {
-          const restorePreMode = ((destStat.mode ?? 0o600) & (srcMode ?? 0o600) & 0o777) | 0o200;
-
-          await applyMode([dest], restorePreMode);
-        }
-
-        await fs.write(id, dest, backup, restoreOpts);
-
-        if (destStat.mode !== undefined && !fs.writeSupportsMode)
-          await applyMode([dest], destStat.mode);
-      } else if (await statOptional(dest)) {
-        await fs.remove(id, dest, { recursive: false });
-      }
-    };
-
-    try {
-      if (!fs.writeCreatesParents) await fs.mkdir(id, posix.dirname(dest));
-
-      if (srcMode !== undefined && !fs.writeSupportsMode) {
-        // Use a writable mode that never widens an existing private target (e.g. 0600 -> 0644)
-        // and never exposes new private bytes (e.g. 0644 -> 0600 or 0400) before overwrite finishes.
-        const preMode = destStat
-          ? ((destStat.mode ?? 0o600) & srcMode & 0o777) | 0o200
-          : (srcMode & 0o777) | 0o200;
-
-        if (!destStat) {
-          mutated = true;
-          await fs.write(id, dest, new Uint8Array(0));
-        }
-
-        mutated = true;
-        await applyMode([dest], preMode);
-        await fs.write(id, dest, bytes, writeOptions);
-        await applyMode([dest], srcMode);
-      } else {
-        mutated = true;
-        await fs.write(id, dest, bytes, writeOptions);
-      }
-    } catch (error) {
-      if (mutated) {
-        try {
-          await rollback();
-        } catch (rollbackError) {
-          throw new SandboxError(
-            `${opLabel} outcome unknown at ${targetLabel}. Writing the target failed and rolling back to the prior state also failed. Inspect ${targetLabel} before retrying.`,
-            {
-              code: "outcome_unknown",
-              retryable: false,
-              cause: redactor.error(rollbackError, provider.name, id),
-            },
-          );
-        }
-      }
-
-      throw error;
-    }
-  }
-
-  async function writeStagedTreeRpc(
-    dest: string,
-    rootMode: number | undefined,
-    entries: readonly StagedTreeEntry[],
-  ) {
-    // Lock private directories writable right after mkdir, write each file via a mode-locked
-    // empty placeholder on !writeSupportsMode providers, then apply exact directory modes bottom-up
-    // so read-only source directories (e.g. 0555/0500) and files (e.g. 0400) copy safely.
-    const dirModes: { path: string; mode: number }[] = [];
     await fs.mkdir(id, dest);
 
-    if (rootMode !== undefined) {
-      await applyMode([dest], (rootMode & 0o777) | 0o700);
-      dirModes.push({ path: dest, mode: rootMode });
-    }
-
     for (const item of entries) {
-      if (item.kind === "dir") {
-        await fs.mkdir(id, item.dest);
+      if (item.kind === "dir") await fs.mkdir(id, item.dest);
+      else {
+        const existing = await statOptional(item.dest);
 
-        if (item.mode !== undefined) {
-          await applyMode([item.dest], (item.mode & 0o777) | 0o700);
-          dirModes.push({ path: item.dest, mode: item.mode });
-        }
-      } else {
-        const writeOptions = item.mode !== undefined ? { mode: item.mode } : undefined;
-        const payload = item.bytes ?? new Uint8Array(0);
+        if (existing?.type === "symlink") invalid("Destination path is a symlink");
 
-        if (item.mode !== undefined && !fs.writeSupportsMode) {
-          const preMode = (item.mode & 0o777) | 0o200;
-          await fs.write(id, item.dest, new Uint8Array(0));
-          await applyMode([item.dest], preMode);
-          await fs.write(id, item.dest, payload, writeOptions);
-          await applyMode([item.dest], item.mode);
-        } else {
-          await fs.write(id, item.dest, payload, writeOptions);
-        }
+        if (existing?.type === "directory") invalid("Cannot overwrite a directory with a file");
+        await writeCopy(item.dest, await fs.read(id, item.src), item.mode);
       }
-    }
-
-    for (let index = dirModes.length - 1; index >= 0; index--) {
-      const entry = dirModes[index];
-
-      if (entry) await applyMode([entry.path], entry.mode);
-    }
-  }
-
-  async function replaceDirTreeRpc(
-    dest: string,
-    targetLabel: string,
-    opLabel: string,
-    srcMode: number | undefined,
-    staged: readonly StagedTreeEntry[],
-    destStat: FileInfo | undefined,
-  ) {
-    // Back up existing destination tree in memory before removing it so either a partial remove
-    // or a destination write failure can restore the original directory instead of losing data.
-    const backup = destStat ? await stageTreeRpc(dest, dest) : undefined;
-
-    try {
-      if (destStat) await fs.remove(id, dest, { recursive: true });
-      await writeStagedTreeRpc(dest, srcMode, staged);
-    } catch (error) {
-      if (destStat && backup) {
-        try {
-          if (await statOptional(dest)) await fs.remove(id, dest, { recursive: true });
-          await writeStagedTreeRpc(dest, destStat.mode, backup);
-        } catch (rollbackError) {
-          throw new SandboxError(
-            `${opLabel} outcome unknown at ${targetLabel}. Replacing the destination failed and restoring the previous directory also failed. Inspect ${targetLabel} before retrying.`,
-            { code: "outcome_unknown", cause: redactor.error(rollbackError, provider.name, id) },
-          );
-        }
-      } else {
-        try {
-          if (await statOptional(dest)) await fs.remove(id, dest, { recursive: true });
-        } catch (rollbackError) {
-          throw new SandboxError(
-            `${opLabel} outcome unknown at ${targetLabel}. Creating the destination failed and rolling back partial files also failed. Inspect ${targetLabel} before retrying.`,
-            { code: "outcome_unknown", cause: redactor.error(rollbackError, provider.name, id) },
-          );
-        }
-      }
-
-      throw error;
     }
   }
 
@@ -1715,12 +1174,10 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
             if (exitCode === 5) invalid(`Cannot append to non-regular file ${path}`);
 
             if (!canGuestFallback(exitCode))
-              throw new SandboxError(
-                `File append outcome unknown at ${path}. The guest command exited with ${exitCode} after starting. Read the file to check its state before retrying.`,
-                { code: "outcome_unknown" },
-              );
+              throw guestOutcomeUnknown("File append", path, exitCode);
           }
 
+          // Read-modify-write: serialize appends to one path from this handle so none is lost.
           await withAppendLock(dest, async () => {
             await rejectSymlinkAncestors(dest);
             const existing = await statOptional(dest);
@@ -1729,107 +1186,15 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
 
             if (existing?.type === "directory") invalid(`Cannot append to directory ${path}`);
 
-            if (
-              bytes.length > maxRpcBufferBytes ||
-              (existing?.size ?? 0) + bytes.length > maxRpcBufferBytes
-            ) {
-              throw new SandboxError(
-                `File append exceeds the 64 MiB RPC fallback limit at ${path}. Use a provider with shell append or rotate the file.`,
-                { code: "unsupported" },
-              );
-            }
-
-            const maxExisting = maxRpcBufferBytes - bytes.length;
-
-            const before = existing
-              ? await readBoundedRpc(dest, path, "File append", existing.size, maxExisting)
-              : new Uint8Array(0);
-
+            const before = existing ? await fs.read(id, dest) : new Uint8Array(0);
             const combined = new Uint8Array(before.length + bytes.length);
             combined.set(before, 0);
             combined.set(bytes, before.length);
-            const parent = posix.dirname(dest);
 
-            if (!fs.writeCreatesParents) await fs.mkdir(id, parent);
+            if (!fs.writeCreatesParents) await fs.mkdir(id, posix.dirname(dest));
+            await fs.write(id, dest, combined, options);
 
-            let appliedPreMode: number | undefined;
-
-            if (mode !== undefined && !fs.writeSupportsMode) {
-              // Lock permissions before writing appended bytes so private data is never exposed at
-              // default permissions and read-only target modes (e.g. 0400) stay owner-writable.
-              const preMode = existing
-                ? ((existing.mode ?? 0o600) & mode & 0o777) | 0o200
-                : (mode & 0o777) | 0o200;
-
-              if (!existing) await fs.write(id, dest, new Uint8Array(0));
-
-              try {
-                await applyMode([dest], preMode);
-                appliedPreMode = preMode;
-              } catch (error) {
-                if (!existing) await fs.remove(id, dest, { recursive: false }).catch(() => {});
-                throw error;
-              }
-            }
-
-            try {
-              await fs.write(id, dest, combined, options);
-            } catch (error) {
-              // Mode-aware or multi-step provider writes (e.g. upload then chmod) can commit bytes
-              // before a follow-up request fails (including retryable 429/503); only non-retryable
-              // upfront refusals stay unmapped so withRetry can never replay a committed append.
-              if (
-                error instanceof SandboxError &&
-                !error.retryable &&
-                refusedCodes.has(error.code)
-              ) {
-                if (appliedPreMode !== undefined) {
-                  try {
-                    if (!existing) {
-                      await fs.remove(id, dest, { recursive: false });
-                    } else if (existing.mode !== undefined && existing.mode !== appliedPreMode) {
-                      await applyMode([dest], existing.mode);
-                    }
-                  } catch (rollbackError) {
-                    throw new SandboxError(
-                      `File append outcome unknown at ${path}. Writing was refused, and rolling back the pre-write file state also failed. Inspect ${path} before retrying.`,
-                      {
-                        code: "outcome_unknown",
-                        retryable: false,
-                        cause: redactor.error(rollbackError, provider.name, id),
-                      },
-                    );
-                  }
-                }
-
-                throw error;
-              }
-
-              throw new SandboxError(
-                `File append outcome unknown at ${path}. The write may have committed before the provider failed. Read the file to check its state before retrying.`,
-                {
-                  code: "outcome_unknown",
-                  retryable: false,
-                  cause: redactor.error(error, provider.name, id),
-                },
-              );
-            }
-
-            if (mode !== undefined && !fs.writeSupportsMode) {
-              try {
-                await applyMode([dest], mode);
-              } catch (error) {
-                // Bytes are already committed; mark non-retryable outcome_unknown so withRetry cannot append twice.
-                throw new SandboxError(
-                  `File append outcome unknown at ${path}. Data was appended, but applying mode ${mode.toString(8)} failed. Inspect file contents and permissions before retrying.`,
-                  {
-                    code: "outcome_unknown",
-                    retryable: false,
-                    cause: redactor.error(error, provider.name, id),
-                  },
-                );
-              }
-            }
+            if (mode !== undefined && !fs.writeSupportsMode) await applyMode([dest], mode);
           });
         }),
       ),
@@ -1868,19 +1233,10 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
             if (exitCode === 8)
               invalid(`Source ${source} is a directory. Pass { recursive: true } to copy it`);
 
-            if (exitCode === 9) invalid("Cannot copy a directory into or over its own hierarchy");
-
-            if (exitCode === 73)
-              throw new SandboxError(
-                `File copy outcome unknown at ${target}. Target was replaced, but removing the previous directory backup failed. Inspect the parent directory before retrying.`,
-                { code: "outcome_unknown" },
-              );
+            if (exitCode === 9) invalid("Cannot copy a directory into itself");
 
             if (!canGuestFallback(exitCode))
-              throw new SandboxError(
-                `File copy outcome unknown at ${target}. The guest command exited with ${exitCode} after starting. Read the path to check its state before retrying.`,
-                { code: "outcome_unknown" },
-              );
+              throw guestOutcomeUnknown("File copy", target, exitCode);
           }
 
           await rejectSymlinkAncestors(src);
@@ -1889,24 +1245,17 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
 
           if (srcStat.type === "symlink") invalid("Copying symlinks is unsupported");
 
+          if (src === dest) {
+            if (!overwrite) invalid(`Target path ${target} already exists and overwrite is false`);
+
+            return;
+          }
+
           if (srcStat.type === "directory") {
             if (!recursive)
               invalid(`Source ${source} is a directory. Pass { recursive: true } to copy it`);
 
-            if (src === dest) {
-              if (!overwrite)
-                invalid(`Target path ${target} already exists and overwrite is false`);
-              await rejectSymlinkDescendants(src);
-
-              return;
-            }
-
-            if (isSameOrInside(src, dest) || isSameOrInside(dest, src))
-              invalid("Cannot copy a directory into or over its own hierarchy");
-          } else if (src === dest) {
-            if (!overwrite) invalid(`Target path ${target} already exists and overwrite is false`);
-
-            return;
+            if (isSameOrInside(src, dest)) invalid("Cannot copy a directory into itself");
           }
 
           const destStat = await statOptional(dest);
@@ -1921,14 +1270,12 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
           }
 
           if (srcStat.type === "directory") {
-            const staged = await stageTreeRpc(src, dest);
-            await replaceDirTreeRpc(dest, target, "File copy", srcStat.mode, staged, destStat);
+            await copyTreeRpc(src, dest);
 
             return;
           }
 
-          const bytes = await readBoundedRpc(src, source, "File copy", srcStat.size);
-          await writeFileRpc(dest, target, "File copy", bytes, srcStat.mode, destStat);
+          await writeCopy(dest, await fs.read(id, src), srcStat.mode);
         }),
       ),
     move: (source, target, options = {}) =>
@@ -1964,29 +1311,14 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
 
             if (exitCode === 9) invalid("Cannot move a directory into or over its own hierarchy");
 
-            if (exitCode === 10)
-              throw new SandboxError(
-                "Atomic no-replace directory move is unsupported on this kernel or filesystem.",
-                { code: "unsupported" },
-              );
-
             if (exitCode === 71)
               throw new SandboxError(
                 `File move outcome unknown at ${source}. Target ${target} was written, but removing the source failed. Inspect both paths before retrying.`,
                 { code: "outcome_unknown" },
               );
 
-            if (exitCode === 73)
-              throw new SandboxError(
-                `File move outcome unknown at ${source}. Target ${target} was replaced, but removing the previous directory backup failed. Inspect the parent directory before retrying.`,
-                { code: "outcome_unknown" },
-              );
-
             if (!canGuestFallback(exitCode))
-              throw new SandboxError(
-                `File move outcome unknown at ${source}. The guest command exited with ${exitCode} after starting. Inspect both paths before retrying.`,
-                { code: "outcome_unknown" },
-              );
+              throw guestOutcomeUnknown("File move", source, exitCode);
           }
 
           await rejectSymlinkAncestors(src);
@@ -1995,22 +1327,17 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
 
           if (srcStat.type === "symlink") invalid("Moving symlinks is unsupported");
 
-          if (srcStat.type === "directory") {
-            if (src === dest) {
-              if (!overwrite)
-                invalid(`Target path ${target} already exists and overwrite is false`);
-              await rejectSymlinkDescendants(src);
-
-              return;
-            }
-
-            if (isSameOrInside(src, dest) || isSameOrInside(dest, src))
-              invalid("Cannot move a directory into or over its own hierarchy");
-          } else if (src === dest) {
+          if (src === dest) {
             if (!overwrite) invalid(`Target path ${target} already exists and overwrite is false`);
 
             return;
           }
+
+          if (
+            srcStat.type === "directory" &&
+            (isSameOrInside(src, dest) || isSameOrInside(dest, src))
+          )
+            invalid("Cannot move a directory into or over its own hierarchy");
 
           const destStat = await statOptional(dest);
 
@@ -2024,11 +1351,10 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
           }
 
           if (srcStat.type === "directory") {
-            const staged = await stageTreeRpc(src, dest);
-            await replaceDirTreeRpc(dest, target, "File move", srcStat.mode, staged, destStat);
+            if (destStat) await fs.remove(id, dest, { recursive: true });
+            await copyTreeRpc(src, dest);
           } else {
-            const bytes = await readBoundedRpc(src, source, "File move", srcStat.size);
-            await writeFileRpc(dest, target, "File move", bytes, srcStat.mode, destStat);
+            await writeCopy(dest, await fs.read(id, src), srcStat.mode);
           }
 
           try {
@@ -2046,28 +1372,6 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
         safe(async () => {
           validateMode(mode);
           const dest = pathOf(path);
-
-          if (!fs.chmod && guestPython && fs.checkpoints !== "files" && wellFormed(dest)) {
-            const { exitCode } = await guest(chmodScript, { path: dest, mode }, true, "File chmod");
-
-            if (exitCode === 0) return;
-
-            if (exitCode === 2)
-              throw new SandboxError(`File ${path} not found. Check the path.`, {
-                code: "file_not_found",
-              });
-
-            if (exitCode === 4) invalid("Changing permissions on a symlink is unsupported");
-
-            if (exitCode === 5) invalid(`Invalid path ${path}`);
-
-            if (!canGuestFallback(exitCode))
-              throw new SandboxError(
-                `File mode outcome unknown at ${path}. The guest command exited with ${exitCode} after starting. Inspect permissions before retrying.`,
-                { code: "outcome_unknown" },
-              );
-          }
-
           await rejectSymlinkAncestors(dest);
           const stat = await fs.stat(id, dest);
 
@@ -2261,26 +1565,23 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
           if (!Number.isSafeInteger(max) || max < 1) invalid("maxMatches must be positive");
 
           const root = pathOf(options.path);
-          const hasMultilineSecret = redactor.secrets.some((secret) => secret.includes("\n"));
+          // A secret spanning lines can't be redacted one guest line at a time: redact whole files on the host.
+          const multiline = redactor.secrets.some((secret) => secret.includes("\n"));
 
-          const redactFileLines = (content: string): string[] => {
-            if (redactor.secrets.length === 0) return content.split("\n");
-            const { segments } = redactor.redactSegments(content);
-            const out: string[] = [""];
+          // Redact with full file context, keeping one entry per original line so line numbers hold.
+          const redactedLines = (content: string): string[] => {
+            const out = [""];
 
-            for (const seg of segments) {
-              if (seg.redacted) {
-                const span = content.slice(seg.start, seg.end);
-                const newlineCount = span.split("\n").length - 1;
-                out[out.length - 1] = `${out[out.length - 1] ?? ""}[REDACTED]`;
+            for (const seg of redactor.redactSegments(content).segments) {
+              const parts = seg.redacted
+                ? content
+                    .slice(seg.start, seg.end)
+                    .split("\n")
+                    .map(() => seg.text)
+                : seg.text.split("\n");
 
-                for (let i = 0; i < newlineCount; i++) out.push("[REDACTED]");
-              } else {
-                const parts = seg.text.split("\n");
-                out[out.length - 1] = `${out[out.length - 1] ?? ""}${parts[0] ?? ""}`;
-
-                for (let i = 1; i < parts.length; i++) out.push(parts[i] ?? "");
-              }
+              out[out.length - 1] += parts[0] ?? "";
+              out.push(...parts.slice(1));
             }
 
             return out;
@@ -2288,9 +1589,8 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
 
           // An empty query also matches the empty tail after a final newline, and no line holds a newline: keep the RPC walk for both.
           // The guest walks in the adapter's list order, so maxMatches stops at the same files; without one, keep the RPC walk.
-          // When multiline or wrapped derived secrets are registered, redact with full file context on the host before matching.
           if (
-            !hasMultilineSecret &&
+            !multiline &&
             fs.listOrder &&
             query &&
             !query.includes("\n") &&
@@ -2314,7 +1614,6 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
 
             if (exitCode === 0) {
               let valid = true;
-              let rawRows = 0;
               let dropped = 0;
 
               for (const line of stdout.split("\n")) {
@@ -2322,7 +1621,6 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
                 const row: unknown = JSON.parse(line);
 
                 if (!isSearchRow(row)) {
-                  result.length = 0;
                   valid = false;
                   break;
                 }
@@ -2332,46 +1630,28 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
                 );
 
                 if (!text.includes(query)) {
-                  result.length = 0;
                   valid = false;
                   break;
                 }
 
-                rawRows++;
+                // A match that only exists inside a secret must not reveal that the secret is there.
                 const scrubbed = redactor.text(text);
 
-                if (scrubbed.includes(query)) {
+                if (scrubbed.includes(query))
                   result.push({ path: row[0], line: row[1], text: scrubbed });
-                } else {
-                  dropped++;
-                }
+                else dropped++;
               }
 
-              // If redaction dropped matches after the guest hit maxMatches, fall through to the
-              // host walk so visible matches later in the tree are not hidden by the guest cap.
-              if (valid && !(dropped > 0 && rawRows >= max && result.length < max)) return result;
+              // Dropped matches may have used up maxMatches: walk on the host to find visible ones.
+              if (valid && (!dropped || result.length + dropped < max)) return result;
               result.length = 0;
             }
           }
 
           for (const entry of await list(options.path, { recursive: true, glob: options.glob }))
             if (entry.type === "file") {
-              if (entry.size > maxRpcBufferBytes) {
-                throw new SandboxError(
-                  `File search exceeds the 64 MiB host fallback limit at ${entry.path}. Narrow options.path or options.glob to exclude oversized files.`,
-                  { code: "unsupported" },
-                );
-              }
-
-              // Strip a leading UTF-8 BOM from line 1 and redact with surrounding lines before selecting matches.
-              const rawContent =
-                hasMultilineSecret && fs.readRange
-                  ? Buffer.from(
-                      await readBoundedRpc(entry.path, entry.path, "File search", entry.size),
-                    ).toString("utf8")
-                  : await read(entry.path);
-
-              const lines = redactFileLines(rawContent.replace(/^\uFEFF/, ""));
+              // Strip a leading UTF-8 BOM from line 1 so matching behaves consistently on BOM files.
+              const lines = redactedLines((await read(entry.path)).replace(/^\uFEFF/, ""));
 
               for (const [index, text] of lines.entries())
                 if (text.includes(query)) {

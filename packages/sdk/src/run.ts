@@ -202,21 +202,8 @@ export class OutputBus {
   private listeners = new Set<(chunk?: OutputChunk) => void>();
   private ended = false;
   private failure: SandboxError | undefined;
-  droppedBytes = 0;
-  redactorTruncated = false;
   emit(chunk: OutputChunk) {
     for (const listener of this.listeners) listener(chunk);
-  }
-  subscribe(listener: (chunk: OutputChunk) => void): () => void {
-    const wrapped = (chunk?: OutputChunk) => {
-      if (chunk) listener(chunk);
-    };
-
-    this.listeners.add(wrapped);
-
-    return () => {
-      this.listeners.delete(wrapped);
-    };
   }
   fail(error: SandboxError) {
     this.failure = error;
@@ -254,23 +241,18 @@ export class OutputBus {
         let text = chunk.text;
 
         if (Buffer.byteLength(text) > 1_048_576) {
-          const rawBytes = Buffer.byteLength(text);
           const tail = Buffer.from(text).subarray(-1_048_576);
           let start = 0;
 
           while (start < tail.length && ((tail[start] ?? 0) & 0xc0) === 0x80) start++;
           text = tail.subarray(start).toString();
-          this.droppedBytes += Math.max(0, rawBytes - Buffer.byteLength(text));
         }
 
         queue.push({ ...chunk, text });
         bytes += Buffer.byteLength(text);
 
-        while (bytes > 1_048_576 && queue.length - head > 1) {
-          const evicted = Buffer.byteLength(dequeue()?.text ?? "");
-          bytes -= evicted;
-          this.droppedBytes += evicted;
-        }
+        while (bytes > 1_048_576 && queue.length - head > 1)
+          bytes -= Buffer.byteLength(dequeue()?.text ?? "");
       }
 
       wake();
@@ -310,26 +292,6 @@ export interface RunObservation {
   readonly durationMs: number;
   readonly result?: RunResult;
   readonly error?: SandboxError;
-}
-
-const runBuses = new WeakMap<RunHandle, OutputBus>();
-
-/** @internal Bytes evicted from a slow live-stream subscriber queue on this run handle. */
-export function streamDroppedBytes(handle: RunHandle): number {
-  return runBuses.get(handle)?.droppedBytes ?? 0;
-}
-
-/** @internal Synchronously observe emitted chunks on a run handle without activating streaming mode. */
-export function subscribeRunChunks(
-  handle: RunHandle,
-  listener: (chunk: OutputChunk) => void,
-): (() => void) | undefined {
-  return runBuses.get(handle)?.subscribe(listener);
-}
-
-/** @internal Whether the core chunk redactors truncated output on this handle. */
-export function runRedactorTruncated(handle: RunHandle): boolean {
-  return runBuses.get(handle)?.redactorTruncated ?? false;
 }
 
 /** `guard` runs before each command: it throws when the handle is closed and waits for secret recovery. baseEnv is read per command. */
@@ -436,7 +398,6 @@ export function makeRun(
           timedOut ||= result.timedOut;
           filter.flush();
           interleaved.flush();
-          bus.redactorTruncated = filter.truncated || interleaved.truncated;
           count(stdout.total + stderr.total);
 
           outcome = {
@@ -451,8 +412,7 @@ export function makeRun(
               stderr.truncated ||
               output.truncated ||
               filter.truncated ||
-              interleaved.truncated ||
-              bus.droppedBytes > 0,
+              interleaved.truncated,
             timedOut,
             cwd: redactor.text(cwd),
             command: redactor.text(command),
@@ -549,8 +509,6 @@ export function makeRun(
         return handle;
       },
     };
-
-    runBuses.set(handle, bus);
 
     return handle;
   };

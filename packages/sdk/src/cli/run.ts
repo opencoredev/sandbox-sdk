@@ -6,13 +6,12 @@ import { Redactor, scrubCredentials } from "../errors.js";
 import { unconfirmedCleanupCount, waitPendingCleanups } from "../keys.js";
 import { createSandboxMcpServer, serveMcpStdio } from "../mcp.js";
 import type { Provider } from "../provider.js";
-import { BufferCap, runRedactorTruncated, streamDroppedBytes, subscribeRunChunks } from "../run.js";
 import { isJsonObject, type JsonObject, type JsonValue } from "../shared/json.js";
 import { isString } from "../shared/narrow.js";
 import { quote } from "../shared/shell.js";
 import { allToolNames, type ToolName } from "../tool-core.js";
-import { redactToolText, stripVtSequences, toolOutputFilter } from "../tool-security.js";
-import type { SandboxBase } from "../types.js";
+import { redactToolText, stripVtSequences } from "../tool-security.js";
+import type { RunResult, Sandbox } from "../types.js";
 import { version as sdkVersion } from "../version.js";
 import {
   CLI_PROVIDER_MAP,
@@ -522,1635 +521,67 @@ async function resolveProvider(
   return spec.load();
 }
 
-/** Scrub every string leaf before JSON.stringify so structural keys and JSON syntax stay intact. */
+function parseNetwork(raw: string | undefined): "all" | "none" | undefined {
+  if (raw === undefined || raw === "all" || raw === "none") return raw;
+
+  throw new UsageError(`--network must be "all" or "none", got "${raw}".`);
+}
+
+/** A reused keyed sandbox keeps the network policy it was created with, which can't be checked. */
+function rejectNetworkOnReuse(box: Sandbox, network: string | undefined, key: string | undefined) {
+  if (network !== undefined && !box.created)
+    throw new UsageError(
+      `Cannot enforce --network ${network} on existing keyed sandbox "${key ?? ""}". Omit --key to create an isolated sandbox or destroy the existing one first.`,
+    );
+}
+
+/** Scrub every string leaf so JSON syntax stays intact and escaped secrets still match. */
 function scrubJsonValue(value: JsonValue, scrub: (text: string) => string): JsonValue {
   if (isString(value)) return scrub(value);
 
   if (Array.isArray(value)) return value.map((entry) => scrubJsonValue(entry, scrub));
 
-  if (isJsonObject(value)) {
-    const out: JsonObject = {};
-
-    for (const [key, entry] of Object.entries(value)) {
-      if (entry !== undefined)
-        Object.defineProperty(out, key, {
-          value: scrubJsonValue(entry, scrub),
-          enumerable: true,
-          configurable: true,
-          writable: true,
-        });
-    }
-
-    return out;
-  }
-
-  return value;
-}
-
-function formatRedactedJson(payload: JsonValue, scrub: (text: string) => string): string {
-  return `${JSON.stringify(scrubJsonValue(payload, scrub), null, 2)}\n`;
-}
-
-/** Scrub both keys and values of a provider-supplied string record (such as sandbox labels). */
-function scrubStringRecord(
-  record: Readonly<Record<string, string>>,
-  scrub: (text: string) => string,
-): JsonObject {
+  if (!isJsonObject(value)) return value;
   const out: JsonObject = {};
 
-  for (const [rawKey, rawValue] of Object.entries(record)) {
-    const safeKey = scrub(rawKey);
-    const safeValue = scrub(rawValue);
-    let key = safeKey;
-    let suffix = 2;
-
-    while (Object.hasOwn(out, key)) key = `${safeKey}#${suffix++}`;
-
-    Object.defineProperty(out, key, {
-      value: safeValue,
-      enumerable: true,
-      configurable: true,
-      writable: true,
-    });
-  }
+  // defineProperty keeps a provider-supplied "__proto__" key as plain data.
+  for (const [key, entry] of Object.entries(value))
+    if (entry !== undefined)
+      Object.defineProperty(out, scrub(key), {
+        value: scrubJsonValue(entry, scrub),
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
 
   return out;
 }
 
-const STREAM_SCRUB_MAX_CARRY = 16_384;
+function exitCodeOf(result: RunResult): number {
+  if (result.ok) return 0;
 
-const URL_REPLACE_RE = /https?:\/\/[^\s"'<>]+/gi;
+  if (result.timedOut) return 124;
 
-const BEARER_REPLACE_RE = /\bBearer\s+\\*["']?[^\s"'\\,;]+(?:\\*["'])?/gi;
-
-const URL_START_RE = /https?:\/\//iy;
-const AUTH_HEADER_RE = /authorization["']?\s*[:=]\s*/iy;
-const BEARER_HEADER_RE = /bearer\s+/iy;
-const KV_HEADER_RE = /["']?(?:api[-_]?key|access[-_]?token|token|password|secret)["']?\s*[:=]\s*/iy;
-
-const AUTH_WAIT_RE = /authorization["']?\s*$/i;
-const BEARER_WAIT_RE = /bearer$/i;
-const KV_WAIT_RE = /["']?(?:api[-_]?key|access[-_]?token|token|password|secret)["']?\s*$/i;
-
-const URL_PREFIXES = ["http://", "https://"] as const;
-const AUTH_PREFIXES = ["authorization"] as const;
-const BEARER_PREFIXES = ["bearer"] as const;
-
-const KV_PREFIXES = [
-  "apikey",
-  "api_key",
-  "api-key",
-  "accesstoken",
-  "access_token",
-  "access-token",
-  "token",
-  "password",
-  "secret",
-] as const;
-
-function isWordChar(ch: string | undefined): boolean {
-  if (!ch) return false;
-  const code = ch.charCodeAt(0);
-
-  return (
-    (code >= 48 && code <= 57) ||
-    (code >= 65 && code <= 90) ||
-    (code >= 97 && code <= 122) ||
-    code === 95
-  );
+  return result.exitCode !== null && result.exitCode > 0 && result.exitCode <= 255
+    ? result.exitCode
+    : 1;
 }
 
-const WHITESPACE_RE = /\s/;
-
-function isWhitespaceChar(ch: string): boolean {
-  return WHITESPACE_RE.test(ch);
-}
-
-function matchStickyAt(re: RegExp, text: string, pos: number): RegExpExecArray | null {
-  re.lastIndex = pos;
-
-  return re.exec(text);
-}
-
-function applyWithWordContext(
-  text: string,
-  prevWord: boolean,
-  re: RegExp,
-  replacement: string,
-): string {
-  if (!text) return "";
-
-  // Prefix with "0" (a word character that cannot start any credential trigger) to preserve `\b` state.
-  return prevWord ? `0${text}`.replace(re, replacement).slice(1) : text.replace(re, replacement);
-}
-
-interface QuotedScanResult {
-  closedAt: number;
-  escaped: boolean;
-}
-
-function scanQuotedValue(
-  text: string,
-  start: number,
-  quote: '"' | "'",
-  initialEscaped = false,
-): QuotedScanResult {
-  let escaped = initialEscaped;
-
-  for (let i = start; i < text.length; i++) {
-    const ch = text[i];
-
-    if (escaped) {
-      escaped = false;
-      continue;
-    }
-
-    if (ch === "\\") {
-      escaped = true;
-      continue;
-    }
-
-    if (ch === quote) return { closedAt: i + 1, escaped: false };
-  }
-
-  return { closedAt: -1, escaped };
-}
-
-function findPrefixTail(
-  text: string,
-  minStart: number,
-  prefixes: readonly string[],
-  allowLeadingQuote: boolean,
-  requireBoundary: boolean,
-  prevWord: boolean,
-  waitRe?: RegExp,
-): number {
-  let holdFrom = text.length;
-
-  if (waitRe) {
-    const waitMatch = waitRe.exec(text.slice(minStart));
-
-    if (waitMatch) {
-      const start = minStart + waitMatch.index;
-
-      const boundaryOk =
-        !requireBoundary || (start === 0 ? !prevWord : !isWordChar(text[start - 1]));
-
-      if (boundaryOk) holdFrom = Math.min(holdFrom, start);
-    }
-  }
-
-  const maxCheck = Math.min(text.length - minStart, 16);
-
-  for (let len = maxCheck; len >= 1; len--) {
-    const start = text.length - len;
-    const slice = text.slice(start).toLowerCase();
-
-    if (allowLeadingQuote && (slice === '"' || slice === "'")) {
-      holdFrom = Math.min(holdFrom, start);
-      continue;
-    }
-
-    const hasQuote = slice.startsWith('"') || slice.startsWith("'");
-
-    if (hasQuote && !allowLeadingQuote) continue;
-
-    const unquoted = hasQuote ? slice.slice(1) : slice;
-
-    if (!unquoted) continue;
-
-    const boundaryOk = !requireBoundary || (start === 0 ? !prevWord : !isWordChar(text[start - 1]));
-
-    if (!boundaryOk) continue;
-
-    for (const prefix of prefixes) {
-      if (prefix.startsWith(unquoted)) {
-        holdFrom = Math.min(holdFrom, start);
-        break;
-      }
-    }
-  }
-
-  return holdFrom;
-}
-
-interface StreamStage {
-  push(text: string): string;
-  flush(): string;
-  pending(): string;
-}
-
-function createUrlStage(): StreamStage {
-  let pending = "";
-  let swallowing = false;
-
-  return {
-    push(text: string): string {
-      let input = text;
-      let emitted = "";
-
-      while (input.length > 0 || pending.length > 0) {
-        if (swallowing) {
-          let i = 0;
-
-          while (i < input.length) {
-            const ch = input[i] ?? "";
-
-            if (isWhitespaceChar(ch) || ch === '"' || ch === "'" || ch === "<" || ch === ">") break;
-            i++;
-          }
-
-          if (i === input.length) return emitted;
-          swallowing = false;
-          input = input.slice(i);
-
-          if (!input && !pending) break;
-        }
-
-        if (input) {
-          pending += input;
-          input = "";
-        }
-
-        let openStart = -1;
-        let lastClosedEnd = 0;
-        let pos = 0;
-
-        while (pos < pending.length) {
-          const ch = pending[pos];
-
-          if (ch !== "h" && ch !== "H") {
-            pos++;
-            continue;
-          }
-
-          const m = matchStickyAt(URL_START_RE, pending, pos);
-
-          if (!m) {
-            pos++;
-            continue;
-          }
-
-          let end = pos + m[0].length;
-
-          while (end < pending.length) {
-            const c = pending[end] ?? "";
-
-            if (isWhitespaceChar(c) || c === '"' || c === "'" || c === "<" || c === ">") break;
-            end++;
-          }
-
-          if (end === pending.length) {
-            openStart = pos;
-            break;
-          }
-
-          pos = end;
-          lastClosedEnd = end;
-        }
-
-        if (openStart >= 0) {
-          if (openStart > 0) {
-            emitted += pending.slice(0, openStart).replace(URL_REPLACE_RE, "[URL REDACTED]");
-            pending = pending.slice(openStart);
-          }
-
-          if (pending.length > STREAM_SCRUB_MAX_CARRY) {
-            emitted += "[URL REDACTED]";
-            pending = "";
-            swallowing = true;
-          }
-
-          break;
-        }
-
-        const holdFrom = findPrefixTail(pending, lastClosedEnd, URL_PREFIXES, false, false, false);
-
-        if (holdFrom > 0) {
-          emitted += pending.slice(0, holdFrom).replace(URL_REPLACE_RE, "[URL REDACTED]");
-          pending = pending.slice(holdFrom);
-        }
-
-        break;
-      }
-
-      return emitted;
-    },
-    flush(): string {
-      swallowing = false;
-
-      if (!pending) return "";
-      const rest = pending;
-      pending = "";
-
-      return rest.replace(URL_REPLACE_RE, "[URL REDACTED]");
-    },
-    pending(): string {
-      return pending;
-    },
-  };
-}
-
-type BearerSwallowPhase = "ws" | "open-quote" | "token" | "close-quote";
-
-function createBearerStage(): StreamStage {
-  let pending = "";
-  let prevWord = false;
-  let swallowPhase: BearerSwallowPhase | undefined;
-
-  const emit = (chunk: string) => {
-    if (!chunk) return "";
-    const out = applyWithWordContext(chunk, prevWord, BEARER_REPLACE_RE, "Bearer [REDACTED]");
-    prevWord = isWordChar(chunk[chunk.length - 1]);
-
-    return out;
-  };
-
-  return {
-    push(text: string): string {
-      let input = text;
-      let emitted = "";
-
-      while (input.length > 0 || pending.length > 0) {
-        if (swallowPhase) {
-          let i = 0;
-
-          while (swallowPhase && i < input.length) {
-            const ch = input[i] ?? "";
-
-            if (swallowPhase === "ws") {
-              const wsStart = i;
-
-              while (i < input.length && isWhitespaceChar(input[i] ?? "")) i++;
-
-              if (i > wsStart) {
-                emitted += input.slice(wsStart, i);
-                prevWord = false;
-              }
-
-              if (i === input.length) break;
-
-              const nextCh = input[i] ?? "";
-
-              if (nextCh === "," || nextCh === ";") {
-                swallowPhase = undefined;
-                prevWord = false;
-                break;
-              }
-
-              emitted += "[REDACTED]";
-              prevWord = false;
-              swallowPhase = "open-quote";
-            } else if (swallowPhase === "open-quote") {
-              if (ch === "\\") {
-                i++;
-              } else if (ch === '"' || ch === "'") {
-                i++;
-                swallowPhase = "token";
-              } else {
-                swallowPhase = "token";
-              }
-            } else if (swallowPhase === "token") {
-              if (
-                isWhitespaceChar(ch) ||
-                ch === '"' ||
-                ch === "'" ||
-                ch === "\\" ||
-                ch === "," ||
-                ch === ";"
-              ) {
-                swallowPhase = "close-quote";
-              } else {
-                i++;
-              }
-            } else if (ch === "\\") {
-              i++;
-            } else if (ch === '"' || ch === "'") {
-              i++;
-              swallowPhase = undefined;
-              prevWord = false;
-            } else {
-              swallowPhase = undefined;
-              prevWord = false;
-            }
-          }
-
-          if (swallowPhase) return emitted;
-          input = input.slice(i);
-
-          if (!input && !pending) break;
-        }
-
-        if (input) {
-          pending += input;
-          input = "";
-        }
-
-        let openStart = -1;
-        let openPhase: BearerSwallowPhase = "token";
-        let lastClosedEnd = 0;
-        let pos = 0;
-
-        while (pos < pending.length) {
-          const ch = pending[pos];
-
-          if (ch !== "b" && ch !== "B") {
-            pos++;
-            continue;
-          }
-
-          const atBoundary = pos === 0 ? !prevWord : !isWordChar(pending[pos - 1]);
-
-          if (!atBoundary) {
-            pos++;
-            continue;
-          }
-
-          const m = matchStickyAt(BEARER_HEADER_RE, pending, pos);
-
-          if (!m) {
-            pos++;
-            continue;
-          }
-
-          let end = pos + m[0].length;
-
-          if (end === pending.length) {
-            openStart = pos;
-            openPhase = "ws";
-            break;
-          }
-
-          while (end < pending.length && pending[end] === "\\") end++;
-
-          if (end === pending.length) {
-            openStart = pos;
-            openPhase = "open-quote";
-            break;
-          }
-
-          if (pending[end] === '"' || pending[end] === "'") end++;
-
-          if (end === pending.length) {
-            openStart = pos;
-            openPhase = "token";
-            break;
-          }
-
-          while (end < pending.length) {
-            const c = pending[end] ?? "";
-
-            if (
-              isWhitespaceChar(c) ||
-              c === '"' ||
-              c === "'" ||
-              c === "\\" ||
-              c === "," ||
-              c === ";"
-            )
-              break;
-            end++;
-          }
-
-          if (end === pending.length) {
-            openStart = pos;
-            openPhase = "token";
-            break;
-          }
-
-          while (end < pending.length && pending[end] === "\\") end++;
-
-          if (end === pending.length) {
-            openStart = pos;
-            openPhase = "close-quote";
-            break;
-          }
-
-          if (pending[end] === '"' || pending[end] === "'") end++;
-
-          pos = end;
-          lastClosedEnd = end;
-        }
-
-        if (openStart >= 0) {
-          if (openStart > 0) {
-            emitted += emit(pending.slice(0, openStart));
-            pending = pending.slice(openStart);
-          }
-
-          if (pending.length > STREAM_SCRUB_MAX_CARRY) {
-            if (openPhase === "ws") {
-              emitted += pending;
-              pending = "";
-              prevWord = false;
-              swallowPhase = "ws";
-            } else {
-              emitted += "Bearer [REDACTED]";
-              pending = "";
-              prevWord = false;
-              swallowPhase = openPhase;
-            }
-          }
-
-          break;
-        }
-
-        const holdFrom = findPrefixTail(
-          pending,
-          lastClosedEnd,
-          BEARER_PREFIXES,
-          false,
-          true,
-          prevWord,
-          BEARER_WAIT_RE,
-        );
-
-        if (holdFrom > 0) {
-          emitted += emit(pending.slice(0, holdFrom));
-          pending = pending.slice(holdFrom);
-        }
-
-        break;
-      }
-
-      return emitted;
-    },
-    flush(): string {
-      swallowPhase = undefined;
-
-      if (!pending) return "";
-      const rest = pending;
-      pending = "";
-
-      return emit(rest);
-    },
-    pending(): string {
-      return pending;
-    },
-  };
-}
-
-type KvSwallowState =
-  | { kind: "after-key-ws" }
-  | { kind: "kv-ws" }
-  | { kind: "quoted"; quote: '"' | "'"; escaped: boolean }
-  | { kind: "unquoted" };
-
-type KvOpen =
-  | { kind: "kv-ws"; start: number }
-  | { kind: "quoted"; start: number; prefixEnd: number; quote: '"' | "'"; escaped: boolean }
-  | { kind: "unquoted"; start: number; prefixEnd: number };
-
-interface KvScanResult {
-  emitted: string;
-  rest: string;
-  open?: KvOpen;
-}
-
-function createKvStage(config: {
-  headerRe: RegExp;
-  waitRe: RegExp;
-  prefixes: readonly string[];
-  allowLeadingQuote: boolean;
-  requireBoundary: boolean;
-  lineMode: boolean;
-  leadChars: string;
-}): StreamStage {
-  let pending = "";
-  let prevWord = false;
-  let swallow: KvSwallowState | undefined;
-
-  const scan = (src: string, isFinal: boolean): KvScanResult => {
-    let out = "";
-    let cursor = 0;
-    let lastClosedEnd = 0;
-    let pos = 0;
-
-    while (pos < src.length) {
-      const lead = src[pos] ?? "";
-
-      if (!config.leadChars.includes(lead)) {
-        pos++;
-        continue;
-      }
-
-      const boundaryOk =
-        !config.requireBoundary || (pos === 0 ? !prevWord : !isWordChar(src[pos - 1]));
-
-      if (!boundaryOk) {
-        pos++;
-        continue;
-      }
-
-      const m = matchStickyAt(config.headerRe, src, pos);
-
-      if (!m) {
-        pos++;
-        continue;
-      }
-
-      const valStart = pos + m[0].length;
-
-      if (valStart === src.length) {
-        if (!isFinal) {
-          out += src.slice(cursor, pos);
-
-          if (pos > cursor) prevWord = isWordChar(src[pos - 1]);
-
-          return { emitted: out, rest: src.slice(pos), open: { kind: "kv-ws", start: 0 } };
-        }
-
-        pos = valStart;
-        lastClosedEnd = valStart;
-        continue;
-      }
-
-      const first = src[valStart];
-
-      if (first === '"' || first === "'") {
-        const scanned = scanQuotedValue(src, valStart + 1, first);
-
-        if (scanned.closedAt >= 0) {
-          out += `${src.slice(cursor, valStart)}[REDACTED]`;
-          prevWord = false;
-          cursor = scanned.closedAt;
-          pos = scanned.closedAt;
-          lastClosedEnd = scanned.closedAt;
-          continue;
-        }
-
-        if (!isFinal) {
-          out += src.slice(cursor, pos);
-
-          if (pos > cursor) prevWord = isWordChar(src[pos - 1]);
-
-          return {
-            emitted: out,
-            rest: src.slice(pos),
-            open: {
-              kind: "quoted",
-              start: 0,
-              prefixEnd: valStart - pos,
-              quote: first,
-              escaped: scanned.escaped,
-            },
-          };
-        }
-        // Unclosed quote at EOF falls through to unquoted value matching (matching scrubCredentials).
-      }
-
-      let end = valStart;
-
-      while (end < src.length) {
-        const c = src[end] ?? "";
-
-        if (config.lineMode) {
-          if (c === "\r" || c === "\n" || c === ";") break;
-        } else if (isWhitespaceChar(c) || c === "," || c === ";") {
-          break;
-        }
-
-        end++;
-      }
-
-      if (end === valStart) {
-        pos = valStart;
-        lastClosedEnd = valStart;
-        continue;
-      }
-
-      if (end === src.length && !isFinal) {
-        out += src.slice(cursor, pos);
-
-        if (pos > cursor) prevWord = isWordChar(src[pos - 1]);
-
-        return {
-          emitted: out,
-          rest: src.slice(pos),
-          open: { kind: "unquoted", start: 0, prefixEnd: valStart - pos },
-        };
-      }
-
-      out += `${src.slice(cursor, valStart)}[REDACTED]`;
-      prevWord = false;
-      cursor = end;
-      pos = end;
-      lastClosedEnd = end;
-    }
-
-    if (isFinal) {
-      out += src.slice(cursor);
-
-      if (src.length > cursor) prevWord = isWordChar(src[src.length - 1]);
-
-      return { emitted: out, rest: "" };
-    }
-
-    const holdFrom = findPrefixTail(
-      src,
-      lastClosedEnd,
-      config.prefixes,
-      config.allowLeadingQuote,
-      config.requireBoundary,
-      prevWord,
-      config.waitRe,
-    );
-
-    if (holdFrom > cursor) {
-      out += src.slice(cursor, holdFrom);
-      prevWord = isWordChar(src[holdFrom - 1]);
-    } else if (holdFrom === cursor && cursor > 0) {
-      prevWord = false;
-    }
-
-    return { emitted: out, rest: src.slice(holdFrom) };
-  };
-
-  return {
-    push(text: string): string {
-      let input = text;
-      let emitted = "";
-
-      while (input.length > 0 || pending.length > 0) {
-        if (swallow) {
-          if (swallow.kind === "after-key-ws") {
-            let i = 0;
-
-            while (i < input.length && isWhitespaceChar(input[i] ?? "")) i++;
-
-            if (i === input.length) {
-              emitted += input;
-              prevWord = isWordChar(input[input.length - 1]);
-
-              return emitted;
-            }
-
-            const ch = input[i];
-
-            if (ch === ":" || ch === "=") {
-              emitted += input.slice(0, i + 1);
-              prevWord = false;
-              swallow = { kind: "kv-ws" };
-              input = input.slice(i + 1);
-              continue;
-            }
-
-            emitted += input.slice(0, i);
-            prevWord = i > 0 ? false : prevWord;
-            swallow = undefined;
-            input = input.slice(i);
-
-            if (!input && !pending) break;
-            continue;
-          }
-
-          if (swallow.kind === "kv-ws") {
-            let i = 0;
-
-            while (i < input.length && isWhitespaceChar(input[i] ?? "")) i++;
-
-            if (i === input.length) {
-              emitted += input;
-              prevWord = false;
-
-              return emitted;
-            }
-
-            const ch = input[i];
-
-            if (ch === ";" || (!config.lineMode && ch === ",")) {
-              emitted += input.slice(0, i);
-              prevWord = false;
-              swallow = undefined;
-              input = input.slice(i);
-
-              if (!input && !pending) break;
-              continue;
-            }
-
-            if (ch === '"' || ch === "'") {
-              emitted += `${input.slice(0, i)}[REDACTED]`;
-              prevWord = false;
-              swallow = { kind: "quoted", quote: ch, escaped: false };
-              input = input.slice(i + 1);
-              continue;
-            }
-
-            emitted += `${input.slice(0, i)}[REDACTED]`;
-            prevWord = false;
-            swallow = { kind: "unquoted" };
-            input = input.slice(i);
-            continue;
-          }
-
-          if (swallow.kind === "quoted") {
-            const scanned = scanQuotedValue(input, 0, swallow.quote, swallow.escaped);
-
-            if (scanned.closedAt < 0) {
-              swallow = { kind: "quoted", quote: swallow.quote, escaped: scanned.escaped };
-
-              return emitted;
-            }
-
-            swallow = undefined;
-            prevWord = false;
-            input = input.slice(scanned.closedAt);
-
-            if (!input && !pending) break;
-            continue;
-          }
-
-          let i = 0;
-
-          while (i < input.length) {
-            const ch = input[i] ?? "";
-
-            if (config.lineMode) {
-              if (ch === "\r" || ch === "\n" || ch === ";") break;
-            } else if (isWhitespaceChar(ch) || ch === "," || ch === ";") {
-              break;
-            }
-
-            i++;
-          }
-
-          if (i === input.length) return emitted;
-          swallow = undefined;
-          prevWord = false;
-          input = input.slice(i);
-
-          if (!input && !pending) break;
-        }
-
-        if (input) {
-          pending += input;
-          input = "";
-        }
-
-        const scanned = scan(pending, false);
-        emitted += scanned.emitted;
-        pending = scanned.rest;
-
-        if (scanned.open) {
-          if (pending.length <= STREAM_SCRUB_MAX_CARRY) break;
-
-          if (scanned.open.kind === "kv-ws") {
-            emitted += pending;
-            pending = "";
-            prevWord = false;
-            swallow = { kind: "kv-ws" };
-          } else if (scanned.open.kind === "quoted") {
-            emitted += `${pending.slice(0, scanned.open.prefixEnd)}[REDACTED]`;
-            pending = "";
-            prevWord = false;
-            swallow = {
-              kind: "quoted",
-              quote: scanned.open.quote,
-              escaped: scanned.open.escaped,
-            };
-          } else {
-            emitted += `${pending.slice(0, scanned.open.prefixEnd)}[REDACTED]`;
-            pending = "";
-            prevWord = false;
-            swallow = { kind: "unquoted" };
-          }
-
-          break;
-        }
-
-        if (pending.length > STREAM_SCRUB_MAX_CARRY) {
-          emitted += pending;
-          pending = "";
-          prevWord = false;
-          swallow = { kind: "after-key-ws" };
-        }
-
-        break;
-      }
-
-      return emitted;
-    },
-    flush(): string {
-      swallow = undefined;
-
-      if (!pending) return "";
-      const rest = pending;
-      pending = "";
-
-      return scan(rest, true).emitted;
-    },
-    pending(): string {
-      return pending;
-    },
-  };
-}
-
-function createLineScrubber(scrubSecrets: (text: string) => string) {
-  const stages: StreamStage[] = [
-    createUrlStage(),
-    createKvStage({
-      headerRe: AUTH_HEADER_RE,
-      waitRe: AUTH_WAIT_RE,
-      prefixes: AUTH_PREFIXES,
-      allowLeadingQuote: false,
-      requireBoundary: true,
-      lineMode: true,
-      leadChars: "aA",
-    }),
-    createBearerStage(),
-    createKvStage({
-      headerRe: KV_HEADER_RE,
-      waitRe: KV_WAIT_RE,
-      prefixes: KV_PREFIXES,
-      allowLeadingQuote: true,
-      requireBoundary: false,
-      lineMode: false,
-      leadChars: `aAtTpPsS"'`,
-    }),
-  ];
-
-  return {
-    push(text: string): string {
-      let current = text;
-
-      for (const stage of stages) {
-        if (!current) return "";
-        current = stage.push(current);
-      }
-
-      return current ? scrubSecrets(current) : "";
-    },
-    flush(): string {
-      let current = "";
-
-      for (const stage of stages) {
-        const pushed = current ? stage.push(current) : "";
-        const flushed = stage.flush();
-        current = pushed + flushed;
-      }
-
-      return current ? scrubSecrets(current) : "";
-    },
-    pending(): string {
-      // Downstream stages hold older text than upstream stages, so reverse order is chronological.
-      let out = "";
-
-      for (let i = stages.length - 1; i >= 0; i--) {
-        out += stages[i]?.pending() ?? "";
-      }
-
-      return out;
-    },
-  };
-}
-
-const JSON_OUTPUT_MAX_BYTES = 1_048_576;
-
-interface CollectedJsonOutput {
-  stdout: string;
-  stderr: string;
-  output: string;
-  truncated: boolean;
-}
-
-type OutputQueueItem =
-  | { kind: "ready"; text: string; bytes: number }
-  | { kind: "skipped"; bytes: number }
-  | { kind: "slot"; stream: "stdout" | "stderr"; held: string; resolved?: string };
-
-type OutputSlotItem = Extract<OutputQueueItem, { kind: "slot" }>;
-
-const JSON_COMBINED_MAX_BYTES = JSON_OUTPUT_MAX_BYTES * 2;
-const JSON_QUEUE_COMPACT_THRESHOLD = JSON_COMBINED_MAX_BYTES + 65_536;
-
-function isHighSurrogate(code: number): boolean {
-  return code >= 0xd800 && code <= 0xdbff;
-}
-
-function isLowSurrogate(code: number): boolean {
-  return code >= 0xdc00 && code <= 0xdfff;
-}
-
-function splitResolvedPrefix(emitted: string, rawChunk: string): number {
-  if (!emitted) return 0;
-
-  // At flush (rawChunk === ""), the entire emission came from previously held text.
-  if (!rawChunk) return emitted.length;
-
-  const redactedIdx = emitted.indexOf("[REDACTED]");
-  const urlIdx = emitted.indexOf("[URL REDACTED]");
-
-  let firstEnd = -1;
-
-  if (redactedIdx >= 0) firstEnd = redactedIdx + "[REDACTED]".length;
-
-  if (urlIdx >= 0) {
-    const urlEnd = urlIdx + "[URL REDACTED]".length;
-
-    if (firstEnd < 0 || urlEnd < firstEnd) firstEnd = urlEnd;
-  }
-
-  if (firstEnd >= 0) return firstEnd;
-
-  const maxSuffix = Math.min(emitted.length, rawChunk.length);
-  let suffixLen = 0;
-
-  while (
-    suffixLen < maxSuffix &&
-    emitted.charCodeAt(emitted.length - 1 - suffixLen) ===
-      rawChunk.charCodeAt(rawChunk.length - 1 - suffixLen)
-  ) {
-    suffixLen++;
-  }
-
-  return emitted.length - suffixLen;
-}
-
-function attachJsonCollector(
-  box: SandboxBase<unknown>,
-  handle: Parameters<typeof subscribeRunChunks>[0],
-  scrub: (text: string) => string,
-) {
-  const stdout = new BufferCap(JSON_OUTPUT_MAX_BYTES);
-  const stderr = new BufferCap(JSON_OUTPUT_MAX_BYTES);
-  const output = new BufferCap(JSON_COMBINED_MAX_BYTES);
-  const stdoutScrubber = createLineScrubber(scrub);
-  const stderrScrubber = createLineScrubber(scrub);
-  const outputQueue: OutputQueueItem[] = [];
-
-  const openSlotsByStream: Record<"stdout" | "stderr", OutputSlotItem[]> = {
-    stdout: [],
-    stderr: [],
-  };
-
-  let queuedReadyBytes = 0;
-  let queuedResolvedBytes = 0;
-
-  const resolveSlot = (slot: OutputSlotItem, text: string) => {
-    slot.held = "";
-    slot.resolved = text;
-
-    if (text) queuedResolvedBytes += Buffer.byteLength(text, "utf8");
-  };
-
-  const compactDeferredQueue = () => {
-    // 1. Convert resolved slots into ready strings and coalesce contiguous ready runs BEFORE
-    //    UTF-8 encoding so surrogate pairs split across chunks or resolved slots stay intact.
-    const merged: OutputQueueItem[] = [];
-    let mergedReadyBytes = 0;
-    let runParts: string[] = [];
-
-    const flushRun = () => {
-      if (runParts.length === 0) return;
-      const text = runParts.length === 1 ? (runParts[0] ?? "") : runParts.join("");
-      runParts = [];
-
-      if (!text) return;
-      const bytes = Buffer.byteLength(text, "utf8");
-      merged.push({ kind: "ready", text, bytes });
-      mergedReadyBytes += bytes;
-    };
-
-    for (const item of outputQueue) {
-      if (item.kind === "ready") {
-        if (item.text) runParts.push(item.text);
-        continue;
-      }
-
-      if (item.kind === "slot" && item.resolved !== undefined) {
-        if (item.resolved) runParts.push(item.resolved);
-        continue;
-      }
-
-      flushRun();
-      merged.push(item);
-    }
-
-    flushRun();
-    queuedResolvedBytes = 0;
-
-    if (mergedReadyBytes <= JSON_COMBINED_MAX_BYTES) {
-      outputQueue.length = 0;
-
-      for (const item of merged) outputQueue.push(item);
-      queuedReadyBytes = mergedReadyBytes;
-
-      return;
-    }
-
-    // Preserve a trailing high surrogate at the very end of the queue across UTF-8 compaction
-    // so a matching low surrogate in the next chunk still reassembles the original code point.
-    let trailingHi = "";
-    const lastMerged = merged[merged.length - 1];
-
-    if (
-      lastMerged &&
-      lastMerged.kind === "ready" &&
-      lastMerged.text.length > 0 &&
-      isHighSurrogate(lastMerged.text.charCodeAt(lastMerged.text.length - 1))
-    ) {
-      trailingHi = lastMerged.text.slice(-1);
-      lastMerged.text = lastMerged.text.slice(0, -1);
-      lastMerged.bytes -= 3;
-      mergedReadyBytes -= 3;
-
-      if (lastMerged.text.length === 0) merged.pop();
-    }
-
-    const headKeep = JSON_OUTPUT_MAX_BYTES;
-    const tailSkipTarget = Math.max(headKeep, mergedReadyBytes - JSON_OUTPUT_MAX_BYTES);
-    let seenReady = 0;
-    const nextQueue: OutputQueueItem[] = [];
-    let nextReadyBytes = 0;
-
-    const pushSkipped = (bytes: number) => {
-      if (bytes <= 0) return;
-      const prev = nextQueue[nextQueue.length - 1];
-
-      if (prev && prev.kind === "skipped") prev.bytes += bytes;
-      else nextQueue.push({ kind: "skipped", bytes });
-    };
-
-    const pushReadySlice = (slice: Buffer) => {
-      if (slice.length === 0) return;
-      const text = slice.toString("utf8");
-      const bytes = slice.length;
-      const prev = nextQueue[nextQueue.length - 1];
-
-      if (prev && prev.kind === "ready") {
-        prev.text += text;
-        prev.bytes += bytes;
-      } else {
-        nextQueue.push({ kind: "ready", text, bytes });
-      }
-
-      nextReadyBytes += bytes;
-    };
-
-    for (const item of merged) {
-      if (item.kind === "slot") {
-        nextQueue.push(item);
-        continue;
-      }
-
-      if (item.kind === "skipped") {
-        pushSkipped(item.bytes);
-        continue;
-      }
-
-      const buf = Buffer.from(item.text, "utf8");
-      const len = buf.length;
-      const start = seenReady;
-      const end = start + len;
-      seenReady = end;
-
-      let keepHeadEnd = Math.max(0, Math.min(len, headKeep - start));
-      let keepTailStart = Math.max(keepHeadEnd, Math.min(len, tailSkipTarget - start));
-
-      // Keep slices on UTF-8 code-point boundaries so Buffer -> string conversion is lossless.
-      while (keepHeadEnd < len && ((buf[keepHeadEnd] ?? 0) & 0xc0) === 0x80) keepHeadEnd++;
-
-      if (keepTailStart < keepHeadEnd) keepTailStart = keepHeadEnd;
-
-      while (keepTailStart > keepHeadEnd && ((buf[keepTailStart] ?? 0) & 0xc0) === 0x80)
-        keepTailStart--;
-
-      if (keepHeadEnd > 0) pushReadySlice(buf.subarray(0, keepHeadEnd));
-
-      if (keepTailStart > keepHeadEnd) pushSkipped(keepTailStart - keepHeadEnd);
-
-      if (keepTailStart < len) pushReadySlice(buf.subarray(keepTailStart));
-    }
-
-    if (trailingHi) {
-      const prev = nextQueue[nextQueue.length - 1];
-
-      if (prev && prev.kind === "ready") {
-        prev.text += trailingHi;
-        prev.bytes += 3;
-      } else {
-        nextQueue.push({ kind: "ready", text: trailingHi, bytes: 3 });
-      }
-
-      nextReadyBytes += 3;
-    }
-
-    outputQueue.length = 0;
-
-    for (const item of nextQueue) outputQueue.push(item);
-    queuedReadyBytes = nextReadyBytes;
-  };
-
-  const maybeCompact = () => {
-    if (
-      queuedReadyBytes + queuedResolvedBytes > JSON_QUEUE_COMPACT_THRESHOLD ||
-      outputQueue.length > 512
-    ) {
-      compactDeferredQueue();
-    }
-  };
-
-  const appendReady = (text: string) => {
-    if (!text) return;
-
-    if (outputQueue.length === 0) {
-      output.add(text);
-
-      return;
-    }
-
-    let chunk = text;
-    const last = outputQueue[outputQueue.length - 1];
-
-    // Carry a trailing high surrogate from the previous ready item so split surrogate pairs stay intact.
-    if (
-      last &&
-      last.kind === "ready" &&
-      last.text.length > 0 &&
-      isHighSurrogate(last.text.charCodeAt(last.text.length - 1)) &&
-      isLowSurrogate(chunk.charCodeAt(0))
-    ) {
-      const hi = last.text.slice(-1);
-      last.text = last.text.slice(0, -1);
-      last.bytes -= 3;
-      queuedReadyBytes -= 3;
-
-      if (last.text.length === 0) outputQueue.pop();
-      chunk = hi + chunk;
-    }
-
-    const bytes = Buffer.byteLength(chunk, "utf8");
-    const prev = outputQueue[outputQueue.length - 1];
-
-    if (prev && prev.kind === "ready" && prev.bytes + bytes <= 65_536) {
-      prev.text += chunk;
-      prev.bytes += bytes;
-    } else {
-      outputQueue.push({ kind: "ready", text: chunk, bytes });
-    }
-
-    queuedReadyBytes += bytes;
-    maybeCompact();
-  };
-
-  const pushSlot = (stream: "stdout" | "stderr", held: string) => {
-    const slot: OutputSlotItem = { kind: "slot", stream, held };
-    outputQueue.push(slot);
-    openSlotsByStream[stream].push(slot);
-    maybeCompact();
-  };
-
-  const drainQueue = () => {
-    let headIdx = 0;
-
-    while (headIdx < outputQueue.length) {
-      const head = outputQueue[headIdx];
-
-      if (!head) break;
-
-      if (head.kind === "ready") {
-        queuedReadyBytes -= head.bytes;
-
-        if (head.text) output.add(head.text);
-        headIdx++;
-        continue;
-      }
-
-      if (head.kind === "skipped") {
-        output.total += head.bytes;
-        headIdx++;
-        continue;
-      }
-
-      if (head.resolved === undefined) break;
-
-      if (head.resolved) {
-        queuedResolvedBytes -= Buffer.byteLength(head.resolved, "utf8");
-        output.add(head.resolved);
-      }
-
-      headIdx++;
-    }
-
-    if (headIdx > 0) outputQueue.splice(0, headIdx);
-    maybeCompact();
-  };
-
-  const recordCombined = (
-    stream: "stdout" | "stderr",
-    rawChunk: string,
-    emitted: string,
-    newPending: string,
-  ) => {
-    const openSlots = openSlotsByStream[stream];
-    let rest = emitted;
-
-    while (openSlots.length > 0 && rest.length > 0) {
-      const slot = openSlots[0];
-
-      if (!slot || !rest.startsWith(slot.held)) break;
-      const matched = slot.held;
-      resolveSlot(slot, matched);
-      rest = rest.slice(matched.length);
-      openSlots.shift();
-    }
-
-    if (newPending.length === 0) {
-      if (openSlots.length > 0) {
-        const splitAt = splitResolvedPrefix(rest, rawChunk);
-        const first = openSlots[0];
-
-        if (first) resolveSlot(first, rest.slice(0, splitAt));
-
-        for (let i = 1; i < openSlots.length; i++) {
-          const extra = openSlots[i];
-
-          if (extra) resolveSlot(extra, "");
-        }
-
-        openSlots.length = 0;
-        rest = rest.slice(splitAt);
-      }
-
-      appendReady(rest);
-      drainQueue();
-
-      return;
-    }
-
-    if (openSlots.length > 0) {
-      if (rest.length > 0) {
-        const rawPrefix =
-          rawChunk.endsWith(newPending) && newPending.length <= rawChunk.length
-            ? rawChunk.slice(0, rawChunk.length - newPending.length)
-            : rawChunk;
-
-        const splitAt = splitResolvedPrefix(rest, rawPrefix);
-        const first = openSlots[0];
-
-        if (first) resolveSlot(first, rest.slice(0, splitAt));
-
-        for (let i = 1; i < openSlots.length; i++) {
-          const extra = openSlots[i];
-
-          if (extra) resolveSlot(extra, "");
-        }
-
-        openSlots.length = 0;
-        appendReady(rest.slice(splitAt));
-        pushSlot(stream, newPending);
-      } else {
-        let existingLen = 0;
-
-        for (const slot of openSlots) existingLen += slot.held.length;
-
-        if (newPending.length > existingLen) {
-          pushSlot(stream, newPending.slice(existingLen));
-        }
-      }
-
-      drainQueue();
-
-      return;
-    }
-
-    appendReady(rest);
-    pushSlot(stream, newPending);
-    drainQueue();
-  };
-
-  const vtFilter = toolOutputFilter(box, (chunk) => {
-    const scrubber = chunk.stream === "stdout" ? stdoutScrubber : stderrScrubber;
-    const streamScrubbed = scrubber.push(chunk.text);
-
-    if (streamScrubbed) (chunk.stream === "stdout" ? stdout : stderr).add(streamScrubbed);
-
-    recordCombined(chunk.stream, chunk.text, streamScrubbed, scrubber.pending());
-  });
-
-  const unsubscribe = subscribeRunChunks(handle, (chunk) => {
-    vtFilter.push(chunk);
-  });
-
-  if (!unsubscribe) return undefined;
-
-  return {
-    finish(): CollectedJsonOutput {
-      unsubscribe();
-      vtFilter.flush();
-
-      const stdoutTail = stdoutScrubber.flush();
-
-      if (stdoutTail) stdout.add(stdoutTail);
-
-      recordCombined("stdout", "", stdoutTail, "");
-
-      const stderrTail = stderrScrubber.flush();
-
-      if (stderrTail) stderr.add(stderrTail);
-
-      recordCombined("stderr", "", stderrTail, "");
-
-      return {
-        stdout: stdout.text(),
-        stderr: stderr.text(),
-        output: output.text(),
-        truncated:
-          stdout.truncated ||
-          stderr.truncated ||
-          output.truncated ||
-          vtFilter.truncated ||
-          runRedactorTruncated(handle),
-      };
-    },
-    dispose() {
-      unsubscribe();
-    },
-  };
-}
-
-async function streamScrubbedOutput(
-  box: SandboxBase<unknown>,
-  handle: AsyncIterable<{ stream: "stdout" | "stderr"; text: string }>,
-  scrub: (text: string) => string,
-  io: CliIo,
-  linked: { controller: AbortController },
-): Promise<boolean> {
-  const stdoutScrubber = createLineScrubber(scrub);
-  const stderrScrubber = createLineScrubber(scrub);
-  const normalized: { stream: "stdout" | "stderr"; text: string }[] = [];
-
-  const vtFilter = toolOutputFilter(box, (chunk) => {
-    normalized.push(chunk);
-  });
-
-  let brokenPipe = false;
-
-  const emit = async (stream: "stdout" | "stderr", text: string): Promise<boolean> => {
-    if (!text) return true;
-
-    const keptGoing = await writeChunkWithBackpressure(
-      stream === "stderr" ? io.stderr : io.stdout,
-      text,
-      linked.controller.signal,
-    );
-
-    if (!keptGoing) {
-      if (!io.signal?.aborted) brokenPipe = true;
-      linked.controller.abort();
-
-      return false;
-    }
-
-    return true;
-  };
-
-  const drainNormalized = async (): Promise<boolean> => {
-    while (normalized.length > 0) {
-      const next = normalized.shift();
-
-      if (!next) continue;
-      const scrubber = next.stream === "stderr" ? stderrScrubber : stdoutScrubber;
-      const safeChunk = scrubber.push(next.text);
-
-      if (!(await emit(next.stream, safeChunk))) return false;
-    }
-
-    return true;
-  };
-
-  for await (const chunk of handle) {
-    vtFilter.push(chunk);
-
-    if (!(await drainNormalized())) break;
-  }
-
-  if (!linked.controller.signal.aborted) {
-    vtFilter.flush();
-
-    if (await drainNormalized()) {
-      if (await emit("stdout", stdoutScrubber.flush())) {
-        await emit("stderr", stderrScrubber.flush());
-      }
-    }
-  }
-
-  return brokenPipe;
-}
-
-async function writeChunkWithBackpressure(
-  write: (text: string) => boolean | void | Promise<boolean | void>,
-  text: string,
-  signal: AbortSignal | undefined,
-): Promise<boolean> {
-  if (signal?.aborted) return false;
-
-  let onAbort: (() => void) | undefined;
-  let aborted: Promise<"aborted"> | undefined;
-
-  // Register the abort listener BEFORE invoking write() so a writer that triggers signal.abort()
-  // synchronously while returning a pending Promise still unblocks immediately.
-  if (signal) {
-    aborted = new Promise<"aborted">((resolve) => {
-      onAbort = () => resolve("aborted");
-      signal.addEventListener("abort", onAbort, { once: true });
-    });
-  }
-
-  try {
-    let outcome: boolean | void | Promise<boolean | void>;
-
-    try {
-      outcome = write(text);
-    } catch {
-      return false;
-    }
-
-    if (!(outcome instanceof Promise)) return outcome !== false && !signal?.aborted;
-
-    if (!signal || !aborted) {
-      try {
-        const result = await outcome;
-
-        return result !== false;
-      } catch {
-        return false;
-      }
-    }
-
-    const settled = await Promise.race([
-      outcome.then(
-        (result) => (result === false ? ("closed" as const) : ("ok" as const)),
-        () => "error" as const,
-      ),
-      aborted,
-    ]);
-
-    return settled === "ok" && !signal.aborted;
-  } finally {
-    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
-  }
-}
-
-function linkSignals(
-  signal: AbortSignal | undefined,
-  secondary?: AbortSignal,
-  onSecondary?: () => void,
-) {
+/** One AbortController that fires on any of the given signals. */
+function anySignal(...signals: (AbortSignal | undefined)[]) {
   const controller = new AbortController();
-  const cleanups: (() => void)[] = [];
+  const abort = () => controller.abort();
 
-  const attach = (source: AbortSignal | undefined, hook?: () => void) => {
-    if (!source) return;
-
-    if (source.aborted) {
-      hook?.();
-      controller.abort();
-
-      return;
-    }
-
-    const onAbort = () => {
-      hook?.();
-      controller.abort();
-    };
-
-    source.addEventListener("abort", onAbort, { once: true });
-    cleanups.push(() => source.removeEventListener("abort", onAbort));
-  };
-
-  attach(signal);
-  attach(secondary, onSecondary);
+  for (const signal of signals) {
+    if (signal?.aborted) controller.abort();
+    else signal?.addEventListener("abort", abort, { once: true });
+  }
 
   return {
-    controller,
-    dispose: () => {
-      for (const cleanup of cleanups) cleanup();
-    },
+    signal: controller.signal,
+    abort: abort,
+    dispose: () => signals.forEach((signal) => signal?.removeEventListener("abort", abort)),
   };
-}
-
-/** Flush final `--json` output without hanging on SIGTERM when stdout is full/blocked. */
-async function writeFinalJsonOutput(
-  write: (text: string) => boolean | void | Promise<boolean | void>,
-  text: string,
-  signal: AbortSignal | undefined,
-  alreadyAborted: boolean,
-): Promise<boolean> {
-  if (!alreadyAborted) return writeChunkWithBackpressure(write, text, signal);
-
-  let timer: ReturnType<typeof setTimeout> | undefined;
-
-  const grace = new Promise<boolean>((resolve) => {
-    timer = setTimeout(() => resolve(false), 100);
-    timer.unref?.();
-  });
-
-  try {
-    return await Promise.race([writeChunkWithBackpressure(write, text, undefined), grace]);
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-  }
 }
 
 /** Run the `sandbox-sdk` CLI with injected I/O. Returns exit code (0 ok, 1/exitCode failure, 2 usage). */
@@ -2159,10 +590,80 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
   const scrubHost = (text: string) => scrubCredentials(redactor.text(stripVtSequences(text)));
   const cleanupBaseline = unconfirmedCleanupCount();
 
-  const writeOut = (text: string) => writeChunkWithBackpressure(io.stdout, text, io.signal);
+  /** Writes and reports whether the output is still open (`false` means the reader went away). */
+  const writeOut = async (text: string) => (await io.stdout(text)) !== false;
+  const writeErr = async (text: string) => (await io.stderr(text)) !== false;
 
-  const writeErr = (text: string, signal: AbortSignal | undefined = io.signal) =>
-    writeFinalJsonOutput(io.stderr, text, signal, Boolean(signal?.aborted));
+  const secretsOption = (secrets: Record<string, string>) =>
+    Object.keys(secrets).length ? secrets : undefined;
+
+  /** Streams or collects one command's output, then reports it. Shared by `run` and `exec`. */
+  async function runCommand(
+    box: Sandbox,
+    command: string,
+    options: { cwd?: string; env?: Record<string, string>; timeoutMs?: number },
+    json: boolean,
+    extra: JsonObject,
+  ): Promise<number> {
+    const scrub = (text: string) => scrubCredentials(redactor.text(redactToolText(box, text)));
+    const linked = anySignal(io.signal, io.outputClosed);
+    let brokenPipe = Boolean(io.outputClosed?.aborted);
+
+    try {
+      const handle = box.run(command, { ...options, signal: linked.signal });
+
+      // Chunks arrive already redacted by the sandbox handle; the CLI redactor adds --secret-env values.
+      if (!json)
+        for await (const chunk of handle) {
+          const text = redactor.text(chunk.text);
+          const open = await (chunk.stream === "stderr" ? writeErr(text) : writeOut(text));
+
+          if (!open) {
+            // Nobody is reading: stop the command rather than run it to completion.
+            brokenPipe = true;
+            linked.abort();
+            break;
+          }
+        }
+
+      const result = await handle;
+      const aborted = Boolean(io.signal?.aborted);
+
+      if (json) {
+        const payload = scrubJsonValue(
+          {
+            provider: box.provider,
+            sandboxId: box.id,
+            ...extra,
+            result: {
+              ok: result.ok,
+              exitCode: result.exitCode,
+              stdout: result.stdout,
+              stderr: result.stderr,
+              output: result.output,
+              durationMs: result.durationMs,
+              truncated: result.truncated,
+              timedOut: result.timedOut && !aborted,
+              aborted,
+              cwd: result.cwd,
+              command: result.command,
+            },
+          },
+          scrub,
+        );
+
+        if (!(await writeOut(`${JSON.stringify(payload, null, 2)}\n`))) brokenPipe = true;
+      }
+
+      if (aborted) return 130;
+
+      if (brokenPipe || io.outputClosed?.aborted) return 141;
+
+      return exitCodeOf(result);
+    } finally {
+      linked.dispose();
+    }
+  }
 
   try {
     const args = parseArgs(argv);
@@ -2313,24 +814,19 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
         );
 
         if (args.flags.json) {
-          const payload: JsonObject = {
-            provider: provider.name,
-            sandboxes: boxes.map((box) => {
-              const entry: JsonObject = {
-                id: box.id,
-                state: box.state,
-                createdAt: box.createdAt,
-              };
+          const sandboxes = boxes.map((box) => {
+            const entry: JsonObject = { id: box.id, state: box.state, createdAt: box.createdAt };
 
-              if (box.key !== undefined) entry.key = box.key;
+            if (box.key !== undefined) entry.key = box.key;
 
-              if (box.labels !== undefined) entry.labels = scrubStringRecord(box.labels, scrubHost);
+            if (box.labels !== undefined) entry.labels = { ...box.labels };
 
-              return entry;
-            }),
-          };
+            return entry;
+          });
 
-          await writeOut(formatRedactedJson(payload, scrubHost));
+          const payload = { provider: provider.name, sandboxes };
+
+          await writeOut(`${JSON.stringify(scrubJsonValue(payload, scrubHost), null, 2)}\n`);
 
           return 0;
         }
@@ -2341,20 +837,18 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
           return 0;
         }
 
-        const safeRows = boxes.map((box) => ({
+        const rows = boxes.map((box) => ({
           id: scrubHost(box.id),
           state: scrubHost(box.state),
           key: box.key !== undefined ? scrubHost(box.key) : "-",
         }));
 
-        const idW = Math.max(2, ...safeRows.map((row) => row.id.length));
-        const stateW = Math.max(5, ...safeRows.map((row) => row.state.length));
+        const idW = Math.max(2, ...rows.map((row) => row.id.length));
+        const stateW = Math.max(5, ...rows.map((row) => row.state.length));
 
         const lines = [
           `${"ID".padEnd(idW)}  ${"STATE".padEnd(stateW)}  KEY`,
-          ...safeRows.map(
-            (row) => `${row.id.padEnd(idW)}  ${row.state.padEnd(stateW)}  ${row.key}`,
-          ),
+          ...rows.map((row) => `${row.id.padEnd(idW)}  ${row.state.padEnd(stateW)}  ${row.key}`),
         ];
 
         await writeOut(`${lines.join("\n")}\n`);
@@ -2367,11 +861,8 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
         const envVars = parseKeyValuePairs(args.repeated.env, "env");
         const timeoutMs = parsePositiveInt(args.values["timeout-ms"], "timeout-ms");
         const command = buildShellCommand(args.positionals);
-        const networkRaw = args.values.network;
+        const network = parseNetwork(args.values.network);
         const sizeRaw = args.values.size;
-
-        if (networkRaw !== undefined && networkRaw !== "all" && networkRaw !== "none")
-          throw new UsageError(`--network must be "all" or "none", got "${networkRaw}".`);
 
         if (
           sizeRaw !== undefined &&
@@ -2382,125 +873,36 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
           throw new UsageError(`--size must be "small", "medium", or "large", got "${sizeRaw}".`);
 
         const provider = await resolveProvider(args.values.provider, io, args.positionals);
+        const keep = Boolean(args.values.key || args.flags.keep);
 
         const box = await createSandbox(provider, {
           key: args.values.key,
           env: Object.keys(envVars).length ? envVars : undefined,
-          secrets: Object.keys(secrets).length ? secrets : undefined,
-          network: networkRaw,
+          secrets: secretsOption(secrets),
+          network,
           size: sizeRaw,
           signal: io.signal,
         });
 
-        if (networkRaw !== undefined && !box.created) {
-          await box.close().catch(() => {});
-          throw new UsageError(
-            `Cannot enforce --network ${networkRaw} on existing keyed sandbox "${args.values.key ?? ""}". Omit --key to create an isolated sandbox or destroy the existing one first.`,
-          );
-        }
-
-        let brokenPipe = false;
-
-        const linked = linkSignals(io.signal, io.outputClosed, () => {
-          brokenPipe = true;
-        });
-
         try {
-          const handle = box.run(command, {
-            cwd: args.values.cwd,
-            timeoutMs,
-            signal: linked.controller.signal,
-          });
+          rejectNetworkOnReuse(box, network, args.values.key);
+          const extra: JsonObject = { created: box.created, kept: keep };
 
-          const scrubHandleSecrets = (text: string) => redactor.text(redactToolText(box, text));
-          const scrubWithHandle = (text: string) => scrubCredentials(scrubHandleSecrets(text));
+          if (box.key !== undefined) extra.key = box.key;
 
-          const jsonCollector = args.flags.json
-            ? attachJsonCollector(box, handle, scrubHandleSecrets)
-            : undefined;
+          const code = await runCommand(
+            box,
+            command,
+            { cwd: args.values.cwd, timeoutMs },
+            args.flags.json,
+            extra,
+          );
 
-          if (!args.flags.json) {
-            if (await streamScrubbedOutput(box, handle, scrubHandleSecrets, io, linked))
-              brokenPipe = true;
-          }
+          if (keep && !args.flags.json) await writeErr(`Kept sandbox ${scrubHost(box.id)}\n`);
 
-          let result: Awaited<typeof handle>;
-
-          try {
-            result = await handle;
-          } catch (error) {
-            jsonCollector?.dispose();
-            throw error;
-          }
-
-          const jsonOutput = jsonCollector?.finish();
-          const abortedBySignal = Boolean(io.signal?.aborted);
-
-          if (args.flags.json) {
-            const payload: JsonObject = {
-              provider: scrubWithHandle(box.provider),
-              sandboxId: scrubWithHandle(box.id),
-              created: box.created,
-              kept: Boolean(args.values.key || args.flags.keep),
-              result: {
-                ok: result.ok,
-                exitCode: result.exitCode,
-                stdout: jsonOutput ? jsonOutput.stdout : scrubWithHandle(result.stdout),
-                stderr: jsonOutput ? jsonOutput.stderr : scrubWithHandle(result.stderr),
-                output: jsonOutput ? jsonOutput.output : scrubWithHandle(result.output),
-                durationMs: result.durationMs,
-                truncated: jsonOutput ? jsonOutput.truncated : result.truncated,
-                timedOut: result.timedOut && !abortedBySignal,
-                aborted: abortedBySignal,
-                cwd: scrubWithHandle(result.cwd),
-                command: scrubWithHandle(result.command),
-              },
-            };
-
-            if (box.key !== undefined) payload.key = scrubWithHandle(box.key);
-
-            const wrote = await writeFinalJsonOutput(
-              io.stdout,
-              `${JSON.stringify(payload, null, 2)}\n`,
-              io.signal,
-              abortedBySignal,
-            );
-
-            if (!wrote && !io.signal?.aborted) brokenPipe = true;
-          }
-
-          if (!args.flags.json && (args.values.key || args.flags.keep)) {
-            const safeId = scrubCredentials(redactor.text(redactToolText(box, box.id)));
-            await writeErr(`Kept sandbox ${safeId}\n`);
-          }
-
-          if (abortedBySignal || io.signal?.aborted) return 130;
-
-          if (brokenPipe) return 141;
-
-          if (!args.flags.json) {
-            const dropped = streamDroppedBytes(handle);
-
-            if (dropped > 0) {
-              await writeErr(
-                `Error: output stream truncated (${dropped} bytes dropped under output backpressure).\n`,
-              );
-
-              return 1;
-            }
-          }
-
-          if (result.ok) return 0;
-
-          if (result.timedOut) return 124;
-
-          return result.exitCode !== null && result.exitCode > 0 && result.exitCode <= 255
-            ? result.exitCode
-            : 1;
+          return code;
         } finally {
-          linked.dispose();
-
-          if (args.values.key || args.flags.keep) await box.close();
+          if (keep) await box.close();
           else await box.destroy();
         }
       }
@@ -2516,102 +918,23 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
         const provider = await resolveProvider(args.values.provider, io, args.positionals);
 
         const box = await connectSandbox(provider, sandboxId, {
-          secrets: Object.keys(secrets).length ? secrets : undefined,
+          secrets: secretsOption(secrets),
           signal: io.signal,
         });
 
-        let brokenPipe = false;
-
-        const linked = linkSignals(io.signal, io.outputClosed, () => {
-          brokenPipe = true;
-        });
-
         try {
-          const handle = box.run(command, {
-            cwd: args.values.cwd,
-            env: Object.keys(envVars).length ? envVars : undefined,
-            timeoutMs,
-            signal: linked.controller.signal,
-          });
-
-          const scrubHandleSecrets = (text: string) => redactor.text(redactToolText(box, text));
-          const scrubWithHandle = (text: string) => scrubCredentials(scrubHandleSecrets(text));
-
-          const jsonCollector = args.flags.json
-            ? attachJsonCollector(box, handle, scrubHandleSecrets)
-            : undefined;
-
-          if (!args.flags.json) {
-            if (await streamScrubbedOutput(box, handle, scrubHandleSecrets, io, linked))
-              brokenPipe = true;
-          }
-
-          let result: Awaited<typeof handle>;
-
-          try {
-            result = await handle;
-          } catch (error) {
-            jsonCollector?.dispose();
-            throw error;
-          }
-
-          const jsonOutput = jsonCollector?.finish();
-          const abortedBySignal = Boolean(io.signal?.aborted);
-
-          if (args.flags.json) {
-            const payload: JsonObject = {
-              provider: scrubWithHandle(box.provider),
-              sandboxId: scrubWithHandle(box.id),
-              result: {
-                ok: result.ok,
-                exitCode: result.exitCode,
-                stdout: jsonOutput ? jsonOutput.stdout : scrubWithHandle(result.stdout),
-                stderr: jsonOutput ? jsonOutput.stderr : scrubWithHandle(result.stderr),
-                output: jsonOutput ? jsonOutput.output : scrubWithHandle(result.output),
-                durationMs: result.durationMs,
-                truncated: jsonOutput ? jsonOutput.truncated : result.truncated,
-                timedOut: result.timedOut && !abortedBySignal,
-                aborted: abortedBySignal,
-                cwd: scrubWithHandle(result.cwd),
-                command: scrubWithHandle(result.command),
-              },
-            };
-
-            const wrote = await writeFinalJsonOutput(
-              io.stdout,
-              `${JSON.stringify(payload, null, 2)}\n`,
-              io.signal,
-              abortedBySignal,
-            );
-
-            if (!wrote && !io.signal?.aborted) brokenPipe = true;
-          }
-
-          if (abortedBySignal || io.signal?.aborted) return 130;
-
-          if (brokenPipe) return 141;
-
-          if (!args.flags.json) {
-            const dropped = streamDroppedBytes(handle);
-
-            if (dropped > 0) {
-              await writeErr(
-                `Error: output stream truncated (${dropped} bytes dropped under output backpressure).\n`,
-              );
-
-              return 1;
-            }
-          }
-
-          if (result.ok) return 0;
-
-          if (result.timedOut) return 124;
-
-          return result.exitCode !== null && result.exitCode > 0 && result.exitCode <= 255
-            ? result.exitCode
-            : 1;
+          return await runCommand(
+            box,
+            command,
+            {
+              cwd: args.values.cwd,
+              env: Object.keys(envVars).length ? envVars : undefined,
+              timeoutMs,
+            },
+            args.flags.json,
+            {},
+          );
         } finally {
-          linked.dispose();
           await box.close();
         }
       }
@@ -2619,14 +942,11 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
       case "mcp": {
         const existingId = args.values.id;
         const key = args.values.key;
-        const networkRaw = args.values.network;
 
         if (existingId && key) throw new UsageError("Pass either --id or --key to mcp, not both.");
+        const network = parseNetwork(args.values.network);
 
-        if (networkRaw !== undefined && networkRaw !== "all" && networkRaw !== "none")
-          throw new UsageError(`--network must be "all" or "none", got "${networkRaw}".`);
-
-        if (existingId && networkRaw !== undefined)
+        if (existingId && network !== undefined)
           throw new UsageError(
             "Cannot pass --network with --id on mcp; network applies only when creating a sandbox.",
           );
@@ -2639,30 +959,23 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
 
         const box = existingId
           ? await connectSandbox(provider, existingId, {
-              secrets: Object.keys(secrets).length ? secrets : undefined,
+              secrets: secretsOption(secrets),
               signal: io.signal,
             })
           : await createSandbox(provider, {
               key,
-              network: networkRaw,
-              secrets: Object.keys(secrets).length ? secrets : undefined,
+              network,
+              secrets: secretsOption(secrets),
               signal: io.signal,
             });
 
-        if (networkRaw !== undefined && !box.created) {
-          await box.close().catch(() => {});
-          throw new UsageError(
-            `Cannot enforce --network ${networkRaw} on existing keyed sandbox "${key ?? ""}". Omit --key to create an isolated sandbox or destroy the existing one first.`,
-          );
-        }
-
-        const linked = linkSignals(io.signal, io.outputClosed);
+        const linked = anySignal(io.signal, io.outputClosed);
 
         try {
-          if (existingId || key) {
-            const safeId = scrubCredentials(redactor.text(redactToolText(box, box.id)));
-            await writeErr(`Kept sandbox ${safeId}\n`, linked.controller.signal);
-          }
+          rejectNetworkOnReuse(box, network, key);
+
+          // stderr only: stdout carries JSON-RPC frames and nothing else.
+          if (existingId || key) await writeErr(`Kept sandbox ${scrubHost(box.id)}\n`);
 
           const server = createSandboxMcpServer(box, {
             root: args.values.root,
@@ -2674,7 +987,7 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
           await serveMcpStdio(server, {
             input: io.stdin ?? process.stdin,
             write: (line) => io.stdout(line),
-            signal: linked.controller.signal,
+            signal: linked.signal,
           });
 
           return io.signal?.aborted ? 130 : 0;
@@ -2700,9 +1013,9 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
     }
 
     if (error instanceof SandboxError) {
-      const safeMsg = scrubHost(error.message);
-      const safeHint = scrubHost(error.hint);
-      await writeErr(`Error [${error.code}]: ${safeMsg}\nHint: ${safeHint}\n`);
+      await writeErr(
+        `Error [${error.code}]: ${scrubHost(error.message)}\nHint: ${scrubHost(error.hint)}\n`,
+      );
 
       return error.code === "aborted" && io.signal?.aborted ? 130 : 1;
     }
@@ -2712,16 +1025,12 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
 
     return 1;
   } finally {
+    // A create aborted by SIGINT/SIGTERM may still be destroying a late sandbox: wait for it.
     const cleanup = await waitPendingCleanups(30_000, cleanupBaseline);
 
-    if (!cleanup.ok) {
-      const reason = cleanup.timedOut
-        ? "timed out after 30s; send SIGTERM again to force exit next time"
-        : "provider destroy failed";
-
+    if (!cleanup.ok)
       await writeErr(
-        `Warning: late sandbox cleanup unconfirmed (${reason}). Inspect your provider for any lingering sandbox.\n`,
+        `Warning: late sandbox cleanup unconfirmed (${cleanup.timedOut ? "timed out after 30s" : "provider destroy failed"}). Inspect your provider for any lingering sandbox.\n`,
       );
-    }
   }
 }
