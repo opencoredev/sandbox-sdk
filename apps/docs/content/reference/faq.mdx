@@ -13,7 +13,7 @@ The SDK is free and MIT licensed. You pay each provider for the sandboxes you ru
 
 ## Why not call the provider's API or SDK directly?
 
-You can, and `box.native` gives you the provider's API, or its own SDK object, whenever you need it. The SDK adds what most apps end up writing themselves: one API across providers, get-or-create by key, background processes that survive a restart, readiness checks, file editing and diffs, git with hidden tokens, secret redaction, output caps, ready-made agent tools, and errors with codes you can branch on.
+You can, and `box.native` gives you the provider's API, or its own SDK object, whenever you need it. The SDK adds what most apps end up writing themselves: one API across providers, get-or-create by key, background processes that survive a restart, readiness checks, file editing and diffs, git with hidden tokens, secret redaction, output caps, ready-made agent tools, a zero-dependency [MCP server](/integrations/mcp), and errors with codes you can branch on.
 
 ## Can I switch providers later?
 
@@ -57,15 +57,15 @@ Check three things. The server must listen on `0.0.0.0`, not `localhost`. On pro
 
 ## Is there a terminal or PTY?
 
-The `terminal()` method is part of the API, but no built-in provider implements it in 1.0. Use `run` and `start` instead.
+Yes, on [E2B](/providers/e2b) and [Archil](/providers/archil), which implement `terminal()` as a login shell PTY (`TERM=xterm-256color`). Other built-in providers don't implement it yet; use `run` (and `start` on providers with background processes) there. Check the [capability matrix](/reference/capabilities#matrix) for current support.
 
 ## Is there a CLI?
 
-No. Sandbox SDK is a library only.
+Yes. Starting in 1.5.0, `@opencoredev/sandbox-sdk` ships a zero-dependency `sandbox-sdk` CLI with `doctor`, `providers`, `run`, `exec`, `list`, and `mcp` commands. Run `npx @opencoredev/sandbox-sdk doctor` without installing, or read the [CLI reference](/reference/cli).
 
 ## Which providers are supported?
 
-Twenty-three: Local with Docker or [agentOS](/providers/agentos), E2B, Vercel Sandbox, [Modal](/providers/modal), [Baseten](/providers/baseten), [Instabox](/providers/instabox), [Archil](/providers/archil), [Maritime](/providers/maritime), [Styne](/providers/styne), [Microsandbox](/providers/microsandbox), [Buddy](/providers/buddy), [Agent 37](/providers/agent37), Daytona, Upstash Box, Railway, [Boat](/providers/boat), Sandboxer, Luxor, Superserve, boxd, Freestyle, and Memory. [Compare providers](/providers) has the list with links. For anything else, [write a provider](/providers/custom).
+Twenty-four in npm 1.5.0: Local with Docker or [agentOS](/providers/agentos), E2B, Vercel Sandbox, [Modal](/providers/modal), [Baseten](/providers/baseten), [Instabox](/providers/instabox), [Archil](/providers/archil), [Maritime](/providers/maritime), [Styne](/providers/styne), [Microsandbox](/providers/microsandbox), [Buddy](/providers/buddy), [Agent 37](/providers/agent37), Daytona, Upstash Box, Railway, [Boat](/providers/boat), Sandboxer, Luxor, Superserve, boxd, Freestyle, Beam (`/beam`, not documented yet), and Memory. [Compare providers](/providers) has the documented list with links. For anything else, [write a provider](/providers/custom).
 
 ## How do I report a security issue?
 
