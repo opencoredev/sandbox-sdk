@@ -57,7 +57,7 @@ Check three things. The server must listen on `0.0.0.0`, not `localhost`. On pro
 
 ## Is there a terminal or PTY?
 
-Yes, on [E2B](/providers/e2b) and [Archil](/providers/archil), which implement `terminal()` as a login shell PTY (`TERM=xterm-256color`). Other built-in providers don't implement it yet; use `run` and `start` there. Check the [capability matrix](/reference/capabilities#matrix) for current support.
+Yes, on [E2B](/providers/e2b) and [Archil](/providers/archil), which implement `terminal()` as a login shell PTY (`TERM=xterm-256color`). Other built-in providers don't implement it yet; use `run` (and `start` on providers with background processes) there. Check the [capability matrix](/reference/capabilities#matrix) for current support.
 
 ## Is there a CLI?
 
