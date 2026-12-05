@@ -1427,6 +1427,8 @@ export const accountCaps = new Map<string, AccountCap>([
   ["baseten", { sandboxes: 10, note: "Baseten allows 10 sandboxes at once" }],
   // Plan caps (docs.archil.com/administration/billing.md, 2026-11-21): Free 5, Developer 20, Team 250.
   ["archil", { sandboxes: 20, note: "Archil's Developer plan allows 20 sandboxes at once" }],
+  // Plan caps (tesser.sh/pricing, 2026-12-04): Free 3, Pro 10, Max 50, Ultra 250 boxes per org.
+  ["tesser", { sandboxes: 50, note: "tesser's Max plan allows 50 boxes in an org" }],
 ]);
 
 /** Why a round of `size` tasks of `vcpu` each cannot run on this account, or null when it fits. */

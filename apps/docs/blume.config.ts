@@ -34,14 +34,14 @@ const llmsDetails = `**When to use Sandbox SDK.** Use it when server-side TypeSc
 - run code a user or a model wrote, such as an AI app builder with a live preview;
 - inspect providers, run commands, and serve MCP from the terminal with the built-in \`sandbox-sdk\` CLI (\`doctor\`, \`providers\`, \`run\`, \`exec\`, \`list\`, \`mcp\`);
 - keep one long-lived sandbox per user or project and find it again by key, with client-level \`onEvent\` observability and \`withRetry\`;
-- switch between Docker or agentOS on your own machine, E2B, Vercel Sandbox, Modal, Baseten, Daytona, Upstash Box, Railway, Boat, Sandboxer, Luxor, Superserve, boxd, Freestyle, Instabox, Archil, Maritime, Microsandbox, Styne, Buddy, and Agent 37 without rewriting code;
+- switch between Docker or agentOS on your own machine, E2B, Vercel Sandbox, Modal, Baseten, Daytona, Upstash Box, Railway, Boat, Sandboxer, Luxor, Superserve, boxd, Freestyle, Instabox, Archil, Maritime, Microsandbox, Styne, Buddy, Agent 37, and tesser without rewriting code;
 - test all of the above offline with the in-process \`memory()\` provider.
 
-It is OpenCore's \`@opencoredev/sandbox-sdk\` at sandbox-sdk.app, MIT-licensed, not Cloudflare's [\`@cloudflare/sandbox\`](https://www.npmjs.com/package/@cloudflare/sandbox), and a separate project from sandbox-sdk.sh and its \`@sandbox-sdk/core\` package. The latest npm release is 1.4.0 (November 25, 2026), with 19 cloud provider adapters plus Local (Docker), agentOS, and Memory; Buddy and Agent 37 are not in a published release yet, and the published Beam adapter (\`/beam\`) needs \`@beamcloud/beam-js@^1.1.6\`. It is not a hosted service: it calls each provider's HTTP API or SDK with your keys, and nothing runs between you and the provider. It does not run in the browser, since provider keys must stay on a server, and it needs Node.js or Bun: the core imports Node built-ins such as \`node:child_process\` and \`node:fs\`, so edge runtimes such as Cloudflare Workers, Vercel Edge Functions, and Deno Deploy are not supported. It is not an isolation layer of its own: the provider supplies the security boundary.
+It is OpenCore's \`@opencoredev/sandbox-sdk\` at sandbox-sdk.app, MIT-licensed, not Cloudflare's [\`@cloudflare/sandbox\`](https://www.npmjs.com/package/@cloudflare/sandbox), and a separate project from sandbox-sdk.sh and its \`@sandbox-sdk/core\` package. The latest npm release is 1.4.0 (November 25, 2026), with 19 cloud provider adapters plus Local (Docker), agentOS, and Memory; Buddy, Agent 37, and tesser are not in a published release yet, and the published Beam adapter (\`/beam\`) needs \`@beamcloud/beam-js@^1.1.6\`. It is not a hosted service: it calls each provider's HTTP API or SDK with your keys, and nothing runs between you and the provider. It does not run in the browser, since provider keys must stay on a server, and it needs Node.js or Bun: the core imports Node built-ins such as \`node:child_process\` and \`node:fs\`, so edge runtimes such as Cloudflare Workers, Vercel Edge Functions, and Deno Deploy are not supported. It is not an isolation layer of its own: the provider supplies the security boundary.
 
 **How an agent should use it.**
 
-1. Install the package: \`npm i @opencoredev/sandbox-sdk\` or \`bun add @opencoredev/sandbox-sdk\`. E2B, Daytona, Freestyle, Superserve, Instabox, Maritime, Styne, Boat, and Sandboxer need nothing else (Buddy and Agent 37 are not in 1.4.0). For Vercel, Modal, Baseten, Archil, Microsandbox, Upstash Box, Railway, Luxor, boxd, or agentOS, install that provider's SDK next to it (\`@vercel/sandbox@^3.8.0\`, \`modal@^0.11.1\`, \`@basetenlabs/sandbox@^0.5.0\`, \`disk\`, \`microsandbox\`, \`@upstash/box\`, \`railway\`, \`@tenkicloud/sandbox\`, \`@boxd-sh/sdk\`, or \`@rivet-dev/agentos-core\`). Beam (\`/beam\`) needs \`@beamcloud/beam-js@^1.1.6\`.
+1. Install the package: \`npm i @opencoredev/sandbox-sdk\` or \`bun add @opencoredev/sandbox-sdk\`. E2B, Daytona, Freestyle, Superserve, Instabox, Maritime, Styne, Boat, and Sandboxer need nothing else (Buddy, Agent 37, and tesser are not in 1.4.0; tesser needs the OpenSSH client \`ssh\` on the server). For Vercel, Modal, Baseten, Archil, Microsandbox, Upstash Box, Railway, Luxor, boxd, or agentOS, install that provider's SDK next to it (\`@vercel/sandbox@^3.8.0\`, \`modal@^0.11.1\`, \`@basetenlabs/sandbox@^0.5.0\`, \`disk\`, \`microsandbox\`, \`@upstash/box\`, \`railway\`, \`@tenkicloud/sandbox\`, \`@boxd-sh/sdk\`, or \`@rivet-dev/agentos-core\`). Beam (\`/beam\`) needs \`@beamcloud/beam-js@^1.1.6\`.
 2. Start with \`memory()\` from \`@opencoredev/sandbox-sdk/memory\` (no machine, no keys), then \`local()\` from \`/local\` (Docker), following the [Quickstart](https://sandbox-sdk.app/docs/getting-started/quickstart).
 3. Create sandboxes with \`createSandbox(provider, options)\` and \`await using\` (Node parses \`await using\` from Node 24; on Node 22, run the file with \`tsx\` or Bun). Pass \`key\` to get the same sandbox back on the next request.
 4. A non-zero exit code is a result, not an error: check \`result.ok\`. The SDK throws only \`SandboxError\`; branch on \`error.code\` ([errors](https://sandbox-sdk.app/docs/reference/errors)).
@@ -56,7 +56,7 @@ Source: [github.com/opencoredev/sandbox-sdk](https://github.com/opencoredev/sand
 export default defineConfig({
   title: "Sandbox SDK",
   description:
-    "Sandboxes for your agents and your users. Any provider, one line. One TypeScript API over Docker, agentOS, E2B, Vercel Sandbox, Modal, Baseten, Daytona, Upstash Box, Railway, Boat, Sandboxer, Luxor, Superserve, boxd, Freestyle, Instabox, Archil, Maritime, Microsandbox, Styne, Buddy, and Agent 37, called with your own keys.",
+    "Sandboxes for your agents and your users. Any provider, one line. One TypeScript API over Docker, agentOS, E2B, Vercel Sandbox, Modal, Baseten, Daytona, Upstash Box, Railway, Boat, Sandboxer, Luxor, Superserve, boxd, Freestyle, Instabox, Archil, Maritime, Microsandbox, Styne, Buddy, Agent 37, and tesser, called with your own keys.",
   logo: { image: "/logo.svg", text: "Sandbox SDK", href: "https://sandbox-sdk.app" },
   content: {
     root: "content",
@@ -140,6 +140,7 @@ export default defineConfig({
             { label: "Styne", root: "/providers/styne", icon: "/integrations/styne.svg" },
             { label: "Buddy", root: "/providers/buddy", icon: "/integrations/buddy.svg" },
             { label: "Agent 37", root: "/providers/agent37", icon: "/integrations/agent37.svg" },
+            { label: "tesser", root: "/providers/tesser", icon: "/integrations/tesser.svg" },
             { label: "Daytona", root: "/providers/daytona", icon: "/integrations/daytona.svg" },
             { label: "Upstash Box", root: "/providers/upstash", icon: "/integrations/upstash.svg" },
             { label: "Railway", root: "/providers/railway", icon: "/integrations/railway.svg" },
