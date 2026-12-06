@@ -7,7 +7,7 @@ Most apps don't want a fresh machine on every request. A user's files, installed
 
 To give each user their own persistent sandbox with `@opencoredev/sandbox-sdk`, call ``createSandbox(provider, { key: `user:${userId}` })``. The first call creates it, and every later call returns the same sandbox while it exists. How long it lasts between visits depends on the provider's limits and the `timeoutMs` or `idleTimeoutMs` you set. Providers with `pause()` can stop it between visits and keep its disk. The [capability matrix](/reference/capabilities#matrix) lists which ones do.
 
-This guide builds a small module that every route can call. For how keys work under the hood, see [Sandboxes and keys](/concepts/sandboxes-and-keys).
+This guide builds a small module that every route can call. For how keys work under the hood, see [Sandboxes and keys](/concepts/sandboxes-and-keys), or see [server and agent integrations](/integrations) for route-handler wiring.
 
 ## 1. Get or create by key
 
