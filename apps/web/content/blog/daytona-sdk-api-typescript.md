@@ -1,6 +1,6 @@
 ---
 title: Daytona SDK in TypeScript: @daytona/sdk and REST API
-description: Run code and files on Daytona with @daytona/sdk, the REST and toolbox APIs, or Sandbox SDK, and switch from E2B or Docker without rewriting your code.
+description: Run code and files on Daytona with @daytona/sdk, the REST and toolbox APIs, or Sandbox SDK, and move portable Sandbox SDK code from E2B or to Docker.
 published: 2026-11-12
 updated: 2026-12-06
 ---
