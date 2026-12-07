@@ -359,9 +359,10 @@ describe("create: start, readiness and wire body", () => {
   });
 
   test("an unknown computeType option is refused before anything is sent", () => {
-    expect(() =>
-      provider({ computeType: "turbo" as unknown as MicrosandboxOptions["computeType"] }),
-    ).toThrow(expect.objectContaining({ code: "invalid_argument" }));
+    const options: MicrosandboxOptions = {};
+    // A JavaScript caller can pass any string.
+    Reflect.set(options, "computeType", "turbo");
+    expect(() => provider(options)).toThrow(expect.objectContaining({ code: "invalid_argument" }));
     expect(fake.requests).toEqual([]);
   });
 
