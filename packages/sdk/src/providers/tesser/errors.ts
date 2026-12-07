@@ -58,6 +58,14 @@ export function mapError(failure: HttpFailure, request: FailedRequest): ErrorCod
   if (failure.kind !== "status") return undefined;
   const code = failure.body.code;
 
+  // Exec refuses own-AWS boxes (403) and boxes whose boxd predates it (400 "… too old …").
+  if (
+    request.operation.endsWith("/exec") &&
+    (failure.status === 403 ||
+      (failure.status === 400 && /too old/.test(failure.body.message ?? "")))
+  )
+    return "unsupported";
+
   if (
     request.method === "POST" &&
     /\/boxes$|\/fork$/.test(request.operation) &&

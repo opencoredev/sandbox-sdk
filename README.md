@@ -23,7 +23,7 @@ Sandbox SDK gives your server-side TypeScript one API for creating sandboxes, ru
 npm install @opencoredev/sandbox-sdk
 ```
 
-It needs Node.js 22+ or Bun 1.3+ on a server; edge runtimes such as Cloudflare Workers are not supported. E2B, Daytona, Freestyle, Superserve, Instabox, Maritime, Styne, Buddy, Agent 37, Boat and Sandboxer call their HTTP API directly and need nothing else; tesser calls its HTTP API too and runs commands with the OpenSSH client (`ssh` on `PATH`). The other providers load their own SDK as an optional peer, so you install only the ones you use, such as `npm install @vercel/sandbox`.
+It needs Node.js 22+ or Bun 1.3+ on a server; edge runtimes such as Cloudflare Workers are not supported. E2B, Daytona, Freestyle, Superserve, Instabox, Maritime, Styne, Buddy, Agent 37, tesser, Boat and Sandboxer call their HTTP API directly and need nothing else. The other providers load their own SDK as an optional peer, so you install only the ones you use, such as `npm install @vercel/sandbox`.
 
 ## Quickstart
 
@@ -130,7 +130,7 @@ See the [CLI reference](https://sandbox-sdk.app/docs/reference/cli) for all flag
 | [Maritime](https://sandbox-sdk.app/docs/providers/maritime)            | `@opencoredev/sandbox-sdk/maritime`     | nothing                       |
 | [Buddy](https://sandbox-sdk.app/docs/providers/buddy)                  | `@opencoredev/sandbox-sdk/buddy`        | nothing                       |
 | [Agent 37](https://sandbox-sdk.app/docs/providers/agent37)             | `@opencoredev/sandbox-sdk/agent37`      | nothing                       |
-| [tesser](https://sandbox-sdk.app/docs/providers/tesser)                | `@opencoredev/sandbox-sdk/tesser`       | nothing (`ssh` on `PATH`)     |
+| [tesser](https://sandbox-sdk.app/docs/providers/tesser)                | `@opencoredev/sandbox-sdk/tesser`       | nothing                       |
 | [Styne](https://sandbox-sdk.app/docs/providers/styne)                  | `@opencoredev/sandbox-sdk/styne`        | nothing                       |
 | [Microsandbox](https://sandbox-sdk.app/docs/providers/microsandbox)    | `@opencoredev/sandbox-sdk/microsandbox` | `microsandbox`                |
 | [Upstash Box](https://sandbox-sdk.app/docs/providers/upstash)          | `@opencoredev/sandbox-sdk/upstash`      | `@upstash/box`                |

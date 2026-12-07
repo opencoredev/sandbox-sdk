@@ -24,7 +24,6 @@ function makeIo(overrides: Partial<CliIo> = {}) {
     },
     checkTar: async () => true,
     checkDocker: async () => false,
-    checkSsh: async () => true,
     resolvePeer: () => false,
     ...overrides,
   };
@@ -116,29 +115,6 @@ describe("sandbox-sdk CLI", () => {
     expect(report.providers.find((p) => p.name === "vercel")?.usable).toBe(true);
     expect(report.providers.find((p) => p.name === "local")?.usable).toBe(false);
     expect(report.providers.find((p) => p.name === "memory")?.usable).toBe(true);
-  });
-
-  test("doctor reports tesser unusable without an OpenSSH 9.0+ client, even with credentials", async () => {
-    const env = { TESSER_TOKEN: "tsr_api_secret_value", TESSER_ORG: "org_0123456789ab" };
-    const missing = makeIo({ env, checkSsh: async () => false });
-
-    expect(await runCli(["doctor", "--provider", "tesser", "--json"], missing.io)).toBe(1);
-    expect(JSON.parse(missing.getStdout())).toMatchObject({
-      ssh: { available: false },
-      providers: [{ name: "tesser", usable: false }],
-    });
-
-    const text = makeIo({ env, checkSsh: async () => false });
-
-    expect(await runCli(["doctor", "--provider", "tesser"], text.io)).toBe(1);
-    expect(text.getStdout()).toContain("ssh-unavailable -> install OpenSSH 9.0 or newer");
-
-    const present = makeIo({ env });
-
-    expect(await runCli(["doctor", "--provider", "tesser", "--json"], present.io)).toBe(0);
-    expect(JSON.parse(present.getStdout())).toMatchObject({
-      providers: [{ name: "tesser", usable: true }],
-    });
   });
 
   test("run, exec, and list execute commands with --secret-env redaction and safe multi-arg quoting", async () => {

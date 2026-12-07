@@ -17,8 +17,6 @@ export interface CliProviderSpec {
   readonly isConfigured?: (env: CliEnv) => boolean;
   readonly optionalEnv?: readonly string[];
   readonly inProcess?: boolean;
-  /** Runs commands with the system OpenSSH client, which must be 9.0 or newer. */
-  readonly requiresSsh?: boolean;
   load(): Promise<Provider>;
 }
 
@@ -251,7 +249,6 @@ export const CLI_PROVIDERS: readonly CliProviderSpec[] = [
     label: "tesser",
     subpath: "@opencoredev/sandbox-sdk/tesser",
     credentialGroups: [["TESSER_TOKEN", "TESSER_ORG"]],
-    requiresSsh: true,
     load: async () => (await import("../providers/tesser/index.js")).tesser(),
   },
   {

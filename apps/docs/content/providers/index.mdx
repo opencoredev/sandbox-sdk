@@ -16,7 +16,7 @@ await using box = await createSandbox(e2b());
 
 The provider is the first argument to `createSandbox`, not an option. To move this code to Daytona, import `{ daytona }` from `"@opencoredev/sandbox-sdk/daytona"` and pass `daytona()` instead.
 
-E2B, Daytona, Freestyle, Superserve, Instabox, Maritime, Styne, Buddy, Agent 37, Boat, and Sandboxer call the provider's HTTP API directly, so they need no package besides Sandbox SDK. tesser calls its API directly too and runs commands with the OpenSSH client, so it needs `ssh` on `PATH` but no package. The other cloud providers use the provider's own SDK, which you install next to Sandbox SDK; [Peer packages](/reference/capabilities#peer-packages) names the package and version range for each one. It loads on the provider's first operation, so unused providers cost nothing. Either way, calls use your credentials.
+E2B, Daytona, Freestyle, Superserve, Instabox, Maritime, Styne, Buddy, Agent 37, tesser, Boat, and Sandboxer call the provider's HTTP API directly, so they need no package besides Sandbox SDK. The other cloud providers use the provider's own SDK, which you install next to Sandbox SDK; [Peer packages](/reference/capabilities#peer-packages) names the package and version range for each one. It loads on the provider's first operation, so unused providers cost nothing. Either way, calls use your credentials.
 
 Not sure where to start? [Choose a provider](/getting-started/choose-a-provider) maps common needs to a provider. Adapters that other people publish and maintain are on [Community providers](/providers/community).
 

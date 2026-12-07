@@ -5,7 +5,7 @@ seo:
 description: Use tesser boxes from TypeScript through tesser's API and one portable API. Sleep and wake with memory, disk forks as snapshots, four sizes, and public preview links, with no extra package.
 ---
 
-`tesser()` runs each sandbox as a [tesser](https://tesser.sh) box, a microVM in your org. It calls tesser's API with `fetch` and runs commands and file calls over SSH with the system OpenSSH client. There is no other package to install, but `ssh` (OpenSSH 9.0 or newer) must be on `PATH`: boxes accept only the post-quantum key exchanges `mlkem768x25519-sha256` and `sntrup761x25519-sha512` (also offered under its older name, `sntrup761x25519-sha512@openssh.com`), which no JavaScript SSH library speaks. OpenSSH offers sntrup761 by default from 9.0; an older client fails with an error that names the minimum.
+`tesser()` runs each sandbox as a [tesser](https://tesser.sh) box, a microVM in your org. It calls tesser's API with `fetch` for everything: boxes, commands (`POST /box/{boxId}/exec`) and files. There is no other package to install and no system dependency.
 
 With `@opencoredev/sandbox-sdk` you call `createSandbox(tesser())` and then `box.run`, `box.files`, `box.preview`, `box.pause` and `box.snapshot`, and the same code runs on E2B or Daytona when you swap the factory. tesser has no network policy, no hard lifetime and no terminal through this API. The [capability matrix](/reference/capabilities) lists what differs per provider, and [`box.native`](/reference/native) calls any other tesser route with your token.
 
@@ -61,7 +61,7 @@ console.log(result.stdout);
 
 | Feature                        | Support     | Notes                                                                                                |
 | ------------------------------ | ----------- | ---------------------------------------------------------------------------------------------------- |
-| Commands and streaming         | Yes         | Over SSH; live output                                                                                |
+| Commands and streaming         | Partial     | Up to 5 minutes; output arrives when the command ends, 256 KiB per stream                            |
 | Files                          | Yes         | `/workspace` on the box's 40 GB disk                                                                 |
 | Background processes           | Yes         |                                                                                                      |
 | Preview URLs                   | Yes         | Public links, `https://<box>-<secret>.tesser.website/`                                               |
@@ -77,7 +77,7 @@ console.log(result.stdout);
 
 ## Run commands
 
-Await `box.run` for the result, or iterate it to stream output as it arrives.
+Await `box.run` for the result. Iterating it works too, but tesser answers a command when it exits, so the output arrives in one piece at the end.
 
 ```ts
 import { createSandbox } from "@opencoredev/sandbox-sdk";
@@ -95,7 +95,7 @@ for await (const chunk of box.run("for i in 1 2 3; do echo $i; sleep 1; done")) 
 }
 ```
 
-Boxes run Ubuntu with git, Python 3 and Docker, and commands run as `ubuntu`, which has passwordless `sudo`. The command, its environment (secrets included) and its stdin travel over the SSH channel's stdin, never as arguments, so they don't show in a process list on your server or in the box. One deadline covers waking the box, connecting and the command. A timeout or an abort kills the command's whole process group, children started with `sudo` included, before `run()` returns, with the output it wrote so far; a command that times out before it starts never runs. If the kill can't be confirmed, `run()` throws `outcome_unknown`.
+Boxes run Ubuntu with git, Python 3 and Docker, and commands run under `bash -lc` as `ubuntu`, which has passwordless `sudo`. Its environment (secrets included) and stdin travel in the request body, not in the command line. `timeoutMs` is at most 5 minutes; a longer one fails with `unsupported`, so start longer work with `box.start` and wait on it. Each of stdout and stderr is capped at 256 KiB, and a cut stream adds a line to stderr saying so. One deadline covers waking the box and the command. A timeout or an abort kills the command's whole process group, children started with `sudo` included, before `run()` returns; a command that times out before it is sent never runs. If the kill can't be confirmed, `run()` throws `outcome_unknown`, and so does a connection that drops while the command runs: it may have run, so it is never retried.
 
 ## Background processes and previews
 
@@ -138,31 +138,29 @@ There is no hard lifetime and no per-box idle timeout, so `timeoutMs` and `idleT
 
 ## Configuration
 
-| Option             | Type     | Default                     | Env var        |
-| ------------------ | -------- | --------------------------- | -------------- |
-| `token`            | `string` |                             | `TESSER_TOKEN` |
-| `orgId`            | `string` |                             | `TESSER_ORG`   |
-| `baseUrl`          | `string` | `https://api.tesser.sh`     |                |
-| `privateKey`       | `string` | one ed25519 key per process |                |
-| `markerSecret`     | `string` | the token                   |                |
-| `requestTimeoutMs` | `number` | 60 seconds                  |                |
+| Option             | Type     | Default                 | Env var        |
+| ------------------ | -------- | ----------------------- | -------------- |
+| `token`            | `string` |                         | `TESSER_TOKEN` |
+| `orgId`            | `string` |                         | `TESSER_ORG`   |
+| `baseUrl`          | `string` | `https://api.tesser.sh` |                |
+| `markerSecret`     | `string` | the token               |                |
+| `requestTimeoutMs` | `number` | 60 seconds              |                |
 
 ## Limitations
 
-- Needs the OpenSSH client, `ssh` 9.0 or newer, on `PATH`.
 - No network policy, hard lifetime, idle timeout, terminal or template builds.
+- A command runs for at most 5 minutes, and its output arrives when it ends, at most 256 KiB per stream.
+- Own-AWS orgs can't run commands over tesser's API: `run()` fails with `unsupported`.
 - Four sizes only, each with a 40 GB disk.
 - Keys are best-effort: two clients creating with one key at once can make two sandboxes. An asleep box is left out of `listSandboxes()` and `reapSandboxes()`, because its marker can't be read until it wakes.
 - Finding a paused keyed sandbox wakes it to read its key. Without a `locator` or an earlier lookup in the same process, `createSandbox(tesser(), { key })` may wake each of the token's asleep boxes, four at a time, and puts back to sleep every one that isn't the key's. Pass a `locator` to keep that to one wake.
-- `privateKey` must be an unencrypted OpenSSH key; a passphrase-protected one fails with `invalid_argument`.
 - Each box's key and labels are signed with `markerSecret`, the token unless you set it. Rotating the token without a fixed `markerSecret` leaves earlier sandboxes out of `find`, `listSandboxes` and `connectSandbox`.
-- A command whose SSH connection drops while it runs fails with `outcome_unknown`, not a retryable error: it may have run. The adapter kills it on a fresh connection.
 
 ## How it works
 
 - The adapter calls `https://api.tesser.sh/v1/{orgId}` with your token as `Authorization: Bearer`, only on the endpoints in tesser's public API (`docs/openapi.yaml` in the tesser repo).
-- On first use it adds an SSH key to the token's account with `PUT /account/key` (one ed25519 key per process, shared by every `tesser()` call, unless you pass `privateKey`; tesser keeps the newest 32 per token, and the adapter adds the key again if a box refuses it). It then creates boxes with `POST /boxes?wait=60` and wakes them with `POST /box/{boxId}/touch?wait=60`, which answer once the box is awake and has installed that key. A create carries an `idempotency-key`, so a retried or re-sent create returns the box the first one made.
-- Each box gets one multiplexed SSH connection (OpenSSH `ControlMaster`), pinned to the host keys tesser reports for the box. Each command is one `ssh` process on it, run in a new session whose process group the adapter kills itself on a timeout or abort.
+- It creates boxes with `POST /boxes?wait=60` and wakes them with `POST /box/{boxId}/touch?wait=60`, which answer once the box is awake. A create carries an `idempotency-key`, so a retried or re-sent create returns the box the first one made.
+- Each command is one `POST /box/{boxId}/exec`, which answers when the command exits. A sleeping box answers `409` before running anything; the adapter wakes it and sends the command again. Files move as base64 through the same call, 180 KiB at a time, a few calls at once.
 - At create, the adapter makes `/workspace`, writes your `env` to a file every command reads, and last writes a marker with the box's own ID, key and labels, signed with an HMAC under `markerSecret`. Code in the box can rewrite the file but not the signature, so a sandbox can't claim another's key or labels. A fork copies the disk, so a copy's marker names another box and is never taken for it. If setup fails, the adapter removes the box before it throws.
 - `connectSandbox` reads the box with a `GET` and never wakes an asleep one. `listSandboxes` reads the marker of each awake box the token's membership owns. The first command on a box the process didn't create checks its marker, and puts back to sleep and refuses one that is not a sandbox.
 - Errors keep tesser's HTTP status and error code, never its message. A create or fork answered with a `5xx` tesser does not name as a refusal is `outcome_unknown`.

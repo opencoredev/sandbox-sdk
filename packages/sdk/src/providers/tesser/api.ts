@@ -29,12 +29,7 @@ export interface Box {
   boxClass: string;
   power: Power;
   createdAt: number;
-  /** Where to SSH as `ubuntu`. Null until the box is placed. */
-  ip: string | null;
-  sshPort: number;
-  /** `type base64` lines, to pin. Empty until the box has booted once. */
-  hostKeys: string[];
-  /** The membership that owns the box. Only its owner's SSH keys are installed in it. */
+  /** The membership that owns the box. A token runs commands only in boxes its membership may use. */
   owner: string | null;
 }
 
@@ -48,9 +43,6 @@ export function parseBox(raw: JsonValue | undefined): Box {
 
   if (!isString(id) || !id || !isPower(power) || !isString(boxClass))
     throw fail("unexpected box object from the API");
-  const ip = field(raw, "ip");
-  const sshPort = field(raw, "sshPort");
-  const hostKeys = field(raw, "hostKeys");
   const created = Date.parse(String(field(raw, "createdAt")));
   const owner = field(field(raw, "owner"), "membershipId");
 
@@ -59,9 +51,6 @@ export function parseBox(raw: JsonValue | undefined): Box {
     boxClass,
     power,
     createdAt: Number.isFinite(created) ? created : 0,
-    ip: isString(ip) && ip ? ip : null,
-    sshPort: isNumber(sshPort) && Number.isInteger(sshPort) && sshPort > 0 ? sshPort : 22,
-    hostKeys: Array.isArray(hostKeys) ? hostKeys.filter(isString) : [],
     owner: isString(owner) && owner ? owner : null,
   };
 }
@@ -105,6 +94,42 @@ export function parsePublicLink(raw: JsonValue | undefined): { url: string; expi
   const expiresAt = Date.parse(String(field(raw, "expiresAt")));
 
   return Number.isFinite(expiresAt) ? { url, expiresAt } : { url };
+}
+
+/** `POST /v1/{orgId}/box/{boxId}/exec`: one command's answer, its output already decoded as UTF-8. */
+export interface ExecAnswer {
+  exitCode: number | null;
+  signal: string | null;
+  stdout: string;
+  stderr: string;
+  stdoutTruncated: boolean;
+  stderrTruncated: boolean;
+  timedOut: boolean;
+}
+
+export function parseExec(raw: JsonValue | undefined): ExecAnswer {
+  const exitCode = field(raw, "exitCode");
+  const signal = field(raw, "signal");
+  const stdout = field(raw, "stdout");
+  const stderr = field(raw, "stderr");
+
+  if (
+    !(exitCode === null || (isNumber(exitCode) && Number.isInteger(exitCode))) ||
+    !(signal === null || isString(signal)) ||
+    !isString(stdout) ||
+    !isString(stderr)
+  )
+    throw fail("unexpected exec answer from the API");
+
+  return {
+    exitCode,
+    signal,
+    stdout,
+    stderr,
+    stdoutTruncated: field(raw, "stdoutTruncated") === true,
+    stderrTruncated: field(raw, "stderrTruncated") === true,
+    timedOut: field(raw, "timedOut") === true,
+  };
 }
 
 /** The SDK's state for a power state that is not removing or gone. */

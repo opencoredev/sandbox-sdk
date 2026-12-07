@@ -1,20 +1,20 @@
 /**
- * tesser (https://tesser.sh) boxes through tesser's public API with `fetch`, and commands and files
- * over SSH with the system OpenSSH client (boxes take only post-quantum key exchanges, which no
- * JavaScript SSH library speaks). Source: docs/openapi.yaml in
- * github.com/tesser-sh/tesser, retrieved 2026-12-04; every behaviour the adapter leans on was checked
- * against the live API, last on 2026-12-06.
+ * tesser (https://tesser.sh) boxes through tesser's public API with `fetch`: boxes, commands
+ * (`POST /box/{boxId}/exec`) and files (through exec, as base64). Source: docs/openapi.yaml and
+ * protocol/src/http-api/box.ts in github.com/tesser-sh/tesser, retrieved 2026-12-07.
  *
- * One plane, `https://api.tesser.sh/v1/{orgId}`, with an org API token as a bearer. The adapter adds an
- * SSH key to the token's account (`PUT /account/key`), then creates and wakes boxes with `?wait=`, which
- * answers once the box is awake and has installed that key, so the first SSH connection succeeds.
+ * One plane, `https://api.tesser.sh/v1/{orgId}`, with an org API token as a bearer. Exec runs one
+ * command under `bash -lc` as `ubuntu` and answers when it exits, with each output stream buffered and
+ * capped at 256 KiB. A sleeping box answers 409 `box_asleep_waking`; the adapter wakes it with
+ * `?wait=` and sends the command again, which is safe because nothing ran.
  *
  * tesser keeps no name, label or metadata on a box, so the adapter's marker file inside each box is
  * the only record of what the SDK made: a sandbox (with its key and labels) or a snapshot. The guest
  * can rewrite that file, so each marker carries a MAC under a secret the guest never sees, and one
  * that does not verify counts as no marker. A sleeping box's marker can be read only by waking it.
  */
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
+import { constants } from "node:os";
 import { SandboxError } from "../../errors.js";
 import { createHttpClient, httpStatus, type Fetch } from "../../http.js";
 import { createNativeApi, type NativeApi } from "../../native.js";
@@ -36,6 +36,7 @@ import {
   markerPath,
   parseBoxAnswer,
   parseBoxList,
+  parseExec,
   parseFork,
   parseMarker,
   parseMembership,
@@ -43,19 +44,22 @@ import {
   sealMarker,
   stateOf,
   type Box,
+  type ExecAnswer,
   type Marker,
 } from "./api.js";
 import { fail, mapError, provider as name } from "./errors.js";
-import { envFile, execFrame, killCommand, launcher, setupCommand, writeCommand } from "./exec.js";
 import {
-  collect,
-  connect,
-  keyFile,
-  persistSeconds,
-  type Connection,
-  type KeyFile,
-  type Remote,
-} from "./ssh.js";
+  chunkBytes,
+  envPrefix,
+  envScript,
+  killCommand,
+  modeArg,
+  readCommand,
+  runTag,
+  setupCommand,
+  stageDir,
+  writeCommand,
+} from "./exec.js";
 
 export type TesserCapability = "pause" | "snapshot" | "snapshot-delete" | "size";
 
@@ -67,18 +71,12 @@ export interface TesserOptions {
   /** The API host. Default: https://api.tesser.sh. */
   baseUrl?: string;
   /**
-   * The unencrypted OpenSSH private key the adapter signs in to boxes with. Default: one ed25519 key
-   * per process, shared by every provider instance and added to the token's account on first use
-   * (tesser keeps an account's newest 32 keys).
-   */
-  privateKey?: string;
-  /**
    * Signs the marker each box keeps its key and labels in, so code in one sandbox can't claim another
    * sandbox's key or labels. Default: the token. A box signed under another secret is not this SDK's:
    * `find`, `list` and `connect` skip it, so set a stable secret before you rotate tokens.
    */
   markerSecret?: string;
-  /** Deadline for each API request, retries included. Default: 60 seconds. */
+  /** Deadline for each API request other than a command, retries included. Default: 60 seconds. */
   requestTimeoutMs?: number;
   /** For tests. */
   fetch?: Fetch;
@@ -127,8 +125,23 @@ const waitSeconds = 60;
 /** How many times a wait that ran out is asked again before the box is reported as not waking. */
 const waitRounds = 3;
 
-/** How long a timed-out command's kill may take, every attempt included. */
+/** The longest command exec runs. */
+const maxExecMs = 300_000;
+
+/** The longest command text exec takes; a longer one is staged in a file first. */
+const maxCommandChars = 60_000;
+
+/** The most stdin exec takes, in bytes; more is staged in a file first. */
+const maxStdinBytes = 256 * 1024;
+
+/** How long past its own timeout a command's answer may take to arrive. */
+const answerGraceMs = 30_000;
+
+/** How long a cancelled command's kill may take, every attempt included. */
 const killDeadlineMs = 15_000;
+
+/** Exec calls one file transfer keeps in flight. */
+const transferLanes = 4;
 
 /** Sleeping boxes a keyed lookup wakes at once to read their markers. */
 const wakeBatch = 4;
@@ -165,19 +178,27 @@ function within<T>(work: Promise<T>, signal: AbortSignal | undefined, sandboxId?
   });
 }
 
-/**
- * Keys added to an account in this process, by API host, org, token and public key, so provider
- * instances made per request send one `PUT /account/key` between them.
- */
-const registrations = new Map<string, Promise<void>>();
+/** Runs `work` on each item, at most `lanes` at once, in order. */
+async function inLanes<T, R>(items: T[], lanes: number, work: (item: T) => Promise<R>) {
+  const queue = items.entries();
+  const out: R[] = [];
+
+  await Promise.all(
+    Array.from({ length: Math.min(lanes, items.length) }, async () => {
+      for (const [i, item] of queue) out[i] = await work(item);
+    }),
+  );
+
+  return out;
+}
 
 /**
  * What every provider instance in this process shares for one org: keyed lookups take turns, and a
- * box any instance holds a connection to is never put back to sleep by another instance's lookup.
+ * box any instance is running a command in is never put back to sleep by another instance's lookup.
  */
 interface OrgState {
   lookups: Promise<void>;
-  held: Map<string, number>;
+  busy: Map<string, number>;
 }
 
 const orgs = new Map<string, OrgState>();
@@ -187,27 +208,21 @@ function orgState(host: string, org: string): OrgState {
   let state = orgs.get(id);
 
   if (!state) {
-    state = { lookups: Promise.resolve(), held: new Map() };
+    state = { lookups: Promise.resolve(), busy: new Map() };
     orgs.set(id, state);
   }
 
   return state;
 }
 
-/** A box's connection, opened once and shared; `stop` cancels the open while it runs. */
-interface Entry {
-  conn: Promise<Connection>;
-  stop?: AbortController;
+/** A command's exec request, before the box user and the API add their part. */
+interface ExecRequest {
+  command: string;
+  cwd?: string;
+  env?: Record<string, string>;
+  stdin?: string;
+  timeoutMs: number;
 }
-
-/** A connection idle this long is checked before it is used again. */
-const checkAfterMs = 2_000;
-
-/**
- * A connection idle this long is reopened through a wake instead: its master is about to exit by
- * itself, and the box may have fallen asleep under it.
- */
-const reopenAfterMs = (persistSeconds - 20) * 1000;
 
 export function createTesserProvider(options: TesserOptions = {}): TesserProvider {
   const rawToken = () => options.token ?? process.env.TESSER_TOKEN;
@@ -259,42 +274,9 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
   const api = createNativeApi<"api">({ http, placeholder: "boxId" });
   const natives = new Map<string, TesserNative>();
 
-  const registrationOf = (pair: KeyFile) =>
-    createHash("sha256").update([host, orgId(), token(), pair.publicKey].join("\n")).digest("hex");
-
-  /** The adapter's key, added to the token's account once per process. Every wait after it installs the key. */
-  async function key(signal?: AbortSignal): Promise<KeyFile> {
-    const pair = keyFile(options.privateKey);
-    const id = registrationOf(pair);
-    let registered = registrations.get(id);
-
-    if (!registered) {
-      const sending = http
-        .request({ method: "PUT", path: "/account/key", body: { publicKey: pair.publicKey } })
-        .then(() => undefined);
-
-      registered = sending;
-      registrations.set(id, sending);
-      sending.catch(() => {
-        if (registrations.get(id) === sending) registrations.delete(id);
-      });
-    }
-
-    await within(registered, signal);
-
-    return pair;
-  }
-
-  /** Sends the key again on the next use: another client may have pushed it out of the account's 32. */
-  function forgetRegistration() {
-    const id = registrationOf(keyFile(options.privateKey));
-
-    registrations.delete(id);
-  }
-
   let membership: Promise<string> | undefined;
 
-  /** The token's membership: only boxes it owns take the adapter's key. */
+  /** The token's membership: boxes another member owns are never this SDK's. */
   function member(): Promise<string> {
     if (!membership) {
       const reading = http
@@ -325,80 +307,176 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
     return box;
   }
 
-  /** Wakes a box and waits until it is awake with the adapter's key installed. */
-  async function wake(id: string, signal?: AbortSignal): Promise<Box> {
-    await key(signal);
+  /** Wakes still in flight, by box: a pause waits them out so none wakes the box after it. */
+  const waking = new Map<string, Set<Promise<unknown>>>();
 
-    for (let round = 0; ; round++)
-      try {
-        const answer = await http.json({
-          method: "POST",
-          path: "/box/{boxId}/touch",
-          params: { boxId: id },
-          sandboxId: id,
-          query: { wait: waitSeconds },
-          readOnly: true,
-          signal,
-          timeoutMs: (waitSeconds + 15) * 1000,
-        });
+  /** Wakes a box and waits until it is awake. */
+  function wake(id: string, signal?: AbortSignal): Promise<Box> {
+    const work = (async () => {
+      for (let round = 0; ; round++)
+        try {
+          const answer = await http.json({
+            method: "POST",
+            path: "/box/{boxId}/touch",
+            params: { boxId: id },
+            sandboxId: id,
+            query: { wait: waitSeconds },
+            readOnly: true,
+            timeoutMs: (waitSeconds + 15) * 1000,
+          });
 
-        // tesser's spec makes `box` optional on a touch answer; read the box when it is left out.
-        const box =
-          isJsonObject(answer) && answer.box !== undefined
-            ? parseBoxAnswer(answer)
-            : await readBox(id, signal);
+          // tesser's spec makes `box` optional on a touch answer; read the box when it is left out.
+          const box =
+            isJsonObject(answer) && answer.box !== undefined
+              ? parseBoxAnswer(answer)
+              : await readBox(id);
 
-        if (box.power === "removing" || box.power === "gone")
-          throw fail("the sandbox does not exist", "not_found", { sandboxId: id });
+          if (box.power === "removing" || box.power === "gone")
+            throw fail("the sandbox does not exist", "not_found", { sandboxId: id });
 
-        return box;
-      } catch (error) {
-        if (httpStatus(error)?.code === "box_asleep_waking" && round < waitRounds - 1) continue;
-        throw error;
-      }
+          return box;
+        } catch (error) {
+          if (httpStatus(error)?.code === "box_asleep_waking" && round < waitRounds - 1) continue;
+          throw error;
+        }
+    })();
+
+    const set = waking.get(id) ?? new Set();
+
+    waking.set(id, set);
+    set.add(work);
+    void work
+      .catch(() => undefined)
+      .finally(() => {
+        set.delete(work);
+
+        if (set.size === 0 && waking.get(id) === set) waking.delete(id);
+      });
+
+    // A caller that stops waiting leaves the wake to finish: tesser wakes the box either way.
+    return within(work, signal, id);
   }
 
-  /**
-   * Puts a box this adapter woke back to sleep, best effort, on a fresh short deadline, unless a
-   * connection other than the caller's `own` ones holds it in this process.
-   */
-  async function putBack(id: string, own = 0) {
-    if ((shared().held.get(id) ?? 0) > own) return;
+  /** Resolves once every wake this instance sent for `id` has settled. */
+  async function settled(id: string) {
+    while (waking.get(id)?.size) await Promise.allSettled(waking.get(id) ?? []);
+  }
+
+  /** Puts a box this adapter woke back to sleep, best effort, unless a command runs in it in this process. */
+  async function putBack(id: string) {
+    if (shared().busy.get(id)) return;
     await http
       .cleanup({ method: "POST", ...boxPath(id, "/sleep"), readOnly: true })
       .catch(() => undefined);
   }
 
-  // One SSH connection per box, opened on first use. `ready` holds boxes just answered awake with the key
-  // installed (a create or a wake), so their first connection needs no touch.
-  const connections = new Map<string, Entry>();
-  const ready = new Map<string, Box>();
+  /**
+   * One exec call. A sleeping box is woken and the call sent again; nothing ran the first time. Any
+   * other failure after the request left is not retried: unless `readOnly`, it is `outcome_unknown`.
+   */
+  async function call(
+    id: string,
+    request: ExecRequest,
+    opts: {
+      signal?: AbortSignal;
+      readOnly?: boolean;
+      /** Stops a wake and keeps the call from being sent; it never cuts off one already sent. */
+      until?: AbortSignal;
+      /** `sending` is true while a request is out, so a caller knows whether the command may run. */
+      flight?: { sending: boolean };
+    } = {},
+  ): Promise<ExecAnswer> {
+    const until = opts.until ?? opts.signal;
+    const busy = shared().busy;
 
-  function hold(id: string, entry: Entry) {
-    if (!connections.has(id)) {
-      const held = shared().held;
+    busy.set(id, (busy.get(id) ?? 0) + 1);
 
-      held.set(id, (held.get(id) ?? 0) + 1);
+    try {
+      for (let round = 0; ; round++)
+        try {
+          if (until?.aborted || opts.signal?.aborted)
+            throw fail("the call was cancelled", "aborted", { sandboxId: id });
+
+          if (opts.flight) opts.flight.sending = true;
+
+          return parseExec(
+            await http
+              .json({
+                method: "POST",
+                path: "/box/{boxId}/exec",
+                params: { boxId: id },
+                sandboxId: id,
+                body: { ...request },
+                readOnly: opts.readOnly,
+                signal: opts.signal,
+                timeoutMs: request.timeoutMs + answerGraceMs,
+              })
+              .finally(() => {
+                if (opts.flight) opts.flight.sending = false;
+              }),
+          );
+        } catch (error) {
+          const status = httpStatus(error);
+
+          if (
+            (status?.code === "box_asleep_waking" || status?.code === "box_moving") &&
+            round < waitRounds
+          ) {
+            await wake(id, until);
+            continue;
+          }
+
+          const refused = error instanceof SandboxError && error.code === "unsupported";
+
+          if (refused && status?.status === 403)
+            throw fail(
+              "tesser refused the command: exec runs only in boxes in tesser's cloud that the token may use (own-AWS orgs are not supported)",
+              "unsupported",
+              { sandboxId: id, cause: error },
+            );
+
+          if (refused && status?.status === 400)
+            throw fail(
+              `the box's agent is too old to run commands over the API; update it with POST /box/${id}/boxd/update`,
+              "unsupported",
+              { sandboxId: id, cause: error },
+            );
+          throw error;
+        }
+    } finally {
+      const left = (busy.get(id) ?? 1) - 1;
+
+      if (left > 0) busy.set(id, left);
+      else busy.delete(id);
     }
-
-    connections.set(id, entry);
   }
 
-  /** Drops `id`'s connection entry, only when it is still `entry` if one is given. */
-  function release(id: string, entry?: Entry) {
-    const current = connections.get(id);
+  /** Runs an adapter step; a non-zero exit or cut output is a failure. */
+  async function step(
+    id: string,
+    command: string,
+    opts: { stdin?: string; readOnly?: boolean; signal?: AbortSignal } = {},
+  ): Promise<string> {
+    const answer = await call(
+      id,
+      { command, stdin: opts.stdin, timeoutMs: 60_000 },
+      { readOnly: opts.readOnly, signal: opts.signal },
+    );
 
-    if (!current || (entry && current !== entry)) return;
-    connections.delete(id);
-    const held = shared().held;
-    const left = (held.get(id) ?? 1) - 1;
+    if (answer.exitCode !== 0)
+      throw fail(`a guest step exited ${String(answer.exitCode ?? answer.signal)}`, "provider", {
+        sandboxId: id,
+      });
 
-    if (left > 0) held.set(id, left);
-    else held.delete(id);
+    if (answer.stdoutTruncated)
+      throw fail("a guest step printed more than 256 KiB", "provider", { sandboxId: id });
+
+    return answer.stdout;
   }
 
   /** Boxes this instance made, or whose marker proved them an SDK sandbox: commands may run in them. */
   const trusted = new Set<string>();
+  const proving = new Map<string, Promise<void>>();
 
   /** Snapshots this instance made: deleting one needs no wake to prove what it is. */
   const snapshots = new Set<string>();
@@ -417,53 +495,25 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
     }
   }
 
-  function dial(box: Box, pair: KeyFile): Promise<Connection> {
-    if (!box.ip || box.hostKeys.length === 0)
-      return Promise.reject(
-        fail("the box has no SSH address yet; try again", "unavailable", {
-          sandboxId: box.id,
-          retryable: true,
-        }),
-      );
-
-    return connect({
-      key: pair,
-      target: { ip: box.ip, port: box.sshPort, hostKeys: box.hostKeys },
-      sandboxId: box.id,
-      redact: http.redact,
-    });
-  }
-
-  /** Dials `box`, and closes the connection if it opens after `signal` fired. */
-  async function dialWithin(box: Box, pair: KeyFile, signal: AbortSignal | undefined) {
-    const dialing = dial(box, pair);
-
-    try {
-      return await within(dialing, signal, box.id);
-    } catch (error) {
-      void dialing.then(
-        (late) => late.close(),
-        () => undefined,
-      );
-      throw error;
-    }
-  }
-
-  async function markerOf(conn: Connection, signal?: AbortSignal): Promise<Marker | undefined> {
-    const result = await collect(
-      conn,
-      `p=${quote(markerPath)}; [ -e "$p" ] || exit 44; cat -- "$p"`,
-      { signal },
+  async function markerOf(id: string, signal?: AbortSignal): Promise<Marker | undefined> {
+    const answer = await call(
+      id,
+      {
+        command: `p=${quote(markerPath)}; [ -e "$p" ] || exit 44; cat -- "$p"`,
+        timeoutMs: 30_000,
+      },
+      { readOnly: true, signal },
     );
 
-    if (result.exitCode === 44) return undefined;
+    if (answer.exitCode === 44) return undefined;
 
-    if (result.exitCode !== 0)
+    if (answer.exitCode !== 0)
       throw fail("could not read the sandbox marker; try again", "unavailable", {
+        sandboxId: id,
         retryable: true,
       });
 
-    return parseMarker(Buffer.from(result.stdout).toString("utf8"), markerKey());
+    return parseMarker(answer.stdout, markerKey());
   }
 
   const notSandbox = (id: string, marker: Marker | undefined) =>
@@ -476,157 +526,49 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
       : fail("the sandbox does not exist", "not_found", { sandboxId: id });
 
   /**
-   * Opens a box's connection, waking it when it sleeps. A box this instance has not made or proved
-   * runs nothing until its marker shows it is an SDK sandbox; one that is not (a snapshot, a fork,
-   * someone else's box) is put back to sleep if this woke it, and refused. `signal` is the entry's:
-   * `forget` fires it, and nothing after it fires starts a wake or keeps a connection. A wake already
-   * sent runs to its answer even so: tesser wakes the box either way, and a pause waiting on this
-   * open then puts it to sleep after it is up, not while it is still waking.
+   * Proves a box this instance has not made or proved is an SDK sandbox, waking it when it sleeps.
+   * One that is not (a snapshot, a fork, someone else's box) is put back to sleep if this woke it,
+   * and refused.
    */
-  async function open(id: string, signal: AbortSignal): Promise<Connection> {
-    let woke = false;
+  function prove(id: string): Promise<void> {
+    if (trusted.has(id)) return Promise.resolve();
+    let pending = proving.get(id);
 
-    for (let attempt = 0; ; attempt++) {
-      let box = ready.get(id);
-      ready.delete(id);
+    if (!pending) {
+      pending = (async () => {
+        const woke = (await readBox(id)).power === "asleep";
+        let marker: Marker | undefined;
 
-      if (!box) {
-        if (!trusted.has(id) && attempt === 0)
-          woke = (await readBox(id, signal)).power === "asleep";
-
-        if (signal.aborted) throw fail("the call was cancelled", "aborted", { sandboxId: id });
-        box = await wake(id);
-      }
-
-      let conn: Connection;
-
-      try {
-        conn = await dialWithin(box, await key(signal), signal);
-      } catch (error) {
-        if (signal.aborted || attempt >= 2 || (error instanceof SandboxError && !error.retryable)) {
-          if (woke) await putBack(id, 1);
+        try {
+          if (woke) await wake(id);
+          marker = await markerOf(id);
+        } catch (error) {
+          if (woke) await putBack(id);
           throw error;
         }
 
-        // A refused key may have left the account's newest 32: the next wake installs it again.
-        forgetRegistration();
-        await delay(500 * (attempt + 1));
-        continue;
-      }
+        if (isSandboxMarker(marker, id)) {
+          trusted.add(id);
 
-      if (trusted.has(id)) return conn;
-      let marker: Marker | undefined;
+          return;
+        }
 
-      try {
-        marker = await markerOf(conn, signal);
-      } catch (error) {
-        conn.close();
-
-        if (woke) await putBack(id, 1);
-        throw error;
-      }
-
-      if (isSandboxMarker(marker, id)) {
-        trusted.add(id);
-
-        return conn;
-      }
-
-      conn.close();
-
-      if (woke) await putBack(id, 1);
-      throw notSandbox(id, marker);
-    }
-  }
-
-  /** Whether a cached connection can carry the next call without a wake. A stale one is closed. */
-  async function usable(conn: Connection): Promise<boolean> {
-    if (conn.closed) return false;
-    const idle = conn.idleMs();
-
-    if (idle < checkAfterMs) return true;
-
-    if (idle < reopenAfterMs && (await conn.alive())) return true;
-    conn.close();
-
-    return false;
-  }
-
-  /** The box's shared connection. `signal` stops this caller's wait, not an open other callers share. */
-  async function connection(id: string, signal?: AbortSignal): Promise<Connection> {
-    const existing = connections.get(id);
-
-    if (existing) {
-      let live: Connection | undefined;
-
-      try {
-        live = await within(existing.conn, signal, id);
-      } catch (error) {
-        // A failed open is opened again below; only this caller's own cancellation ends here.
-        if (signal?.aborted) throw error;
-      }
-
-      if (live && (await usable(live))) return live;
-
-      release(id, existing);
+        if (woke) await putBack(id);
+        throw notSandbox(id, marker);
+      })().finally(() => proving.delete(id));
+      proving.set(id, pending);
     }
 
-    if (signal?.aborted) throw fail("the call was cancelled", "aborted", { sandboxId: id });
-    const raced = connections.get(id);
-
-    // Another caller opened one while this one checked the old connection.
-    if (raced) return connection(id, signal);
-    const stop = new AbortController();
-    const entry: Entry = { conn: open(id, stop.signal), stop };
-
-    hold(id, entry);
-    entry.conn.then(
-      () => {
-        entry.stop = undefined;
-      },
-      () => release(id, entry),
-    );
-
-    return within(entry.conn, signal, id);
-  }
-
-  /**
-   * Drops the box's connection: cancels an open still running and closes the connection. Resolves
-   * once that open has settled, so nothing it started can wake the box after this returns.
-   */
-  async function forget(id: string): Promise<void> {
-    ready.delete(id);
-    natives.delete(id);
-    const existing = connections.get(id);
-
-    if (!existing) return;
-    release(id, existing);
-    existing.stop?.abort();
-    await existing.conn.then(
-      (c) => c.close(),
-      () => undefined,
-    );
-  }
-
-  /** Runs an adapter step; a non-zero exit is a failure. */
-  async function shell(id: string, command: string, stdin?: Uint8Array) {
-    const result = await collect(await connection(id), command, { stdin });
-
-    if (result.exitCode !== 0)
-      throw fail(`a guest step exited ${String(result.exitCode)}`, "provider", { sandboxId: id });
-
-    return result.stdout;
+    return pending;
   }
 
   const writeMarker = (id: string, marker: Marker) =>
-    shell(
-      id,
-      `t=${quote(`${markerPath}.tmp`)}; cat > "$t" && mv -f "$t" ${quote(markerPath)}`,
-      Buffer.from(sealMarker(marker, markerKey())),
-    );
+    step(id, `t=${quote(`${markerPath}.tmp`)}; cat > "$t" && mv -f "$t" ${quote(markerPath)}`, {
+      stdin: sealMarker(marker, markerKey()),
+    });
 
   async function remove(id: string) {
-    void forget(id);
+    natives.delete(id);
     trusted.delete(id);
     sleepers.delete(id);
 
@@ -697,8 +639,7 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
     trusted.add(copy.id);
 
     try {
-      ready.set(copy.id, await wake(copy.id, signal));
-      const marker = await markerOf(await connection(copy.id));
+      const marker = await markerOf(copy.id, signal);
 
       if (marker?.kind !== "snapshot" || marker.id !== from)
         throw fail("from must be a snapshot ID from snapshot()", "invalid_argument");
@@ -722,49 +663,23 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
     return info;
   }
 
-  /** An awake box's info when its marker proves it an SDK sandbox. A connection this opened is kept only then. */
-  async function readAwake(
-    box: Box,
-    pair: KeyFile,
-    signal: AbortSignal | undefined,
-  ): Promise<SandboxInfo | undefined> {
-    const existing = connections.get(box.id);
+  /** An awake box's info when its marker proves it an SDK sandbox. */
+  async function readAwake(box: Box, signal?: AbortSignal): Promise<SandboxInfo | undefined> {
+    const marker = await markerOf(box.id, signal);
 
-    if (existing) {
-      const marker = await markerOf(await within(existing.conn, signal, box.id), signal);
+    if (!isSandboxMarker(marker, box.id)) return undefined;
+    trusted.add(box.id);
 
-      return isSandboxMarker(marker, box.id) ? infoOf(box, marker) : undefined;
-    }
-
-    const conn = await dialWithin(box, pair, signal);
-    let keep = false;
-
-    try {
-      const marker = await markerOf(conn, signal);
-
-      if (!isSandboxMarker(marker, box.id)) return undefined;
-      trusted.add(box.id);
-
-      if (!connections.has(box.id)) {
-        hold(box.id, { conn: Promise.resolve(conn) });
-        keep = true;
-      }
-
-      return infoOf(box, marker);
-    } finally {
-      if (!keep) conn.close();
-    }
+    return infoOf(box, marker);
   }
 
   /**
-   * The token's workbench boxes: the awake ones that prove to be SDK sandboxes, read on the address
-   * the list gave, eight at a time, and the sleeping ones, unread. A box another member owns does not
-   * take the adapter's key, so it is never this SDK's.
+   * The token's workbench boxes: the awake ones that prove to be SDK sandboxes, read eight at a time,
+   * and the sleeping ones, unread. A box another member owns is never this SDK's.
    */
   async function scan(
     signal?: AbortSignal,
   ): Promise<{ found: SandboxInfo[]; asleep: Box[]; error?: unknown }> {
-    const pair = await key(signal);
     const me = await within(member(), signal);
 
     const boxes = parseBoxList(await http.json({ method: "GET", path: "/boxes", signal })).filter(
@@ -777,7 +692,7 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
 
     for (let i = 0; i < awake.length; i += 8) {
       const settled = await Promise.allSettled(
-        awake.slice(i, i + 8).map((box) => readAwake(box, pair, signal)),
+        awake.slice(i, i + 8).map((box) => readAwake(box, signal)),
       );
 
       for (const entry of settled) {
@@ -792,23 +707,14 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
     return { found, asleep: boxes.filter((box) => box.power === "asleep"), error: firstError };
   }
 
-  /**
-   * Reads a box's marker on a connection of its own, waking it first if it sleeps. A failure puts back
-   * to sleep a box this woke; on success the caller closes the connection or keeps it.
-   */
+  /** Reads a box's marker, waking it first if it sleeps. A failure puts back to sleep a box this woke. */
   async function probe(box: Box, signal?: AbortSignal) {
     const woke = box.power === "asleep";
 
     try {
       const awake = box.power === "awake" ? box : await wake(box.id, signal);
-      const conn = await dialWithin(awake, await key(signal), signal);
 
-      try {
-        return { marker: await markerOf(conn, signal), conn, awake, woke };
-      } catch (error) {
-        conn.close();
-        throw error;
-      }
+      return { marker: await markerOf(box.id, signal), awake, woke };
     } catch (error) {
       if (woke) await putBack(box.id);
       throw error;
@@ -817,61 +723,210 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
 
   const oldest = (infos: SandboxInfo[]) => infos.sort((a, b) => a.createdAt - b.createdAt)[0];
 
+  /** Writes `bytes` to `path` on the box, atomically, one exec call per chunk past the first. */
+  async function upload(id: string, path: string, bytes: Uint8Array, mode?: number) {
+    const check = (answer: ExecAnswer) => {
+      switch (answer.exitCode) {
+        case 0:
+          return answer;
+        case 44:
+          throw fail("the parent directory does not exist", "file_not_found", { sandboxId: id });
+        case 21:
+          throw fail("the path is a directory", "invalid_argument", { sandboxId: id });
+        case 22:
+          throw fail("the path is a symlink loop", "invalid_argument", { sandboxId: id });
+        case 23:
+          throw fail("the path is not a regular file", "invalid_argument", { sandboxId: id });
+        case 24:
+          throw fail("a parent of the path is not a directory", "invalid_argument", {
+            sandboxId: id,
+          });
+        default:
+          throw fail("could not write the file", "provider", { sandboxId: id });
+      }
+    };
+
+    const send = (command: string, data?: Uint8Array) =>
+      call(id, {
+        command,
+        stdin: data === undefined ? undefined : Buffer.from(data).toString("base64"),
+        timeoutMs: 60_000,
+      }).then(check);
+
+    if (bytes.length <= chunkBytes) {
+      await send(writeCommand("put", path, modeArg(mode)), bytes);
+
+      return;
+    }
+
+    const temp = (await send(writeCommand("begin", path))).stdout;
+
+    try {
+      const offsets: number[] = [];
+
+      for (let at = 0; at < bytes.length; at += chunkBytes) offsets.push(at);
+      await inLanes(offsets, transferLanes, (at) =>
+        send(writeCommand("chunk", temp, String(at)), bytes.subarray(at, at + chunkBytes)),
+      );
+      await send(writeCommand("commit", path, temp, modeArg(mode)));
+    } catch (error) {
+      await call(id, { command: writeCommand("abort", temp), timeoutMs: 30_000 }).catch(
+        () => undefined,
+      );
+      throw error;
+    }
+  }
+
+  /** Reads `path` from the box, one exec call per chunk, a few at once. */
+  async function download(id: string, path: string, range?: { offset: number; length: number }) {
+    const offset = range?.offset ?? 0;
+    const end = range === undefined ? Infinity : offset + range.length;
+
+    const read = async (at: number, length: number) => {
+      const answer = await call(
+        id,
+        { command: readCommand(path, at, length), timeoutMs: 60_000 },
+        { readOnly: true },
+      );
+
+      if (answer.exitCode === 44)
+        throw fail("the file does not exist", "file_not_found", { sandboxId: id });
+
+      if (answer.exitCode === 45)
+        throw fail("the path is a directory", "invalid_argument", { sandboxId: id });
+
+      if (answer.exitCode !== 0 || answer.stdoutTruncated)
+        throw fail("could not read the file", "provider", { sandboxId: id });
+      const newline = answer.stdout.indexOf("\n");
+
+      return {
+        size: Number(answer.stdout.slice(0, newline)),
+        bytes: Buffer.from(answer.stdout.slice(newline + 1), "base64"),
+      };
+    };
+
+    const want = (at: number) => Math.min(chunkBytes, end - at);
+    const first = await read(offset, want(offset));
+    const parts = [first.bytes];
+    let at = offset + first.bytes.length;
+
+    if (first.bytes.length === want(offset) && at < end) {
+      if (first.size > at) {
+        const known = Math.min(end, first.size);
+        const offsets: number[] = [];
+
+        for (let o = at; o < known; o += chunkBytes) offsets.push(o);
+
+        const rest = await inLanes(offsets, transferLanes, (o) =>
+          read(o, Math.min(chunkBytes, known - o)),
+        );
+
+        for (const part of rest) parts.push(part.bytes);
+      } else {
+        // A file whose size the kernel does not report (/proc): read on until a short read.
+        for (let n = want(at); n > 0; n = want(at)) {
+          const more = await read(at, n);
+
+          parts.push(more.bytes);
+          at += more.bytes.length;
+
+          if (more.bytes.length < n) break;
+        }
+      }
+    }
+
+    return new Uint8Array(Buffer.concat(parts));
+  }
+
   async function exec(id: string, input: ExecInput): Promise<ExecResult> {
+    if (input.timeoutMs > maxExecMs)
+      throw fail(
+        "a command runs for at most 5 minutes; start longer work in the background with box.process() and poll it",
+        "unsupported",
+        { sandboxId: id },
+      );
     const timedOut: ExecResult = { exitCode: null, timedOut: true };
 
-    // One deadline from the start: a timeout or abort while the box wakes, the connection opens or
-    // the command waits for a session settles the call without starting the command.
+    // One deadline from the start: a timeout or abort before the command is sent (while the box wakes,
+    // say) settles the call without sending it.
     const stop = new AbortController();
-    const timer = setTimeout(() => stop.abort(), Math.min(input.timeoutMs, 2 ** 31 - 1));
+    const timer = setTimeout(() => stop.abort(), input.timeoutMs);
     const relay = () => stop.abort();
 
     input.signal?.addEventListener("abort", relay, { once: true });
 
     if (input.signal?.aborted) stop.abort();
+    const signal = stop.signal;
 
     try {
-      if (stop.signal.aborted) return timedOut;
-      let conn: Connection;
-      let remote: Remote;
+      if (signal.aborted) return timedOut;
       const tag = randomUUID();
-      const decoders = { stdout: new TextDecoder(), stderr: new TextDecoder() };
-
-      const emit = (stream: "stdout" | "stderr", data: Uint8Array) => {
-        const text = decoders[stream].decode(data, { stream: true });
-
-        if (text) input.onChunk({ stream, text });
-      };
+      let stdin = input.stdin;
+      let staged = "";
+      let body = input.command;
 
       try {
-        conn = await connection(id, stop.signal);
-        remote = await conn.run(launcher, {
-          stdin: execFrame({
-            cwd: input.cwd,
-            command: input.command,
-            tag,
-            env: input.env,
-            stdin: input.stdin,
-            activityPath: input.activityPath,
-          }),
-          signal: stop.signal,
-          onStdout: (data) => emit("stdout", data),
-          onStderr: (data) => emit("stderr", data),
-        });
+        await within(prove(id), signal, id);
+
+        // Text past the API's limits waits in files the command reads and removes.
+        if (stdin !== undefined && Buffer.byteLength(stdin) > maxStdinBytes) {
+          const path = `${stageDir}/${tag}.in`;
+
+          await step(id, `mkdir -p ${stageDir}`, { signal });
+          await within(upload(id, path, Buffer.from(stdin), 0o600), signal, id);
+          staged = `exec 0<${path}; rm -f ${path}; `;
+          stdin = undefined;
+        }
+
+        if (envPrefix.length + staged.length + body.length > maxCommandChars) {
+          const path = `${stageDir}/${tag}.sh`;
+
+          await step(id, `mkdir -p ${stageDir}`, { signal });
+          await within(upload(id, path, Buffer.from(body), 0o600), signal, id);
+          body = `sh ${path}; c=$?; rm -f ${path}; exit $c`;
+        }
       } catch (error) {
-        if (stop.signal.aborted) return timedOut;
+        if (signal.aborted) return timedOut;
         throw error;
       }
 
+      const request = new AbortController();
+      const flight = { sending: false };
+
+      const sending = call(
+        id,
+        {
+          command: envPrefix + staged + body,
+          cwd: input.cwd,
+          env: { ...input.env, [runTag]: tag },
+          stdin,
+          timeoutMs: Math.max(1, Math.ceil(input.timeoutMs)),
+        },
+        { signal: request.signal, until: signal, flight },
+      );
+
       const stopped = new Promise<"stopped">((resolve) => {
-        if (stop.signal.aborted) resolve("stopped");
-        else stop.signal.addEventListener("abort", () => resolve("stopped"), { once: true });
+        if (signal.aborted) resolve("stopped");
+        else signal.addEventListener("abort", () => resolve("stopped"), { once: true });
       });
 
-      const outcome = await Promise.race([remote.done, stopped]);
+      const outcome = await Promise.race([sending, stopped]);
 
       if (outcome === "stopped") {
-        if (!(await kill(id, tag, remote, input.activityPath)))
+        // Stopped while the box woke: the command was never sent, and now never will be.
+        if (!flight.sending) {
+          await sending.catch(() => undefined);
+
+          return timedOut;
+        }
+
+        const killed = await kill(id, tag);
+
+        // The answer follows the kill; past a short wait it is dropped.
+        await Promise.race([sending.catch(() => undefined), delay(5_000)]);
+        request.abort();
+
+        if (!killed)
           throw fail(
             "a timed-out or cancelled command could not be confirmed stopped; it may still be running in the sandbox",
             "outcome_unknown",
@@ -881,122 +936,72 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
         return timedOut;
       }
 
-      for (const stream of ["stdout", "stderr"] as const) {
-        const rest = decoders[stream].decode();
+      if (outcome.stdout) input.onChunk({ stream: "stdout", text: outcome.stdout });
 
-        if (rest) input.onChunk({ stream, text: rest });
+      if (outcome.stdoutTruncated)
+        input.onChunk({ stream: "stderr", text: "\ntesser: stdout passed 256 KiB and was cut\n" });
+
+      if (outcome.stderr) input.onChunk({ stream: "stderr", text: outcome.stderr });
+
+      if (outcome.stderrTruncated)
+        input.onChunk({ stream: "stderr", text: "\ntesser: stderr passed 256 KiB and was cut\n" });
+
+      if (outcome.timedOut) return timedOut;
+
+      if (outcome.exitCode === null) {
+        const number = Object.entries(constants.signals).find(
+          ([signalName]) => signalName === outcome.signal,
+        )?.[1];
+
+        return { exitCode: number === undefined ? null : 128 + number, timedOut: false };
       }
 
-      // ssh exits 255 for its own failures too: a command's 255 holds only while the connection does.
-      // The command had started by then and may have had effects, so it is never safe to repeat; its
-      // group is killed on a fresh connection so it does not keep running unseen.
-      if (outcome === null || (outcome === 255 && !(await conn.alive()))) {
-        const stopped = await kill(id, tag, remote, input.activityPath);
-
-        throw fail(
-          stopped
-            ? "the SSH connection closed while the command ran; it may have run in part, and it is stopped now"
-            : "the SSH connection closed while the command ran; it may still be running in the sandbox",
-          "outcome_unknown",
-          { sandboxId: id },
-        );
-      }
-
-      return { exitCode: outcome, timedOut: false };
+      return { exitCode: outcome.exitCode, timedOut: false };
     } finally {
       clearTimeout(timer);
       input.signal?.removeEventListener("abort", relay);
     }
   }
 
-  /**
-   * Kills a started command's process group on the control lane, which user commands never fill, and
-   * then the local ssh process: ending only the local process would leave the group running. True
-   * once the guest confirms the group is gone, within {@link killDeadlineMs}.
-   */
-  async function kill(
-    id: string,
-    tag: string,
-    remote: Remote,
-    activityPath?: string,
-  ): Promise<boolean> {
-    const cleanup = AbortSignal.timeout(killDeadlineMs);
-    let confirmed = false;
+  /** Kills a cancelled command's process groups, true once the guest confirms none is left. */
+  async function kill(id: string, tag: string): Promise<boolean> {
+    const deadline = AbortSignal.timeout(killDeadlineMs);
 
-    try {
-      for (let attempt = 0; attempt < 3 && !cleanup.aborted && !confirmed; attempt++) {
-        if (attempt > 0) await delay(200);
+    for (let attempt = 0; attempt < 3 && !deadline.aborted; attempt++) {
+      if (attempt > 0) await delay(200);
 
-        try {
-          const conn = await connection(id, cleanup);
+      try {
+        const answer = await call(
+          id,
+          { command: killCommand(tag), timeoutMs: 10_000 },
+          { signal: deadline },
+        );
 
-          const result = await collect(conn, killCommand(tag, activityPath), {
-            lane: "control",
-            signal: cleanup,
-          });
-
-          confirmed = result.exitCode === 0;
-        } catch {
-          // Try again on a fresh connection while the deadline lasts.
-        }
+        if (answer.exitCode === 0) return true;
+      } catch {
+        // Killing is idempotent: try again while the deadline lasts.
       }
-    } finally {
-      remote.kill();
-      await Promise.race([remote.done.catch(() => undefined), delay(5_000)]);
     }
 
-    return confirmed;
+    return false;
   }
 
   function guest(id: string): Guest {
     return {
       name: "tesser",
-      raw: async (command) => Buffer.from(await shell(id, command)).toString("utf8"),
-      async upload(path, bytes, mode) {
-        const result = await collect(await connection(id), writeCommand(path, mode), {
-          stdin: bytes,
-        });
+      raw: async (command) => {
+        await prove(id);
 
-        switch (result.exitCode) {
-          case 0:
-            return;
-          case 44:
-            throw fail("the parent directory does not exist", "file_not_found", { sandboxId: id });
-          case 21:
-            throw fail("the path is a directory", "invalid_argument", { sandboxId: id });
-          case 22:
-            throw fail("the path is a symlink loop", "invalid_argument", { sandboxId: id });
-          case 23:
-            throw fail("the path is not a regular file", "invalid_argument", { sandboxId: id });
-          case 24:
-            throw fail("a parent of the path is not a directory", "invalid_argument", {
-              sandboxId: id,
-            });
-          default:
-            throw fail("could not write the file", "provider", { sandboxId: id });
-        }
+        return step(id, command);
+      },
+      async upload(path, bytes, mode) {
+        await prove(id);
+        await upload(id, path, bytes, mode);
       },
       async read(path, range) {
-        const body =
-          range === undefined
-            ? `cat -- "$p"`
-            : `tail -c +${range.offset + 1} -- "$p" | head -c ${range.length}`;
+        await prove(id);
 
-        const result = await collect(
-          await connection(id),
-          `p=${quote(path)}; [ -e "$p" ] || exit 44; [ -d "$p" ] && exit 45; ${body}`,
-        );
-
-        if (result.exitCode === 44)
-          throw fail("the file does not exist", "file_not_found", { sandboxId: id });
-
-        if (result.exitCode === 45)
-          throw fail("the path is a directory", "invalid_argument", { sandboxId: id });
-
-        if (result.exitCode !== 0)
-          throw fail("could not read the file", "provider", { sandboxId: id });
-
-        return Uint8Array.from(result.stdout);
+        return download(id, path, range);
       },
     };
   }
@@ -1012,9 +1017,9 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
   const provider: TesserProvider = {
     name,
     keyMode: "best-effort",
-    // The launcher maintains input.activityPath itself, so core skips shell wrapping and
-    // post-timeout marker-removal RPCs.
-    inlineActivity: true,
+    // Every exec shares the box's PID namespace and `ubuntu` reads any environ through sudo, so the
+    // core tags commands instead of keeping activity files.
+    procActivity: true,
     readsMetadataOnlyWhenRunning: true,
     recordsSecretNames: true,
     capabilities: new Set<TesserCapability>(["pause", "snapshot", "snapshot-delete", "size"]),
@@ -1042,7 +1047,6 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
       const signal = input.signal;
 
       if (signal?.aborted) throw fail("creation aborted", "aborted");
-      await key(signal);
 
       const box =
         input.from === undefined
@@ -1054,27 +1058,19 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
       trusted.add(id);
 
       try {
-        if (input.from === undefined)
-          ready.set(id, box.power === "awake" ? box : await wake(id, signal));
-
         if (signal?.aborted) throw fail("creation aborted", "aborted", { sandboxId: id });
         const marker: Marker = { id, kind: "sandbox", labels: { ...input.labels } };
 
         if (input.key !== undefined) marker.key = input.key;
 
-        await shell(
-          id,
-          setupCommand,
-          Buffer.from(
-            JSON.stringify({
-              env: envFile(input.env ?? {}),
-              secretNames:
-                input.secretNames === undefined ? null : JSON.stringify(input.secretNames),
-              markerPath,
-              marker: sealMarker(marker, markerKey()),
-            }),
-          ),
-        );
+        await step(id, setupCommand, {
+          stdin: JSON.stringify({
+            env: envScript(input.env ?? {}),
+            secretNames: input.secretNames === undefined ? null : JSON.stringify(input.secretNames),
+            markerPath,
+            marker: sealMarker(marker, markerKey()),
+          }),
+        });
 
         if (signal?.aborted) throw fail("creation aborted", "aborted", { sandboxId: id });
       } catch (error) {
@@ -1162,10 +1158,7 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
 
           await Promise.all(
             reads.map(async (read) => {
-              if (read === chosen) return;
-              read.conn.close();
-
-              if (read.woke) await putBack(read.awake.id);
+              if (read !== chosen && read.woke) await putBack(read.awake.id);
             }),
           );
 
@@ -1175,9 +1168,6 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
           trusted.add(id);
           sleepers.delete(id);
           hints.set(key, id);
-
-          if (connections.has(id)) chosen.conn.close();
-          else hold(id, { conn: Promise.resolve(chosen.conn) });
 
           return infoOf(chosen.awake, chosen.marker);
         }
@@ -1203,12 +1193,10 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
         return infoOf(box, undefined);
       }
 
-      const marker = await markerOf(await connection(id));
+      const marker = await markerOf(id);
 
-      if (!isSandboxMarker(marker, id)) {
-        await forget(id);
-        throw notSandbox(id, marker);
-      }
+      if (!isSandboxMarker(marker, id)) throw notSandbox(id, marker);
+      trusted.add(id);
 
       return infoOf(box, marker);
     },
@@ -1226,7 +1214,7 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
     destroy: (id) => remove(id),
 
     async close(id) {
-      await forget(id);
+      natives.delete(id);
     },
 
     exec,
@@ -1250,14 +1238,15 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
     },
 
     async pause(id) {
-      // Waits for an open still running (a timed-out command's, say) so it can't wake the box after.
-      await forget(id);
+      // A wake still in flight (a timed-out command's, say) would wake the box after the sleep.
+      await settled(id);
       await http.request({ method: "POST", ...boxPath(id, "/sleep"), readOnly: true });
     },
 
     async resume(id) {
-      // Opening the connection wakes the box, and refuses one that is not an SDK sandbox.
-      await shell(id, "true");
+      // Proving a box wakes it, and refuses one that is not an SDK sandbox.
+      await prove(id);
+      await wake(id);
     },
 
     async isStopped(id) {
@@ -1273,13 +1262,9 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
       // a snapshot, so restoring from any other box is refused.
       const copy = await fork(id);
 
-      trusted.add(copy.id);
-
       try {
-        ready.set(copy.id, await wake(copy.id));
         await writeMarker(copy.id, { id: copy.id, kind: "snapshot", labels: {} });
-        await forget(copy.id);
-        trusted.delete(copy.id);
+        await settled(copy.id);
         await http.request({ method: "POST", ...boxPath(copy.id, "/sleep"), readOnly: true });
       } catch (error) {
         return abandon(copy.id, error);
@@ -1308,8 +1293,6 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
       if (!snapshots.has(snapshotId)) {
         const proof = await probe(box);
 
-        proof.conn.close();
-
         if (proof.marker?.kind !== "snapshot" || proof.marker.id !== snapshotId) {
           if (proof.woke) await putBack(snapshotId);
           throw fail(`${snapshotId} is not a snapshot`, "invalid_argument", {
@@ -1318,7 +1301,7 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
         }
       }
 
-      void forget(snapshotId);
+      natives.delete(snapshotId);
 
       try {
         await http.request({ method: "POST", ...boxPath(snapshotId, "/rm") });

@@ -41,8 +41,6 @@ export interface CliIo {
   readonly checkTar?: () => Promise<boolean>;
   /** Test hook: override Docker socket reachability check. */
   readonly checkDocker?: () => Promise<boolean>;
-  /** Test hook: override the OpenSSH 9.0+ client check. */
-  readonly checkSsh?: () => Promise<boolean>;
 }
 
 const COMMANDS = ["doctor", "providers", "run", "exec", "list", "mcp"] as const;
@@ -137,7 +135,7 @@ const COMMAND_FLAGS: Record<Command, ReadonlySet<string>> = {
 const HELP = `Usage: sandbox-sdk <command> [options]
 
 Commands:
-  doctor                        Check runtime, tar, Docker, ssh, credentials, and peer SDKs
+  doctor                        Check runtime, tar, Docker, credentials, and peer SDKs
   providers                     List built-in providers and their configuration status
   run [options] [--] <cmd...>   Create a sandbox, run a command, and clean up
   exec [options] <id> [--] <cmd...>  Connect to an existing sandbox and run a command
@@ -188,7 +186,7 @@ Command quoting:
 `;
 
 const COMMAND_HELP: Record<Command, string> = {
-  doctor: `Usage: sandbox-sdk doctor [--provider <name>] [--json]\n\nCheck Node/Bun version, host tar, Docker reachability, the OpenSSH client, credentials, and optional peer SDKs.\n`,
+  doctor: `Usage: sandbox-sdk doctor [--provider <name>] [--json]\n\nCheck Node/Bun version, host tar, Docker reachability, credentials, and optional peer SDKs.\n`,
   providers: `Usage: sandbox-sdk providers [--configured] [--json]\n\nList built-in providers, optional peer packages, credential env vars, and readiness.\n`,
   list: `Usage: sandbox-sdk list --provider <name> [--label KEY=VALUE]... [--json]\n\nList sandboxes created by Sandbox SDK on the selected provider.\n`,
   run: `Usage: sandbox-sdk run --provider <name> [options] [--] <command...>\n\nOptions must appear before the command; everything after the first command word is passed verbatim.\n\nOptions:\n  --key <key>            Reuse or create a keyed sandbox (leaves it running)\n  --keep                 Close instead of destroying the sandbox on exit\n  --cwd <dir>            Working directory inside the sandbox\n  --timeout-ms <ms>      Command timeout in milliseconds\n  --env KEY=VALUE        Environment variable (repeatable; not redacted, do not pass secrets)\n  --secret-env NAME      Inject host env NAME as a redacted secret (repeatable)\n  --network all|none     Network policy\n  --size small|medium|large  Machine size preset\n  --json                 Print machine-readable JSON\n`,
@@ -419,17 +417,6 @@ async function defaultCheckTar(): Promise<boolean> {
     await execHost("tar", ["--version"], { timeout: 3000 });
 
     return true;
-  } catch {
-    return false;
-  }
-}
-
-async function defaultCheckSsh(): Promise<boolean> {
-  try {
-    const { stdout, stderr } = await execHost("ssh", ["-V"], { timeout: 3000 });
-    const version = /OpenSSH_(\d+)\./.exec(`${stderr}${stdout}`);
-
-    return Number(version?.[1] ?? 0) >= 9;
   } catch {
     return false;
   }
@@ -752,18 +739,16 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
           : null;
 
         const targetSpecs = targetName ? [CLI_PROVIDER_MAP.get(targetName)!] : CLI_PROVIDERS;
-        const checkSsh = targetSpecs.some((spec) => spec.requiresSsh);
-        const sshOk = checkSsh ? await (io.checkSsh ?? defaultCheckSsh)() : null;
 
         const providers = targetSpecs.map((spec) => {
           const base = providerStatus(spec, io.env, resolvePeer);
 
           const usable =
-            base.status === "ready" &&
-            (spec.name !== "local" || dockerOk === true) &&
-            (!spec.requiresSsh || sshOk === true);
+            spec.name === "local"
+              ? base.status === "ready" && dockerOk === true
+              : base.status === "ready";
 
-          return { ...base, requiresSsh: spec.requiresSsh === true, usable };
+          return { ...base, usable };
         });
 
         const readyCount = providers.filter((entry) => entry.usable).length;
@@ -773,7 +758,6 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
           runtime,
           tar: { available: tarOk },
           docker: checkLocal ? { reachable: dockerOk } : undefined,
-          ssh: checkSsh ? { available: sshOk } : undefined,
           readyProviders: readyCount,
           providers,
         };
@@ -795,11 +779,6 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
             `  docker:  ${dockerOk ? "reachable" : "not reachable (start Docker Engine to use --provider local)"}`,
           );
 
-        if (checkSsh)
-          lines.push(
-            `  ssh:     ${sshOk ? "OpenSSH 9.0+" : "missing or older than OpenSSH 9.0 (tesser runs commands with ssh)"}`,
-          );
-
         lines.push("", "Providers:");
 
         for (const entry of providers) {
@@ -807,18 +786,14 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
             ? "ready"
             : entry.name === "local" && !dockerOk
               ? "docker-unavailable"
-              : entry.status === "ready" && entry.requiresSsh && !sshOk
-                ? "ssh-unavailable"
-                : entry.status;
+              : entry.status;
 
           const hint =
             state === "missing-peer"
               ? ` -> install ${entry.peer}`
               : state === "unconfigured"
                 ? ` -> set ${entry.credentials}`
-                : state === "ssh-unavailable"
-                  ? " -> install OpenSSH 9.0 or newer with `ssh` on PATH"
-                  : "";
+                : "";
 
           lines.push(`  ${entry.name.padEnd(14)} ${state}${hint}`);
         }

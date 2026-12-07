@@ -433,7 +433,7 @@ Snapshots are named by the run (`bench-<run>-<8 hex>`) and journaled with their 
 
 ### tesser
 
-tesser (`TESSER_TOKEN` and `TESSER_ORG`, an org API token from `tesser member token create` and the org id) needs the OpenSSH client (`ssh` 9.0 or newer) on the bench host. The default track is tesser's default size, standard, 2 vCPU / 8 GiB; there is no 4/8, so the same-machine track asks for large, `--size tesser=4:16384`, and its fingerprints are not equal-spec. Every size has a 40 GB disk, so a `diskGb` is refused before the run. Boxes have no hard lifetime and no per-box idle timeout; an idle box sleeps after the org's sleep-after.
+tesser (`TESSER_TOKEN` and `TESSER_ORG`, an org API token from `tesser member token create` and the org id) needs nothing else on the bench host. Commands run for at most 5 minutes, so tesser is left out of tracks with longer commands. The default track is tesser's default size, standard, 2 vCPU / 8 GiB; there is no 4/8, so the same-machine track asks for large, `--size tesser=4:16384`, and its fingerprints are not equal-spec. Every size has a 40 GB disk, so a `diskGb` is refused before the run. Boxes have no hard lifetime and no per-box idle timeout; an idle box sleeps after the org's sleep-after.
 
 Rates (https://tesser.sh/pricing, 2026-12-04): $0.045/hour small, $0.08 standard, $0.15 large, $0.29 xlarge, per second while awake; asleep boxes, and so the adapter's snapshots (forks of the disk kept asleep), cost nothing. The public API has no per-box usage read, so every tesser cost is an estimate. Bursts are capped at 50, the Max plan's box limit.
 
