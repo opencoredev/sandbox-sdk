@@ -7,6 +7,7 @@ export const PROVIDERS = {
   vercel: { name: "Vercel Sandbox", logo: "/integrations/vercel.svg" },
   modal: { name: "Modal", logo: "/integrations/modal.svg" },
   baseten: { name: "Baseten", logo: "/integrations/baseten.svg" },
+  beam: { name: "Beam", logo: undefined },
   instabox: { name: "Instabox", logo: "/integrations/instabox.svg" },
   maritime: { name: "Maritime", logo: "/integrations/maritime.svg" },
   microsandbox: { name: "Microsandbox", logo: "/integrations/microsandbox.svg" },

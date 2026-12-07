@@ -140,7 +140,7 @@ See the [CLI reference](https://sandbox-sdk.app/docs/reference/cli) for all flag
 | [Superserve](https://sandbox-sdk.app/docs/providers/superserve)        | `@opencoredev/sandbox-sdk/superserve`   | nothing                       |
 | [Boat](https://sandbox-sdk.app/docs/providers/boat)                    | `@opencoredev/sandbox-sdk/boat`         | nothing                       |
 | [Sandboxer](https://sandbox-sdk.app/docs/providers/sandboxer)          | `@opencoredev/sandbox-sdk/sandboxer`    | nothing                       |
-| Beam                                                                   | `@opencoredev/sandbox-sdk/beam`         | `@beamcloud/beam-js`          |
+| [Beam](https://sandbox-sdk.app/docs/providers/beam)                    | `@opencoredev/sandbox-sdk/beam`         | `@beamcloud/beam-js`          |
 | [Docker on your machine](https://sandbox-sdk.app/docs/providers/local) | `@opencoredev/sandbox-sdk/local`        | nothing; needs Docker running |
 | [agentOS](https://sandbox-sdk.app/docs/providers/agentos)              | `@opencoredev/sandbox-sdk/agentos`      | `@rivet-dev/agentos-core`     |
 | Memory, for tests                                                      | `@opencoredev/sandbox-sdk/memory`       | nothing                       |

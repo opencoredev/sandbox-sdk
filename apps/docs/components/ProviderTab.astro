@@ -26,11 +26,19 @@ const style = logo ? `--sbx-mark: url("${base}${logo}")` : undefined;
 */}
 <Tab title={label}>
   <p class="provider-tab-fallback">
-    <span aria-hidden="true" class="provider-logo" data-provider={provider} style={style}></span>
+    {
+      logo && (
+        <span aria-hidden="true" class="provider-logo" data-provider={provider} style={style}></span>
+      )
+    }
     <strong>{label}</strong>
   </p>
   <slot />
-  <template data-blume-tab-icon>
-    <span aria-hidden="true" class="provider-logo" data-provider={provider} style={style}></span>
-  </template>
+  {
+    logo && (
+      <template data-blume-tab-icon>
+        <span aria-hidden="true" class="provider-logo" data-provider={provider} style={style}></span>
+      </template>
+    )
+  }
 </Tab>

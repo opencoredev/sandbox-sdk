@@ -1,11 +1,11 @@
 ---
 title: Install
-description: Install Sandbox SDK, plus the provider SDK for Vercel, Modal, Baseten, Archil, Upstash, Railway, Luxor, boxd, or agentOS if you use one. Requirements, optional packages, and where your keys must stay.
+description: Install Sandbox SDK, plus the provider SDK for Vercel, Modal, Baseten, Beam, Archil, Upstash, Railway, Luxor, boxd, or agentOS if you use one. Requirements, optional packages, and where your keys must stay.
 ---
 
-Sandbox SDK is one npm package. The core has no runtime dependencies. E2B, Daytona, Freestyle, Superserve, Instabox, Maritime, Styne, Buddy, Agent 37, Boat, and Sandboxer need nothing else, because their adapters call the provider's HTTP API directly. Vercel, Modal, Baseten, Archil, Microsandbox, Upstash Box, Railway, Luxor, boxd, and agentOS need that provider's official SDK installed next to it, and you only install the ones you use.
+Sandbox SDK is one npm package. The core has no runtime dependencies. E2B, Daytona, Freestyle, Superserve, Instabox, Maritime, Styne, Buddy, Agent 37, Boat, and Sandboxer need nothing else, because their adapters call the provider's HTTP API directly. Vercel, Modal, Baseten, Beam, Archil, Microsandbox, Upstash Box, Railway, Luxor, boxd, and agentOS need that provider's official SDK installed next to it, and you only install the ones you use.
 
-This is OpenCore's `@opencoredev/sandbox-sdk`, not Cloudflare's [`@cloudflare/sandbox`](https://www.npmjs.com/package/@cloudflare/sandbox). The latest npm release is 1.5.0, published December 4, 2026 ([npm](https://www.npmjs.com/package/@opencoredev/sandbox-sdk/v/1.5.0)). It ships 21 cloud provider adapters plus Local (Docker), agentOS, and Memory, along with the `sandbox-sdk` [CLI](/reference/cli) and zero-dependency [MCP server](/integrations/mcp). The Beam adapter (`/beam`) is published but not documented yet; it needs `@beamcloud/beam-js@^1.1.6`.
+This is OpenCore's `@opencoredev/sandbox-sdk`, not Cloudflare's [`@cloudflare/sandbox`](https://www.npmjs.com/package/@cloudflare/sandbox). The latest npm release is 1.5.0, published December 4, 2026 ([npm](https://www.npmjs.com/package/@opencoredev/sandbox-sdk/v/1.5.0)). It ships 21 cloud provider adapters plus Local (Docker), agentOS, and Memory, along with the `sandbox-sdk` [CLI](/reference/cli) and zero-dependency [MCP server](/integrations/mcp).
 
 ## 1. Install the package
 
@@ -167,6 +167,42 @@ bun add "@basetenlabs/sandbox@^0.5.0"
 </Tabs>
 
 Needs `@basetenlabs/sandbox` 0.5.0 or a later 0.5 release (`^0.5.0`; 0.6 is outside it), Baseten's official SDK. Set `BASETEN_API_KEY`, or pass `apiKey` to `baseten()`.
+
+</ProviderTab>
+<ProviderTab provider="beam">
+
+<Tabs hash={false}>
+  <Tab title="npm">
+
+```bash
+npm install "@beamcloud/beam-js@^1.1.6"
+```
+
+  </Tab>
+  <Tab title="pnpm">
+
+```bash
+pnpm add "@beamcloud/beam-js@^1.1.6"
+```
+
+  </Tab>
+  <Tab title="yarn">
+
+```bash
+yarn add "@beamcloud/beam-js@^1.1.6"
+```
+
+  </Tab>
+  <Tab title="bun">
+
+```bash
+bun add "@beamcloud/beam-js@^1.1.6"
+```
+
+  </Tab>
+</Tabs>
+
+Needs `@beamcloud/beam-js` 1.1.6 or a later 1.x release (`^1.1.6`). Set `BEAM_TOKEN` and `BEAM_WORKSPACE_ID`, or pass `token` and `workspaceId` to `beam()`.
 
 </ProviderTab>
 <ProviderTab provider="daytona">
