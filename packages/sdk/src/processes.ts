@@ -1686,7 +1686,7 @@ export function makeProcesses(
       return (
         `if command -v python3 >/dev/null 2>&1; then python3 -c ${quote(py)} ${port}; ` +
         `elif command -v node >/dev/null 2>&1; then node -e ${quote(js)} ${port}; ` +
-        `elif command -v bash >/dev/null 2>&1; then bash -c 'exec 3<>/dev/tcp/127.0.0.1/'"$1" _ ${port}; ` +
+        `elif command -v bash >/dev/null 2>&1; then bash -c 'exec 3<>/dev/tcp/127.0.0.1/$1' _ ${port}; ` +
         `elif command -v nc >/dev/null 2>&1; then nc -z 127.0.0.1 ${port}; ` +
         "else exit 127; fi"
       );
@@ -1695,16 +1695,17 @@ export function makeProcesses(
     const target = new URL(httpPath, `http://127.0.0.1:${port}`).toString();
 
     const py =
-      "import sys,urllib.parse as p,urllib.request as u\nclass R(u.HTTPRedirectHandler):\n def redirect_request(self,req,fp,code,msg,hdrs,newurl):\n  a,b=p.urlparse(req.full_url),p.urlparse(newurl)\n  return super().redirect_request(req,fp,code,msg,hdrs,newurl) if (a.scheme,a.netloc)==(b.scheme,b.netloc) else None\nop=u.build_opener(R)\ntry:\n r=op.open(sys.argv[1],timeout=1)\n sys.exit(0 if 200<=r.status<300 else 1)\nexcept Exception:\n sys.exit(1)";
+      "import sys,urllib.parse as p,urllib.request as u\nclass R(u.HTTPRedirectHandler):\n def redirect_request(self,req,fp,code,msg,hdrs,newurl):\n  a,b=p.urlparse(req.full_url),p.urlparse(newurl)\n  return super().redirect_request(req,fp,code,msg,hdrs,newurl) if (a.scheme,a.netloc)==(b.scheme,b.netloc) else None\nop=u.build_opener(u.ProxyHandler({}),R)\ntry:\n r=op.open(sys.argv[1],timeout=1)\n sys.exit(0 if 200<=r.status<300 else 1)\nexcept Exception:\n sys.exit(1)";
 
     const js =
       'const base=new URL(process.argv[1]).origin;(async()=>{let u=process.argv[1];for(let i=0;i<5;i++){const r=await fetch(u,{redirect:"manual",signal:AbortSignal.timeout(1000)});await r.body?.cancel();if(r.ok)process.exit(0);const loc=r.headers.get("location");if(![301,302,303,307,308].includes(r.status)||!loc)process.exit(1);const n=new URL(loc,u);if(n.origin!==base)process.exit(1);u=n.toString();}process.exit(1);})().catch(()=>process.exit(1))';
 
     return (
+      "unset http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY; " +
       `if command -v python3 >/dev/null 2>&1; then python3 -c ${quote(py)} ${quote(target)}; ` +
       `elif command -v node >/dev/null 2>&1; then node -e ${quote(js)} ${quote(target)}; ` +
-      `elif command -v curl >/dev/null 2>&1; then curl -fsS --max-time 1 -o /dev/null ${quote(target)}; ` +
-      `elif command -v wget >/dev/null 2>&1; then wget -q --max-redirect=0 --timeout=1 -O /dev/null ${quote(target)}; ` +
+      `elif command -v curl >/dev/null 2>&1; then code=$(curl -sS --noproxy '*' --max-time 1 -o /dev/null -w '%{http_code}' ${quote(target)}) && [ "$code" -ge 200 ] && [ "$code" -lt 300 ]; ` +
+      `elif command -v wget >/dev/null 2>&1; then wget --no-proxy -q --max-redirect=0 --timeout=1 -O /dev/null ${quote(target)}; ` +
       "else exit 127; fi"
     );
   }
@@ -1719,7 +1720,16 @@ export function makeProcesses(
       const result = await provider.exec(id, {
         command: sandboxProbeCommand(port, httpPath),
         cwd: "/workspace",
-        env: { ...env, ...defaults },
+        env: {
+          ...env,
+          ...defaults,
+          http_proxy: "",
+          HTTP_PROXY: "",
+          https_proxy: "",
+          HTTPS_PROXY: "",
+          all_proxy: "",
+          ALL_PROXY: "",
+        },
         timeoutMs: Math.max(1_000, Math.min(5_000, remainingMs)),
         signal,
         onChunk() {},
@@ -1761,9 +1771,13 @@ export function makeProcesses(
           options.ready.from !== "preview" &&
           options.ready.from !== "sandbox"
         )
-          invalid('Readiness "from" must be "preview" or "sandbox"');
+          invalid("Readiness source must be 'preview' or 'sandbox'");
 
-        if ("http" in options.ready && options.ready.http.path !== undefined) {
+        if (
+          options.ready.from === "sandbox" &&
+          "http" in options.ready &&
+          options.ready.http.path !== undefined
+        ) {
           let target: URL;
 
           try {

@@ -130,4 +130,58 @@ describe('in-sandbox port and HTTP readiness with from: "sandbox" (#71)', () => 
       await streamBox.destroy();
     }
   });
+
+  test("bypasses sandbox http_proxy for loopback readiness checks", async () => {
+    const port = await freePort();
+
+    const box = await createSandbox(await shellProvider(), {
+      env: { http_proxy: "http://127.0.0.1:1", HTTP_PROXY: "http://127.0.0.1:1" },
+    });
+
+    try {
+      const proc = await box.start(
+        `node -e 'require("http").createServer((_,res)=>{res.statusCode=200;res.end("ok")}).listen(${port},"127.0.0.1")'`,
+        {
+          name: "proxied-srv",
+          ready: { http: { port, path: "/health" }, from: "sandbox" },
+          readyTimeoutMs: 10_000,
+        },
+      );
+
+      expect(proc.ready).toBe(true);
+      await proc.stop();
+    } finally {
+      await box.destroy();
+    }
+  });
+
+  test("default preview readiness still accepts full same-origin preview URLs", async () => {
+    const port = await freePort();
+    const base = await shellProvider();
+
+    const provider: Provider = {
+      ...base,
+      async previewUrl(_id, previewPort) {
+        return { url: `http://127.0.0.1:${previewPort}` };
+      },
+    };
+
+    const box = await createSandbox(provider);
+
+    try {
+      const proc = await box.start(
+        `node -e 'require("http").createServer((_,res)=>{res.statusCode=200;res.end("ok")}).listen(${port},"127.0.0.1")'`,
+        {
+          name: "abs-preview",
+          ready: { http: { port, path: `http://127.0.0.1:${port}/health` } },
+          readyTimeoutMs: 10_000,
+        },
+      );
+
+      expect(proc.ready).toBe(true);
+      await proc.stop();
+    } finally {
+      await box.destroy();
+    }
+  });
 });
