@@ -5,7 +5,13 @@
 import type { JsonValue } from "../../shared/json.js";
 import { isNumber, isObject, isString } from "../../shared/narrow.js";
 import { SandboxError } from "../../errors.js";
-import { createHttpClient, type Fetch, type HttpClient, type HttpRequest } from "../../http.js";
+import {
+  createHttpClient,
+  type Deadline,
+  type Fetch,
+  type HttpClient,
+  type HttpRequest,
+} from "../../http.js";
 
 /** Boat has one API surface: the control plane, which also runs commands and moves files. */
 export type BoatPlane = "api";
@@ -199,6 +205,7 @@ export async function command(
   id: string,
   body: CommandBody,
   cleanup = false,
+  deadline?: Deadline,
 ): Promise<CommandOutcome> {
   const request: HttpRequest<BoatPlane> = {
     method: "POST",
@@ -206,6 +213,7 @@ export async function command(
     params: { sandboxId: id },
     sandboxId: id,
     body,
+    deadline,
   };
 
   return parseCommand((await (cleanup ? http.cleanup(request) : http.request(request))).json());
@@ -216,6 +224,7 @@ export async function writeFile(
   http: BoatHttp,
   id: string,
   body: { path: string; content: string; encoding: "utf8" | "base64" },
+  deadline?: Deadline,
 ): Promise<void> {
   await http.request({
     method: "PUT",
@@ -223,6 +232,7 @@ export async function writeFile(
     params: { sandboxId: id },
     sandboxId: id,
     body,
+    deadline,
   });
 }
 
