@@ -58,7 +58,7 @@ const result = await box.run("cat /etc/os-release");
 console.log(result.stdout);
 ```
 
-`await using` stops the sandbox when the block ends. `timeoutMs` sets the sandbox's lifetime in seconds, so Beam stops it 30 minutes after creation if your process dies first.
+`await using` stops the sandbox when the block ends. `timeoutMs` sets the sandbox's lifetime in milliseconds (rounded up to whole seconds), so Beam stops it 30 minutes after creation if your process dies first.
 
 ## What it supports
 
@@ -95,7 +95,7 @@ for await (const chunk of box.run("echo one; echo two")) {
 }
 ```
 
-The default image is `node:22-bookworm`, Debian with glibc, Node.js 22 and `python3`. Commands run under a Python supervisor through `sh -c`, so any custom `image` needs `python3`. Because Beam's exec endpoint has no stdin, command payloads over 96 KiB are uploaded to a temporary file and redirected in. A timeout or abort kills the command's process group.
+The default image is `node:22-bookworm`, Debian with glibc, Node.js 22 and `python3`. Commands run under a Python supervisor through `sh -c`, so any custom `image` needs `python3`. Because Beam's exec endpoint has no stdin, command payloads over 96 KiB are uploaded to a temporary file and redirected in. A timeout or abort kills the command's process group, or throws `outcome_unknown` if the SDK cannot confirm the stop.
 
 ## Files
 
@@ -147,7 +147,7 @@ await using copy = await createSandbox(provider, { from: id });
 console.log(await copy.files.read("/workspace/state.txt"));
 ```
 
-- Beam memory snapshots never expire and cannot be deleted through Beam's API. `deleteSnapshot()` is a type error, and passing `expiresInMs` to `box.snapshot()` fails with `unsupported`.
+- Beam memory snapshots never expire and cannot be deleted through Beam's API. `deleteSnapshot()` is a type error, and passing a positive `expiresInMs` to `box.snapshot()` fails with `unsupported` (`expiresInMs: 0` is accepted).
 - Restoring a snapshot always runs at the snapshot's own CPU and memory size. Passing `size` with `from` fails with `unsupported`.
 - Beam restores a snapshot with the source container's remaining lifetime and files. The adapter rewrites the guest marker and env files for the new sandbox and updates its TTL to the new sandbox's lifetime.
 
@@ -215,8 +215,8 @@ await box.native.request("PATCH", "/pods/{containerId}/ttl", {
 - No idle timeout (`idleTimeoutMs`); use `timeoutMs` or `keepWarmSeconds`.
 - No disk size (`diskGb`), and no `size` when restoring from a snapshot (`from`).
 - No terminal or template builds (`buildTemplate`).
-- Keys are best-effort, stored in a guest marker file (`/var/lib/sandbox-sdk/beam.json`), so concurrent creates with one key can create two sandboxes. Pass a [`locator`](/concepts/sandboxes-and-keys#exact-and-best-effort-keys) for exact get-or-create.
-- Memory snapshots never expire and cannot be deleted; `expiresInMs` fails with `unsupported`.
+- Keys are best-effort, stored in a guest marker file (`/var/lib/sandbox-sdk/beam.json`), so concurrent creates with one key can create two sandboxes. Pass a [`locator` with `withLock`](/concepts/sandboxes-and-keys#exact-and-best-effort-keys) and `keyMode: "exact"` for distributed exact get-or-create.
+- Memory snapshots never expire and cannot be deleted; a positive `expiresInMs` fails with `unsupported` (`expiresInMs: 0` is accepted).
 - One Beam account per process: `@beamcloud/beam-js` keeps one global configuration and caches one HTTP client for the life of the process. Creating a fresh sandbox with another `token`, `workspaceId` or `gatewayUrl`, or after direct `beam-js` use with another account, fails with `invalid_argument`.
 - Console filtering during fresh creates: `@beamcloud/beam-js` prints build progress with `console.log` and raw HTTP errors (which carry the `Authorization` header) with `console.error`. While a fresh create runs, the adapter drops `console.log` and `console.info` calls inside that create and removes the token and non-string objects from `console.warn` and `console.error`. Calls from elsewhere in the process pass through unchanged. If code replaces a `console` method while a create is running, that replacement receives `beam-js`'s output unfiltered until the create ends.
 - Command output arrives when a command finishes rather than live.

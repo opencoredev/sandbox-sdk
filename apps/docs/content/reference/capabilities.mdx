@@ -53,7 +53,7 @@ Each row is an option or method. "No network" means `network: "none"`, and "Allo
 
 ## Peer packages
 
-E2B, Daytona, Freestyle, Superserve, Instabox, Maritime, Styne, Buddy, Agent 37, Boat, and Sandboxer call their provider's HTTP API directly and need no peer. Microsandbox calls its REST API for everything but commands and files, which need its peer. The other cloud providers load their company's own SDK the first time they do anything. These are optional peers, so your package manager won't install them for you: add the one for each provider you use next to `@opencoredev/sandbox-sdk`. Version is the range the SDK accepts.
+E2B, Daytona, Freestyle, Superserve, Instabox, Maritime, Styne, Buddy, Agent 37, Boat, and Sandboxer call their provider's HTTP API directly and need no peer. Microsandbox calls its REST API for everything but commands and files, which need its peer. Beam loads `@beamcloud/beam-js` only for fresh creates; listing, connecting, restoring, and everything else call Beam's gateway directly. The other cloud providers load their company's own SDK the first time they do anything. These are optional peers, so your package manager won't install them for you: add the one for each provider you use next to `@opencoredev/sandbox-sdk`. Version is the range the SDK accepts.
 
 | Provider                                | Import                                  | Peer package              | Version           |
 | --------------------------------------- | --------------------------------------- | ------------------------- | ----------------- |
