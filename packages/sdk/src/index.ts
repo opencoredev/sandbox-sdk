@@ -191,6 +191,7 @@ export async function createSandbox(
 
   async function acquire(holdLock: (work: Promise<unknown>) => void = () => {}) {
     let owned: SandboxInfo | undefined;
+    let allocatedId: string | undefined;
 
     const abortErr = (detail: string) =>
       new SandboxError(`Creation aborted. ${detail} Retry with a fresh signal.`, {
@@ -338,7 +339,10 @@ export async function createSandbox(
           }
         } else info = await pending;
 
-        if (created) owned = info;
+        if (created) {
+          owned = info;
+          allocatedId = info.id;
+        }
       }
 
       if (options.signal?.aborted) throw cleanErr(await dropOwned());
@@ -376,7 +380,7 @@ export async function createSandbox(
       return handle;
     } catch (error) {
       await dropOwned();
-      throw redactor.error(error, provider.name);
+      throw redactor.error(error, provider.name, allocatedId);
     }
   }
 

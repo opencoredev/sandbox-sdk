@@ -286,16 +286,37 @@ Host rules match on the HTTP `Host` header and TLS SNI, and DNS stays allowed. S
 
 ## Configuration
 
-| Option             | Type                     | Default                    | Env var       |
-| ------------------ | ------------------------ | -------------------------- | ------------- |
-| `apiKey`           | `string`                 |                            | `E2B_API_KEY` |
-| `template`         | `string`                 | `"base"`                   |               |
-| `domain`           | `string`                 | `e2b.app`                  | `E2B_DOMAIN`  |
-| `requestTimeoutMs` | `number`                 | `60000`                    |               |
-| `public`           | `boolean`                | `true`                     |               |
-| `autoPause`        | `boolean`                | `false`                    |               |
-| `autoResume`       | `boolean`                | `false`, needs `autoPause` |               |
-| `volumes`          | `Record<string, string>` |                            |               |
+| Option             | Type                                                  | Default                        | Env var           |
+| ------------------ | ----------------------------------------------------- | ------------------------------ | ----------------- |
+| `apiKey`           | `string`                                              |                                | `E2B_API_KEY`     |
+| `template`         | `string`                                              | `"base"`                       |                   |
+| `domain`           | `string`                                              | `e2b.app`                      | `E2B_DOMAIN`      |
+| `apiUrl`           | `string`                                              | `https://api.<domain>`         | `E2B_API_URL`     |
+| `sandboxUrl`       | `string`                                              | E2B domain routing             | `E2B_SANDBOX_URL` |
+| `previewUrl`       | `"routing-headers"` or `(sandboxId, port) => Preview` | `https://<port>-<id>.<domain>` |                   |
+| `requestTimeoutMs` | `number`                                              | `60000`                        |                   |
+| `public`           | `boolean`                                             | `true`                         |                   |
+| `autoPause`        | `boolean`                                             | `false`                        |                   |
+| `autoResume`       | `boolean`                                             | `false`, needs `autoPause`     |                   |
+| `volumes`          | `Record<string, string>`                              |                                |                   |
+
+`apiUrl` and `sandboxUrl` let one process talk to multiple E2B endpoints (such as a self-hosted E2B Embed node alongside E2B Cloud) without process-wide environment variables. For a self-hosted client-proxy without wildcard DNS, pass `previewUrl: "routing-headers"` so `box.preview(port)` returns `{ url: sandboxUrl, headers: { "e2b-sandbox-id", "e2b-sandbox-port" } }`, or pass a custom `(sandboxId, port) => Preview` function.
+
+```ts
+import { createSandbox } from "@opencoredev/sandbox-sdk";
+import { e2b } from "@opencoredev/sandbox-sdk/e2b";
+
+const embed = e2b({
+  apiKey: process.env.EMBED_API_KEY,
+  apiUrl: "http://127.0.0.1:3000",
+  sandboxUrl: "http://127.0.0.1:3002",
+  previewUrl: "routing-headers",
+});
+
+await using box = await createSandbox(embed);
+const { url, headers } = await box.preview(8080);
+console.log(url, headers);
+```
 
 `requestTimeoutMs` bounds each E2B control-plane request. `volumes` maps absolute mount paths to [E2B volume](https://e2b.dev/docs/volumes) names or IDs, for example `{ "/data": "my-volume" }`. Volumes must be enabled on your E2B team.
 

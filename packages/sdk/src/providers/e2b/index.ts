@@ -15,6 +15,7 @@ import {
   type NativeApi,
   type NativeProcess,
   type NativeSdkBinding,
+  type Preview,
   type Provider,
   type SandboxInfo,
   type TemplateBuildOptions,
@@ -43,6 +44,16 @@ export interface E2BOptions {
   template?: string;
   /** Self-hosted domain. Defaults to E2B_DOMAIN, then e2b.app. */
   domain?: string;
+  /** Control-plane base URL. Defaults to E2B_API_URL, then `https://api.<domain>`. */
+  apiUrl?: string;
+  /** Sandbox (envd / client-proxy) base URL. Defaults to E2B_SANDBOX_URL, then E2B's domain routing. */
+  sandboxUrl?: string;
+  /**
+   * How `box.preview(port)` builds URLs for self-hosted deployments.
+   * - `"routing-headers"` routes through `sandboxUrl` (or `E2B_SANDBOX_URL`) with `e2b-sandbox-id` and `e2b-sandbox-port` headers.
+   * - A function returns `{ url, headers?, expiresAt? }` for any custom proxy.
+   */
+  previewUrl?: "routing-headers" | ((sandboxId: string, port: number) => Preview);
   /** Deadline for each E2B control-plane request. Default: 60 s (the E2B SDK default). */
   requestTimeoutMs?: number;
   /** Serve preview URLs without authentication. Default: true. With false, `preview()` returns the `e2b-traffic-access-token` header. */
@@ -298,7 +309,7 @@ export type E2BProvider = Provider<E2BNative, E2BCapability, { e2b: E2BExtension
 } & Required<Pick<Provider, "terminal" | "deleteSnapshot">>;
 
 /** The options that choose where an E2B adapter connects and as whom. */
-export type E2BConnection = Pick<E2BOptions, "apiKey" | "domain">;
+export type E2BConnection = Pick<E2BOptions, "apiKey" | "domain" | "apiUrl" | "sandboxUrl">;
 
 /**
  * What an E2B adapter sends its control-plane requests with: `resolveConfig` returns it in the
@@ -309,10 +320,15 @@ export interface E2BConfig {
   readonly apiKey: string;
   readonly domain: string;
   /**
-   * The control-plane base URL the adapter's own requests use: E2B_API_URL, else
-   * `https://api.<domain>`. They drop trailing slashes before they append a path.
+   * The control-plane base URL the adapter's own requests use: `options.apiUrl`, else E2B_API_URL,
+   * else `https://api.<domain>`. They drop trailing slashes before they append a path.
    */
   readonly apiUrl: string;
+  /**
+   * The sandbox (envd / client-proxy) base URL when configured via `options.sandboxUrl` or
+   * `E2B_SANDBOX_URL`. Omitted when using default domain-based routing.
+   */
+  readonly sandboxUrl?: string;
 }
 
 function domainOf(options: E2BConnection): string {
@@ -320,7 +336,11 @@ function domainOf(options: E2BConnection): string {
 }
 
 function apiUrlOf(options: E2BConnection): string {
-  return process.env.E2B_API_URL || `https://api.${domainOf(options)}`;
+  return options.apiUrl || process.env.E2B_API_URL || `https://api.${domainOf(options)}`;
+}
+
+function sandboxUrlOf(options: E2BConnection): string | undefined {
+  return options.sandboxUrl || process.env.E2B_SANDBOX_URL || undefined;
 }
 
 function apiKeyOf(options: E2BConnection): string {
@@ -336,16 +356,25 @@ function apiKeyOf(options: E2BConnection): string {
 }
 
 /**
- * The key, domain and API URL `e2b(options)` uses, read from `options` and the environment as the
- * adapter reads them. Throws `auth` when the key is missing, as the adapter does. The adapter's own
- * requests ignore `E2B_DEBUG`. The `e2b` package's clients from `native.sdk()` get only the key
- * and domain, so the package reads E2B_API_URL and E2B_DEBUG itself and, with E2B_DEBUG, uses
- * localhost. To reach what the adapter's requests reach, pass the whole object to the package:
+ * The key, domain, API URL and optional sandbox URL `e2b(options)` uses, read from `options` and
+ * the environment as the adapter reads them. Throws `auth` when the key is missing, as the adapter
+ * does. The adapter's own requests ignore `E2B_DEBUG`. The `e2b` package's clients from
+ * `native.sdk()` receive `apiUrl` only when explicitly passed in `options`; otherwise the package
+ * reads E2B_API_URL and E2B_DEBUG itself and, with E2B_DEBUG, uses localhost. To reach what the
+ * adapter's requests reach, pass the whole object to the package:
  * `Sandbox.getInfo(id, resolveConfig())`.
  * It holds the credentials: never log, print or store it.
  */
 export function resolveConfig(options: E2BConnection = {}): E2BConfig {
-  return { apiKey: apiKeyOf(options), domain: domainOf(options), apiUrl: apiUrlOf(options) };
+  const sandboxUrl = sandboxUrlOf(options);
+
+  const config = {
+    apiKey: apiKeyOf(options),
+    domain: domainOf(options),
+    apiUrl: apiUrlOf(options),
+  };
+
+  return sandboxUrl === undefined ? config : { ...config, sandboxUrl };
 }
 
 /** E2B's template fixes CPU, RAM and disk; explicit size requests fail closed.
@@ -403,7 +432,7 @@ export function e2b(options: E2BOptions = {}): E2BProvider {
           const { domain: host } = connection(sandboxId);
 
           return (
-            process.env.E2B_SANDBOX_URL ||
+            sandboxUrlOf(options) ||
             (sharedRouting.has(host)
               ? `https://sandbox.${host}`
               : `https://${envdPort}-${sandboxId}.${host}`)
@@ -991,7 +1020,13 @@ export function e2b(options: E2BOptions = {}): E2BProvider {
   const binding: NativeSdkBinding = {
     package: "e2b",
     connect(module, sandboxId) {
-      const credentials = { apiKey: apiKey(), domain: domain(), requestTimeoutMs };
+      const credentials: E2BClientInit = {
+        apiKey: apiKey(),
+        domain: domain(),
+        requestTimeoutMs,
+      };
+
+      if (options.apiUrl) credentials.apiUrl = options.apiUrl;
 
       if (sandboxId === undefined) return sdkConstruct(module, "E2B", [credentials], "e2b");
 
@@ -1436,17 +1471,63 @@ export function e2b(options: E2BOptions = {}): E2BProvider {
       call(id, async () => {
         await client(id);
         const { domain: host, trafficAccessToken } = connection(id);
+
+        const trafficToken = (): string | undefined => {
+          if (options.public !== false) return undefined;
+
+          if (!trafficAccessToken)
+            throw new SandboxError(
+              "Preview access token is missing. E2B returned no traffic access token for this private sandbox. Reconnect, or create it with public previews.",
+              { code: "unsupported", provider: "e2b", sandboxId: id },
+            );
+
+          return trafficAccessToken;
+        };
+
+        if (options.previewUrl !== undefined && !isString(options.previewUrl)) {
+          const custom = options.previewUrl(id, port);
+          const token = trafficToken();
+
+          if (token === undefined) return custom;
+
+          return {
+            ...custom,
+            headers: {
+              "e2b-traffic-access-token": token,
+              ...custom.headers,
+            },
+          };
+        }
+
+        if (options.previewUrl === "routing-headers") {
+          const base =
+            sandboxUrlOf(options) ??
+            (sharedRouting.has(host) ? `https://sandbox.${host}` : undefined);
+
+          if (!base)
+            throw new SandboxError(
+              'previewUrl: "routing-headers" requires sandboxUrl or E2B_SANDBOX_URL (or a shared-routing E2B domain). Pass sandboxUrl or set E2B_SANDBOX_URL.',
+              { code: "invalid_argument", provider: "e2b", sandboxId: id },
+            );
+
+          const token = trafficToken();
+
+          const routing = {
+            "e2b-sandbox-id": id,
+            "e2b-sandbox-port": String(port),
+          };
+
+          return token === undefined
+            ? { url: base, headers: routing }
+            : { url: base, headers: { ...routing, "e2b-traffic-access-token": token } };
+        }
+
         const url = `https://${port}-${id}.${host}`;
+        const token = trafficToken();
 
-        if (options.public !== false) return { url };
-
-        if (!trafficAccessToken)
-          throw new SandboxError(
-            "Preview access token is missing. E2B returned no traffic access token for this private sandbox. Reconnect, or create it with public previews.",
-            { code: "unsupported", provider: "e2b", sandboxId: id },
-          );
-
-        return { url, headers: { "e2b-traffic-access-token": trafficAccessToken } };
+        return token === undefined
+          ? { url }
+          : { url, headers: { "e2b-traffic-access-token": token } };
       }),
     pause: (id) =>
       call(id, async () => {
