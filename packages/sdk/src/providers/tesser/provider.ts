@@ -364,11 +364,20 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
   }
 
   async function markerOf(conn: Connection, signal?: AbortSignal): Promise<Marker | undefined> {
-    const result = await collect(conn, `cat -- ${quote(markerPath)}`, { signal });
+    const result = await collect(
+      conn,
+      `p=${quote(markerPath)}; [ -e "$p" ] || exit 44; cat -- "$p"`,
+      { signal },
+    );
 
-    return result.exitCode === 0
-      ? parseMarker(Buffer.from(result.stdout).toString("utf8"))
-      : undefined;
+    if (result.exitCode === 44) return undefined;
+
+    if (result.exitCode !== 0)
+      throw fail("could not read the sandbox marker; try again", "unavailable", {
+        retryable: true,
+      });
+
+    return parseMarker(Buffer.from(result.stdout).toString("utf8"));
   }
 
   const notSandbox = (id: string, marker: Marker | undefined) =>
@@ -414,7 +423,16 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
       }
 
       if (trusted.has(id)) return conn;
-      const marker = await markerOf(conn).catch(() => undefined);
+      let marker: Marker | undefined;
+
+      try {
+        marker = await markerOf(conn);
+      } catch (error) {
+        conn.close();
+
+        if (woke) await putBack(id);
+        throw error;
+      }
 
       if (isSandboxMarker(marker, id)) {
         trusted.add(id);
@@ -619,7 +637,9 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
    * the list gave, eight at a time, and the sleeping ones, unread. A box another member owns does not
    * take the adapter's key, so it is never this SDK's.
    */
-  async function scan(signal?: AbortSignal): Promise<{ found: SandboxInfo[]; asleep: Box[] }> {
+  async function scan(
+    signal?: AbortSignal,
+  ): Promise<{ found: SandboxInfo[]; asleep: Box[]; error?: unknown }> {
     const pair = await key(signal);
     const me = await within(member(), signal);
 
@@ -629,18 +649,23 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
 
     const awake = boxes.filter((box) => box.power === "awake");
     const found: SandboxInfo[] = [];
+    let firstError: unknown;
 
     for (let i = 0; i < awake.length; i += 8) {
-      const infos = await Promise.all(
-        awake.slice(i, i + 8).map((box) => readAwake(box, pair, signal).catch(() => undefined)),
+      const settled = await Promise.allSettled(
+        awake.slice(i, i + 8).map((box) => readAwake(box, pair, signal)),
       );
 
-      for (const info of infos) if (info) found.push(info);
+      for (const entry of settled) {
+        if (entry.status === "fulfilled") {
+          if (entry.value) found.push(entry.value);
+        } else if (!isGone(entry.reason)) firstError ??= entry.reason;
+      }
     }
 
     if (signal?.aborted) throw fail("the lookup was cancelled", "aborted");
 
-    return { found, asleep: boxes.filter((box) => box.power === "asleep") };
+    return { found, asleep: boxes.filter((box) => box.power === "asleep"), error: firstError };
   }
 
   /**
@@ -703,6 +728,7 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
             tag,
             env: input.env,
             stdin: input.stdin,
+            activityPath: input.activityPath,
           }),
           signal: stop.signal,
           onStdout: (data) => emit("stdout", data),
@@ -721,7 +747,7 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
       const outcome = await Promise.race([remote.done, stopped]);
 
       if (outcome === "stopped") {
-        if (!(await kill(id, tag, remote)))
+        if (!(await kill(id, tag, remote, input.activityPath)))
           throw fail(
             "a timed-out or cancelled command could not be confirmed stopped; it may still be running in the sandbox",
             "outcome_unknown",
@@ -756,7 +782,12 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
    * then the local ssh process: ending only the local process would leave the group running. True
    * once the guest confirms the group is gone, within {@link killDeadlineMs}.
    */
-  async function kill(id: string, tag: string, remote: Remote): Promise<boolean> {
+  async function kill(
+    id: string,
+    tag: string,
+    remote: Remote,
+    activityPath?: string,
+  ): Promise<boolean> {
     const cleanup = AbortSignal.timeout(killDeadlineMs);
     let confirmed = false;
 
@@ -767,7 +798,7 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
         try {
           const conn = await connection(id, cleanup);
 
-          const result = await collect(conn, killCommand(tag), {
+          const result = await collect(conn, killCommand(tag, activityPath), {
             lane: "control",
             signal: cleanup,
           });
@@ -846,9 +877,16 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
     writeSupportsMode: true,
   };
 
+  // Serializes sleeping-box probing across concurrent find() calls so two lookups never wake the
+  // same boxes and put each other's chosen sandbox back to sleep.
+  let findLock: Promise<void> = Promise.resolve();
+
   const provider: TesserProvider = {
     name,
     keyMode: "best-effort",
+    // The launcher maintains input.activityPath itself, so core skips shell wrapping and
+    // post-timeout marker-removal RPCs.
+    inlineActivity: true,
     readsMetadataOnlyWhenRunning: true,
     recordsSecretNames: true,
     capabilities: new Set<TesserCapability>(["pause", "snapshot", "snapshot-delete", "size"]),
@@ -931,68 +969,96 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
 
     async find(key, findOptions) {
       const signal = findOptions?.signal;
-      const { found, asleep } = await scan(signal);
-      const awake = oldest(found.filter((info) => info.key === key));
-
-      if (awake) {
-        hints.set(key, awake.id);
-
-        return awake;
-      }
-
-      // A sleeping box's key is in its marker, on its disk, so finding a paused sandbox means waking
-      // boxes to read them. The box last seen under this key and boxes `connect` just saw asleep go
-      // first, one at a time; the rest wake a few at a time, oldest first. Each woken box that is not
-      // this key's sandbox goes back to sleep.
-      const candidates = asleep
-        .filter((box) => !snapshots.has(box.id))
-        .sort((a, b) => a.createdAt - b.createdAt);
-
-      const hinted = candidates.filter((box) => hints.get(key) === box.id || sleepers.has(box.id));
-      const rest = candidates.filter((box) => !hinted.includes(box));
-      const batches = hinted.map((box) => [box]);
-
-      for (let i = 0; i < rest.length; i += wakeBatch) batches.push(rest.slice(i, i + wakeBatch));
-
-      for (const batch of batches) {
-        if (signal?.aborted) throw fail("the lookup was cancelled", "aborted");
-
-        const probes = await Promise.all(
-          batch.map((box) => probe(box, signal).catch(() => undefined)),
-        );
-
-        const chosen = probes.find(
-          (read) =>
-            read !== undefined &&
-            isSandboxMarker(read.marker, read.awake.id) &&
-            read.marker.key === key,
-        );
-
-        await Promise.all(
-          probes.map(async (read) => {
-            if (read === undefined || read === chosen) return;
-            read.conn.close();
-
-            if (read.woke) await putBack(read.awake.id);
-          }),
-        );
-
-        if (chosen?.marker === undefined) continue;
-        const id = chosen.awake.id;
-
-        trusted.add(id);
-        sleepers.delete(id);
-        hints.set(key, id);
-
-        if (connections.has(id)) chosen.conn.close();
-        else connections.set(id, Promise.resolve(chosen.conn));
-
-        return infoOf(chosen.awake, chosen.marker);
-      }
 
       if (signal?.aborted) throw fail("the lookup was cancelled", "aborted");
+      const previous = findLock;
+      let releaseLock!: () => void;
 
-      return undefined;
+      findLock = new Promise<void>((resolve) => {
+        releaseLock = resolve;
+      });
+
+      try {
+        await within(previous, signal);
+      } catch (error) {
+        void previous.finally(releaseLock);
+        throw error;
+      }
+
+      try {
+        const { found, asleep, error: awakeError } = await scan(signal);
+        const awake = oldest(found.filter((info) => info.key === key));
+
+        if (awake) {
+          hints.set(key, awake.id);
+
+          return awake;
+        }
+
+        // A sleeping box's key is in its marker, on its disk, so finding a paused sandbox means waking
+        // boxes to read them. The box last seen under this key and boxes `connect` just saw asleep go
+        // first, one at a time; the rest wake a few at a time, oldest first. Each woken box that is not
+        // this key's sandbox goes back to sleep.
+        const candidates = asleep
+          .filter((box) => !snapshots.has(box.id))
+          .sort((a, b) => a.createdAt - b.createdAt);
+
+        const hinted = candidates.filter(
+          (box) => hints.get(key) === box.id || sleepers.has(box.id),
+        );
+
+        const rest = candidates.filter((box) => !hinted.includes(box));
+        const batches = hinted.map((box) => [box]);
+
+        for (let i = 0; i < rest.length; i += wakeBatch) batches.push(rest.slice(i, i + wakeBatch));
+
+        let probeError: unknown = awakeError;
+
+        for (const batch of batches) {
+          if (signal?.aborted) throw fail("the lookup was cancelled", "aborted");
+
+          const settled = await Promise.allSettled(batch.map((box) => probe(box, signal)));
+          const reads = [];
+
+          for (const entry of settled) {
+            if (entry.status === "fulfilled") reads.push(entry.value);
+            else if (!isGone(entry.reason)) probeError ??= entry.reason;
+          }
+
+          const chosen = reads.find(
+            (read) => isSandboxMarker(read.marker, read.awake.id) && read.marker.key === key,
+          );
+
+          await Promise.all(
+            reads.map(async (read) => {
+              if (read === chosen) return;
+              read.conn.close();
+
+              if (read.woke && !connections.has(read.awake.id)) await putBack(read.awake.id);
+            }),
+          );
+
+          if (chosen?.marker === undefined) continue;
+          const id = chosen.awake.id;
+
+          trusted.add(id);
+          sleepers.delete(id);
+          hints.set(key, id);
+
+          if (connections.has(id)) chosen.conn.close();
+          else connections.set(id, Promise.resolve(chosen.conn));
+
+          return infoOf(chosen.awake, chosen.marker);
+        }
+
+        if (signal?.aborted) throw fail("the lookup was cancelled", "aborted");
+
+        if (probeError !== undefined) throw probeError;
+
+        return undefined;
+      } finally {
+        releaseLock();
+      }
     },
 
     async connect(id) {

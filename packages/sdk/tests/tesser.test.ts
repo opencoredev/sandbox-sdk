@@ -15,7 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
-import { createSandbox } from "../src/index.js";
+import { connectSandbox, createSandbox } from "../src/index.js";
 import type { JsonValue } from "../src/shared/json.js";
 import { tesser } from "../src/providers/tesser/index.js";
 import {
@@ -83,7 +83,11 @@ for a; do case $a in ubuntu@*) ip=\${a#ubuntu@} ;; esac; last=$a; done
 for a; do [ "$a" = -O ] && exit 0; done
 [ "$last" = true ] && exit 0
 case $last in
-  *tesser.json*) cat "${fake}/$ip.marker" 2>/dev/null || exit 1; exit 0 ;;
+  *tesser.json*)
+    [ -e "${fake}/$ip.marker-fail" ] && exit 255
+    [ -e "${fake}/$ip.marker" ] || exit 44
+    cat "${fake}/$ip.marker"
+    exit 0 ;;
   *"kill -KILL"*) [ -e "${fake}/kill-fails" ] && exit 1 ;;
 esac
 exec sh -c "$last"
@@ -697,6 +701,112 @@ describe("tesser adapter over a fake ssh", () => {
       rmSync(dir, { recursive: true, force: true });
       await provider.close?.(box.id);
     }
+  });
+
+  test("even short commands run from a staged script so guest /proc/cmdline never holds the command text", async () => {
+    const markerText = `cmd-secret-${Date.now()}`;
+
+    const run = await guest(
+      launcher,
+      execFrame({
+        cwd: "/tmp",
+        command: `tr '\\0' ' ' < /proc/$$/cmdline; : ${markerText}`,
+        tag: `g${Date.now()}`,
+        env: {},
+        stdin: undefined,
+      }),
+    ).done;
+
+    expect(run.status).toBe(0);
+    expect(run.stdout).not.toContain(markerText);
+  });
+
+  test("a failed marker read during keyed lookup rejects instead of duplicating the sandbox", async () => {
+    const box = makeBox("asleep", { kind: "sandbox", key: "k-fail", labels: {} });
+    const { provider, requests } = fakeApi([box]);
+    const failFlag = join(fake, `${box.ip}.marker-fail`);
+
+    writeFileSync(failFlag, "");
+
+    try {
+      await expect(createSandbox(provider, { key: "k-fail" })).rejects.toMatchObject({
+        code: "unavailable",
+      });
+      expect(requests.some((r) => r.method === "POST" && r.path === "/boxes")).toBe(false);
+      expect(box.power).toBe("asleep");
+    } finally {
+      rmSync(failFlag, { force: true });
+    }
+  });
+
+  test("concurrent key lookups for distinct keys leave both chosen boxes awake", async () => {
+    const boxA = makeBox("asleep", { kind: "sandbox", key: "key-a", labels: {} }, 1);
+    const boxB = makeBox("asleep", { kind: "sandbox", key: "key-b", labels: {} }, 2);
+    const { provider } = fakeApi([boxA, boxB], { touchDelayMs: 50 });
+
+    const [foundA, foundB] = await Promise.all([provider.find("key-a"), provider.find("key-b")]);
+
+    expect(foundA).toMatchObject({ id: boxA.id, state: "running" });
+    expect(foundB).toMatchObject({ id: boxB.id, state: "running" });
+    expect(boxA.power).toBe("awake");
+    expect(boxB.power).toBe("awake");
+    await provider.close?.(boxA.id);
+    await provider.close?.(boxB.id);
+  });
+
+  test("box.run settles within its deadline without waiting on a post-timeout marker removal", async () => {
+    const box = makeBox("asleep", { kind: "sandbox", labels: {} });
+    const { provider } = fakeApi([box], { touchDelayMs: 1_500 });
+    const handle = await connectSandbox(provider, box.id, { recoverSecrets: false });
+    const started = Date.now();
+
+    const result = await handle.run("echo late", { timeoutMs: 40 });
+
+    expect(result.timedOut).toBe(true);
+    expect(Date.now() - started).toBeLessThan(500);
+    await handle.close();
+  });
+
+  test("an awake box whose marker read fails rejects createSandbox({ key }) instead of duplicating", async () => {
+    const box = makeBox("awake", { kind: "sandbox", key: "k-awake-fail", labels: {} });
+    const { provider, requests } = fakeApi([box]);
+    const failFlag = join(fake, `${box.ip}.marker-fail`);
+
+    writeFileSync(failFlag, "");
+
+    try {
+      await expect(createSandbox(provider, { key: "k-awake-fail" })).rejects.toMatchObject({
+        code: "unavailable",
+      });
+      expect(requests.some((r) => r.method === "POST" && r.path === "/boxes")).toBe(false);
+    } finally {
+      rmSync(failFlag, { force: true });
+    }
+  });
+
+  test("activity marker and PID record stay alive while a background descendant still holds stdout open", async () => {
+    const tag = `bg${Date.now()}`;
+    const activityPath = join(fake, `act-${tag}`);
+
+    const run = guest(
+      launcher,
+      execFrame({
+        cwd: "/tmp",
+        command: "(sleep 2; echo late) & exit 0",
+        tag,
+        env: {},
+        stdin: undefined,
+        activityPath,
+      }),
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    expect(existsSync(activityPath)).toBe(true);
+    expect(existsSync(`${execDir}/${tag}`)).toBe(true);
+    expect(spawnSync("sh", ["-c", killCommand(tag, activityPath)]).status).toBe(0);
+    await run.done;
+    expect(existsSync(activityPath)).toBe(false);
+    expect(existsSync(`${execDir}/${tag}`)).toBe(false);
   });
 });
 

@@ -18,17 +18,19 @@ export const envPath = "/var/lib/sandbox-sdk/env.json";
 
 /**
  * Reads a frame from fd 0 with unbuffered reads, so every byte after it is still the user's stdin:
- * a 4-byte big-endian length and a JSON header `{ cwd, command, env, record, stdin }`. It forks a
- * child that starts a new session (its PID leads the process group) and records that PID before it
- * checks for a cancel marker; the killer writes the marker before it reads the PID, so a cancel
- * that reaches the guest first either stops the command from starting (exit 137) or finds its group
- * to kill. The child keeps fd 0 when the header says stdin follows and gets /dev/null otherwise,
- * inherits stdout and stderr, so output streams as it is written, and runs `sh -c command` with the
- * environment file overlaid by the call's `env`. A command over 64 KiB, past what one argument can
- * hold, runs from a 0600 file next to the record instead. The parent waits, removes the record and exits with
- * the child's status (128 + signal for a killed child). A missing cwd is exit 1, like a failed `cd`.
+ * a 4-byte big-endian length and a JSON header `{ cwd, command, env, record, activity, stdin }`. It
+ * forks a child that starts a new session (its PID leads the process group) and records that PID
+ * before it checks for a cancel marker; the killer writes the marker before it reads the PID, so a
+ * cancel that reaches the guest first either stops the command from starting (exit 137) or finds its
+ * group to kill. When `activity` is set, the launcher maintains that file for idle reaping. The
+ * child keeps fd 0 when the header says stdin follows and gets /dev/null otherwise, inherits stdout
+ * and stderr, so output streams as it is written, and runs `sh` on a 0600 script file next to the
+ * record with the environment file overlaid by the call's `env`, keeping the command out of
+ * `/proc/<pid>/cmdline` too. The parent waits, removes the record, script and activity file, and
+ * exits with the child's status (128 + signal for a killed child). A missing cwd is exit 1, like a
+ * failed `cd`.
  */
-const launcherSource = `import json,os,sys
+const launcherSource = `import json,os,select,sys
 def rd(n):
  b=b''
  while len(b)<n:
@@ -36,10 +38,22 @@ def rd(n):
   if not c: os._exit(125)
   b+=c
  return b
+def wr(fd,d):
+ mv=memoryview(d)
+ while mv:
+  n=os.write(fd,mv)
+  mv=mv[n:]
 h=json.loads(rd(int.from_bytes(rd(4),'big')))
 r=h['record']
+act=h.get('activity')
 try: os.makedirs(os.path.dirname(r),mode=0o700,exist_ok=True)
 except OSError: pass
+if act:
+ try:
+  os.makedirs(os.path.dirname(act),mode=0o700,exist_ok=True)
+  f=os.open(act,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
+  os.close(f)
+ except OSError: pass
 e=dict(os.environ)
 try:
  with open(${JSON.stringify(envPath)}) as f: v=json.load(f)
@@ -50,8 +64,13 @@ if not h['stdin']:
  n=os.open(os.devnull,os.O_RDONLY)
  os.dup2(n,0)
  os.close(n)
+o_r,o_w=os.pipe()
+e_r,e_w=os.pipe()
 p=os.fork()
 if p==0:
+ os.dup2(o_w,1)
+ os.dup2(e_w,2)
+ for fd in (o_r,o_w,e_r,e_w): os.close(fd)
  try:
   os.setsid()
   f=os.open(r,os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
@@ -61,36 +80,50 @@ if p==0:
   os.write(2,b'sandbox-sdk: cannot record the command\\n')
   os._exit(125)
  if os.path.exists(r+'.cancel'):
-  for x in (r,r+'.cancel'):
-   try: os.unlink(x)
-   except OSError: pass
+  for x in (r,r+'.cancel',act):
+   if x:
+    try: os.unlink(x)
+    except OSError: pass
   os._exit(137)
  try: os.chdir(h['cwd'])
  except OSError as x:
   os.write(2,('sh: cd: %s: %s\\n'%(h['cwd'],x.strerror)).encode('utf-8','replace'))
   os._exit(1)
  c=h['command']
- a=['sh','-c',c]
- if len(c.encode('utf-8','surrogateescape'))>65536:
-  try:
-   f=os.open(r+'.sh',os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
-   os.write(f,c.encode('utf-8','surrogateescape'))
-   os.close(f)
-  except OSError:
-   os.write(2,b'sandbox-sdk: cannot stage the command\\n')
-   os._exit(125)
-  a=['sh',r+'.sh']
- try: os.execvpe('sh',a,e)
+ try:
+  f=os.open(r+'.sh',os.O_WRONLY|os.O_CREAT|os.O_TRUNC,0o600)
+  os.write(f,c.encode('utf-8','surrogateescape'))
+  os.close(f)
+ except OSError:
+  os.write(2,b'sandbox-sdk: cannot stage the command\\n')
+  os._exit(125)
+ try: os.execvpe('sh',['sh',r+'.sh'],e)
  except (OSError,ValueError): os._exit(127)
 os.close(0)
+os.close(o_w)
+os.close(e_w)
+pipes={o_r:1,e_r:2}
+while pipes:
+ try: ready=select.select(list(pipes),[],[])[0]
+ except InterruptedError: continue
+ for fd in ready:
+  try: d=os.read(fd,8192)
+  except OSError: d=b''
+  if d:
+   try: wr(pipes[fd],d)
+   except OSError: pass
+  else:
+   os.close(fd)
+   del pipes[fd]
 while True:
  try:
   s=os.waitpid(p,0)[1]
   break
  except InterruptedError: pass
-for x in (r,r+'.sh'):
- try: os.unlink(x)
- except OSError: pass
+for x in (r,r+'.sh',act):
+ if x:
+  try: os.unlink(x)
+  except OSError: pass
 os._exit(128+os.WTERMSIG(s) if os.WIFSIGNALED(s) else os.WEXITSTATUS(s))`;
 
 /**
@@ -107,6 +140,7 @@ export function execFrame(input: {
   tag: string;
   env: Record<string, string>;
   stdin: string | undefined;
+  activityPath?: string;
 }): Buffer {
   const header = Buffer.from(
     JSON.stringify({
@@ -114,6 +148,7 @@ export function execFrame(input: {
       command: input.command,
       env: input.env,
       record: `${execDir}/${input.tag}`,
+      activity: input.activityPath ?? null,
       stdin: input.stdin !== undefined,
     }),
     "utf8",
@@ -144,7 +179,7 @@ const killer = [
   `{ : > "$t.cancel"; } 2>/dev/null || exit 1`,
   `p=`,
   `read -r p < "$t" 2>/dev/null`,
-  `[ -n "$p" ] || exit 0`,
+  `[ -n "$p" ] || { [ -n "$2" ] && rm -f -- "$2"; exit 0; }`,
   `case $p in *[!0-9]* | 0*) exit 1 ;; esac`,
   `[ "$p" -gt 1 ] || exit 1`,
   `i=0`,
@@ -155,11 +190,12 @@ const killer = [
   `  [ "$i" -lt 40 ] || exit 1`,
   `  i=$((i + 1)); sleep 0.05`,
   `done`,
-  `rm -f "$t" "$t.cancel"`,
+  `rm -f "$t" "$t.cancel" "$t.sh"`,
+  `[ -n "$2" ] && rm -f -- "$2" || true`,
 ].join("\n");
 
-export const killCommand = (tag: string) =>
-  `sh -c ${quote(killer)} sh ${quote(`${execDir}/${tag}`)}`;
+export const killCommand = (tag: string, activityPath?: string) =>
+  `sh -c ${quote(killer)} sh ${quote(`${execDir}/${tag}`)} ${quote(activityPath ?? "")}`;
 
 /**
  * The one guest step a new box needs: `/workspace` owned by `ubuntu`, then, from a JSON document on
