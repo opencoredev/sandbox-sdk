@@ -41,6 +41,7 @@ const noPeerProviders: string[] = [
   "sandboxer",
   "styne",
   "superserve",
+  "tuist",
 ];
 
 const sdkDir = resolve(import.meta.dir, "..");

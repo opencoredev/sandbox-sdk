@@ -1,0 +1,160 @@
+---
+title: Tuist
+seo:
+  title: Tuist Sandbox SDK in TypeScript
+description: Use Tuist's Linux and macOS sandboxes from TypeScript through Tuist's REST API and one portable API. macOS virtual machines with Xcode, pause and resume, fixed shapes, and no extra package.
+---
+
+`tuist()` runs each sandbox as a [Tuist](https://tuist.dev) virtual machine by calling Tuist's sandbox API directly. There is no other package to install. Tuist offers Linux sandboxes and macOS sandboxes with Xcode on Apple Silicon, so `tuist({ platform: "darwin" })` gives an agent a Mac to build and test iOS and macOS apps.
+
+With `@opencoredev/sandbox-sdk` you call `createSandbox(tuist())` and then `box.run`, `box.files`, `box.start`, `box.pause` and `box.resume`, and the same code runs on E2B or Daytona when you swap the factory. Tuist has no snapshots, terminals or network policies through this API, and only macOS sandboxes expose ports. The [capability matrix](/reference/capabilities) lists what differs per provider, and [`box.native`](/reference/native) gives you an authenticated request to Tuist's sandbox API when you need the rest.
+
+## Install
+
+<Tabs hash={false}>
+  <Tab title="npm">
+
+```bash
+npm install @opencoredev/sandbox-sdk
+```
+
+  </Tab>
+  <Tab title="pnpm">
+
+```bash
+pnpm add @opencoredev/sandbox-sdk
+```
+
+  </Tab>
+  <Tab title="yarn">
+
+```bash
+yarn add @opencoredev/sandbox-sdk
+```
+
+  </Tab>
+  <Tab title="bun">
+
+```bash
+bun add @opencoredev/sandbox-sdk
+```
+
+  </Tab>
+</Tabs>
+
+Create an account token with the `account:sandboxes:write` scope (`tuist account tokens create <account> --scopes account:sandboxes:write`), then set `TUIST_TOKEN` to it and `TUIST_ACCOUNT` to the account's handle, or pass `tuist({ token, account })`.
+
+## Quickstart
+
+```ts
+import { createSandbox } from "@opencoredev/sandbox-sdk";
+import { tuist } from "@opencoredev/sandbox-sdk/tuist";
+
+await using box = await createSandbox(tuist({ platform: "darwin" }), { timeoutMs: 30 * 60_000 });
+const result = await box.run("xcodebuild -version && sw_vers");
+console.log(result.stdout);
+```
+
+`await using` deletes the sandbox when the block ends. `timeoutMs` becomes Tuist's lifetime: 30 minutes after it starts, Tuist cancels its commands and pauses it, a backstop if your process dies first.
+
+## What it supports
+
+| Feature                        | Support     | Notes                                                                  |
+| ------------------------------ | ----------- | ---------------------------------------------------------------------- |
+| Commands and streaming         | Yes         | Live output; stdin; a timeout kills the command's process group        |
+| Files                          | Yes         | Through commands and presigned uploads; `/workspace` on both platforms |
+| Background processes           | Yes         | On macOS, logs follow the client that started the process              |
+| Preview URLs                   | macOS only  | Members-only: a browser signs in to Tuist                              |
+| Pause and resume               | Yes         | Memory kept; a command resumes a paused sandbox                        |
+| Snapshots                      | No          |                                                                        |
+| Templates                      | No          | Pass a Tuist template name with `template` or `from`                   |
+| Machine size                   | Yes         | Three shapes per platform, 1 to 100 GiB of workspace                   |
+| Network policy                 | No          |                                                                        |
+| Hard lifetime (`timeoutMs`)    | Yes         | 5 minutes to 24 hours, from create or the last resume; then paused     |
+| Idle timeout (`idleTimeoutMs`) | No          | Tuist pauses idle sandboxes itself                                     |
+| Keys                           | Best-effort | Kept in the guest; only running sandboxes are found                    |
+| Terminal                       | No          |                                                                        |
+
+## Run commands
+
+Await `box.run` for the result, or iterate it to stream output as it arrives.
+
+```ts
+import { createSandbox } from "@opencoredev/sandbox-sdk";
+import { tuist } from "@opencoredev/sandbox-sdk/tuist";
+
+await using box = await createSandbox(tuist());
+const result = await box.run("ls -la", { cwd: "/workspace", timeoutMs: 30_000 });
+console.log(result.exitCode, result.stdout);
+
+for await (const chunk of box.run("for i in 1 2 3; do echo $i; sleep 1; done")) {
+  process.stdout.write(chunk.text);
+}
+```
+
+Linux sandboxes are Ubuntu 24.04 with Node.js 22, and commands run as root. macOS sandboxes run as `runner`, with passwordless `sudo`, Xcode, Homebrew and Node.js. Commands run with `bash -l` in a process group of their own, and a timeout or abort cancels the whole group before `run` returns. A command runs for at most six hours.
+
+## macOS
+
+```ts
+import { createSandbox } from "@opencoredev/sandbox-sdk";
+import { tuist } from "@opencoredev/sandbox-sdk/tuist";
+
+await using box = await createSandbox(tuist({ platform: "darwin", xcodeVersion: "26.1.1" }));
+console.log((await box.run("xcodebuild -version")).stdout);
+```
+
+`xcodeVersion` picks the exact Xcode the Mac boots, and `osVersion` (such as `"macos-26"`) the macOS release; without them Tuist boots its default image. macOS keeps `/` read-only, so the adapter makes `/workspace` a link to `~/workspace` when it creates the sandbox. `box.preview(port)` returns an HTTPS URL that opens after the viewer signs in to Tuist with access to the sandbox: share it with people, not with HTTP clients.
+
+## Pause and resume
+
+`box.pause()` pauses the VM with its memory, and `box.resume()` or any command resumes it. Tuist pauses an idle sandbox by itself, and on Linux it does so 20 seconds after the last command ends, even if a background process still runs; the process continues when the next command resumes the sandbox. A sandbox paused for a long time is archived to object storage and cold boots on its next resume, keeping its files but not its processes.
+
+## Size and lifetime
+
+| Preset   | Linux           | macOS           |
+| -------- | --------------- | --------------- |
+| `small`  | 2 vCPUs, 4 GiB  | 8 vCPUs, 8 GiB  |
+| `medium` | 4 vCPUs, 8 GiB  | 8 vCPUs, 16 GiB |
+| `large`  | 8 vCPUs, 16 GiB | 8 vCPUs, 24 GiB |
+
+An exact `size` must be one of these shapes; `diskGb` sets the workspace disk, from 1 to 100 GiB. A Linux sandbox bursts into idle cores past its shape.
+
+`timeoutMs` is Tuist's lifetime, from 5 minutes to 24 hours, two hours by default. It starts again on every resume. When it ends, Tuist cancels running commands and pauses the sandbox; the files stay until you delete it or Tuist's 14-day retention does.
+
+## Configuration
+
+| Option             | Type                  | Default             | Env var         |
+| ------------------ | --------------------- | ------------------- | --------------- |
+| `token`            | `string`              |                     | `TUIST_TOKEN`   |
+| `account`          | `string`              |                     | `TUIST_ACCOUNT` |
+| `baseUrl`          | `string`              | `https://tuist.dev` | `TUIST_URL`     |
+| `platform`         | `"linux" \| "darwin"` | `"linux"`           |                 |
+| `template`         | `string`              | Tuist's default     |                 |
+| `xcodeVersion`     | `string`              | Tuist's default     |                 |
+| `osVersion`        | `string`              | Tuist's default     |                 |
+| `timeoutMs`        | `number`              | 2 hours             |                 |
+| `capacityWaitMs`   | `number`              | 3 minutes           |                 |
+| `requestTimeoutMs` | `number`              | 2 minutes           |                 |
+
+## Limitations
+
+- Keys are best-effort and found only on running sandboxes: Tuist has no sandbox names or labels, so the adapter keeps them in a file in the guest and reads it with a command, which would resume a paused sandbox. A keyed `createSandbox` whose sandbox is paused creates a new one.
+- Listing reads that file in every running sandbox of the account, eight at a time, so it is slow on busy accounts.
+- No snapshots, template builds, terminal or network policy.
+- Linux sandboxes expose no ports, and macOS ports open only for signed-in Tuist members.
+- When every host is busy, Tuist answers `503 fleet_busy` after waiting 25 seconds; the adapter asks again every 30 seconds for up to `capacityWaitMs`. Macs are shared with CI, which takes priority.
+
+## How it works
+
+- Sandboxes are created, read, paused, resumed and deleted on `/api/accounts/<account>/sandboxes` with your token in `Authorization: Bearer`.
+- At create, one command writes the SDK's environment file and a marker with your key and labels to `$HOME/.sandbox-sdk`, and on macOS makes `/workspace`. If that fails, the adapter deletes the sandbox before it throws.
+- Commands run through Tuist's commands API with an ID the adapter picks, so a retried start never runs twice. Output streams as newline-delimited JSON and resumes from its byte offsets when the connection drops. A timeout or abort cancels the command, which sends SIGTERM to its process group and SIGKILL five seconds later, and `run` returns once Tuist reports the command ended.
+- Files under 64 KiB are written in one command, and reads under 512 KiB come back in one. Larger files go through a presigned upload to Tuist's object storage, which the guest fetches or fills with `curl`.
+- `box.native` calls Tuist's sandbox API on the plane `sandboxes`, with `{sandbox_id}` filled in.
+- Errors keep only Tuist's HTTP status and error code, never the token.
+
+## Next steps
+
+- [Machine size and network](/guides/machine-size-and-network)
+- [Dev servers and previews](/guides/dev-servers-and-previews)
