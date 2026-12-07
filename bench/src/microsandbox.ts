@@ -160,6 +160,15 @@ export interface AllocationAttempt {
 
 export type AttemptOutcome = { kind: "sandbox"; id: string } | { kind: "pending"; reason: string };
 
+/** Dedicated compute was renamed from `"standard"` to `"performance"`; both match the dedicated tier. */
+export const sameMicrosandboxTier = (
+  actual: string | undefined,
+  expected: "performance" | "standard" | "shared",
+): boolean =>
+  actual === expected ||
+  (actual === "performance" && expected === "standard") ||
+  (actual === "standard" && expected === "performance");
+
 /**
  * What a journaled create became, read by its name. Only a sandbox carrying the attempt's allocation
  * marker, on the expected tier, is the run's. A name lookup never proves the create made nothing: a 404
@@ -169,7 +178,7 @@ export type AttemptOutcome = { kind: "sandbox"; id: string } | { kind: "pending"
 export async function settleAllocationAttempt(
   connection: MicrosandboxConfig,
   entry: AllocationAttempt,
-  tier: "standard" | "shared",
+  tier: "performance" | "standard" | "shared",
   now = Date.now(),
 ): Promise<AttemptOutcome> {
   if (entry.allocId === undefined) return { kind: "pending", reason: "Attempt has no marker" };
@@ -206,7 +215,7 @@ export async function settleAllocationAttempt(
   if (sandbox.spec.labels[allocLabel] !== entry.allocId)
     return { kind: "pending", reason: "A sandbox under this name carries another marker" };
 
-  if (sandbox.compute?.type !== tier)
+  if (!sameMicrosandboxTier(sandbox.compute?.type, tier))
     return {
       kind: "pending",
       reason: `Sandbox is on ${sandbox.compute?.type ?? "an unknown"} compute`,

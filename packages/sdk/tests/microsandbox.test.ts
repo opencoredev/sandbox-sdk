@@ -319,6 +319,34 @@ describe("create: start, readiness and wire body", () => {
     expect(fake.requests.some((r) => r.method === "DELETE")).toBe(true);
   });
 
+  test("performance and standard match the same dedicated tier across create, list, find, and peer options", async () => {
+    fake.faults.compute = "performance";
+    const before = fake.contexts.length;
+    const standard = provider({ computeType: "standard" });
+    const performance = provider({ computeType: "performance" });
+    const shared = provider({ computeType: "shared" });
+
+    const a = await standard.create({ key: "perf-key", labels: { scope: "perf" } });
+    const b = await performance.create({ key: "perf-key-2", labels: { scope: "perf" } });
+
+    expect(fake.contexts.slice(before)).toEqual([
+      { url: fake.url, apiKey, requestTimeoutMs: 60_000, computeType: "standard" },
+      { url: fake.url, apiKey, requestTimeoutMs: 60_000, computeType: "standard" },
+    ]);
+    expect((await standard.list({ scope: "perf" })).map((s) => s.id)).toEqual([a.id, b.id]);
+    expect((await performance.list({ scope: "perf" })).map((s) => s.id)).toEqual([a.id, b.id]);
+    expect((await standard.find("perf-key"))?.id).toBe(a.id);
+    expect((await performance.find("perf-key"))?.id).toBe(a.id);
+    expect(await shared.list({ scope: "perf" })).toEqual([]);
+    await expect(shared.create({ labels: { scope: "perf-wrong" } })).rejects.toMatchObject({
+      code: "provider",
+      message: expect.stringContaining("performance"),
+    });
+
+    await standard.destroy(a.id);
+    await performance.destroy(b.id);
+  });
+
   test("a 4xx refusal is final: no lookup by name", async () => {
     fake.faults.createRefuse = 400;
     const p = provider();

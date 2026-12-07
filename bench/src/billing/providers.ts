@@ -429,7 +429,7 @@ export function decodeArchil(
 /** One `SandboxDailyUsage` row of `GET /v1/billing/usage/sandbox`. */
 export const microsandboxUsageRowSchema = z.object({
   sandbox_id: z.string(),
-  compute_type: z.enum(["standard", "shared"]),
+  compute_type: z.enum(["standard", "performance", "shared"]),
   day: z.string(),
   vcpu_seconds: money,
   mem_mib_seconds: money,
