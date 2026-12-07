@@ -407,6 +407,7 @@ const providerMembers = {
   terminal: (target) => target.terminal?.bind(target),
   deleteSnapshot: (target) => target.deleteSnapshot?.bind(target),
   buildTemplate: (target) => target.buildTemplate?.bind(target),
+  deleteTemplate: (target) => target.deleteTemplate?.bind(target),
   extensions: (target) => target.extensions,
   startProcess: (target) => target.startProcess?.bind(target),
   readSecretEnvironment: (target) => target.readSecretEnvironment?.bind(target),

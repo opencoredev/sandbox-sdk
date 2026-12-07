@@ -16,7 +16,7 @@ import type {
   ReapOptions,
   SandboxBase,
 } from "./types.js";
-import { SandboxError, Redactor, invalid, isNotFound } from "./errors.js";
+import { SandboxError, Redactor, invalid } from "./errors.js";
 import { observeAcquire } from "./events.js";
 import {
   destroyWithRetry,
@@ -140,6 +140,12 @@ function validate(provider: Provider, options: CreateOptions) {
       );
   }
 
+  if (!provider.capabilities.has("templates") && isCallable(provider.deleteTemplate))
+    throw new SandboxError(
+      `Invalid adapter capabilities. ${provider.name} implements deleteTemplate but does not declare "templates". Fix the adapter contract.`,
+      { code: "provider" },
+    );
+
   if (options.size !== undefined && !provider.capabilities.has("size"))
     throw new SandboxError(
       "Creation refused. Provider cannot enforce size. Choose a provider with size support.",
@@ -174,6 +180,22 @@ function validate(provider: Provider, options: CreateOptions) {
   for (const value of [options.timeoutMs, options.idleTimeoutMs])
     if (value !== undefined && (!Number.isFinite(value) || value <= 0))
       invalid("Timeouts must be positive milliseconds");
+}
+
+/**
+ * Validate `createSandbox` options against `provider` without allocating a sandbox or making
+ * any provider calls. Throws the same `SandboxError` codes that `createSandbox` throws before
+ * reaching the adapter.
+ */
+export function validateCreateOptions(provider: Provider, options: CreateOptions = {}): void {
+  const redactor = new Redactor();
+  redactor.add(Object.values(options.secrets ?? {}));
+
+  try {
+    validate(provider, options);
+  } catch (error) {
+    throw redactor.error(error, provider.name);
+  }
 }
 
 export function createSandbox<P extends Provider>(
@@ -503,6 +525,7 @@ export async function reapSandboxes(
   )
     invalid("olderThanMs must be non-negative");
   const isActive = options.idleOnly ? (await import("./run.js")).isRunActive : () => false;
+  const checkActivity = options.idleOnly ? (await import("./reap.js")).sandboxActivity : undefined;
   const minAge = options.olderThanMs ?? 0;
   let count = 0;
 
@@ -510,9 +533,9 @@ export async function reapSandboxes(
     for (const info of await listSandboxes(provider, options)) {
       if (Date.now() - info.createdAt < minAge) continue;
 
-      if (options.idleOnly) {
+      if (checkActivity) {
         if (isActive(provider.name, info.id)) continue;
-        const activity = await sandboxActivity(provider, info.id);
+        const activity = await checkActivity(provider, info.id);
 
         // Already gone counts as reaped.
         if (activity === "gone") {
@@ -634,88 +657,25 @@ export async function buildTemplate<P extends Provider>(
   }
 }
 
-const runsDir = "/tmp/.sandbox-sdk/runs";
-
-/** Fail safe: a scan that cannot prove every process untagged, or that fails at all, means busy. */
-async function procScanBusy(provider: Provider, id: string): Promise<boolean> {
-  if (!provider.procActivity) return false;
-  const { activityScanCommand } = await import("./run.js");
-
+/**
+ * Delete a template by the ID `buildTemplate()` returned. Resolves `true` when it was deleted and
+ * `false` when it was already gone. Needs a provider with the `"templates"` capability.
+ */
+export async function deleteTemplate<P extends Provider>(
+  provider: P & Requires<P, "templates">,
+  templateId: string,
+): Promise<boolean> {
   try {
-    const result = await provider.exec(id, {
-      command: activityScanCommand,
-      cwd: "/",
-      env: {},
-      timeoutMs: 30_000,
-      onChunk() {},
-    });
+    if (!provider.capabilities.has("templates") || !isCallable(provider.deleteTemplate))
+      throw new SandboxError(
+        `Template deletion unavailable. Provider ${provider.name} lacks the "templates" capability or deleteTemplate support. Choose a provider that has it.`,
+        { code: "unsupported", provider: provider.name },
+      );
 
-    return result.timedOut || result.exitCode !== 0;
-  } catch {
-    return true;
-  }
-}
+    if (!templateId) invalid("templateId cannot be empty");
 
-/** Whether a sandbox is idle, still has a live process or run, or no longer exists. */
-async function sandboxActivity(provider: Provider, id: string): Promise<"idle" | "busy" | "gone"> {
-  let box: SandboxBase<unknown>;
-
-  try {
-    const info = await provider.connect(id);
-
-    // Reading a sleeping sandbox would wake it; one that went to sleep since listing is left alone.
-    if (provider.readsMetadataOnlyWhenRunning && info.state !== "running") return "busy";
-
-    // A sandbox its adapter confirms fully stopped runs nothing, and probing it would fail or start it.
-    // One the adapter cannot confirm (still stopping or saving) is left for a later sweep.
-    if ((info.state === "stopped" || info.state === "paused") && provider.isStopped)
-      return (await provider.isStopped(id)) ? "idle" : "busy";
-    const { makeHandle } = await import("./handle.js");
-    box = await makeHandle(provider, info, false, {}, new Redactor(), false);
+    return await provider.deleteTemplate.call(provider, templateId);
   } catch (error) {
-    if (error instanceof SandboxError && error.code === "not_found") return "gone";
-    throw error;
-  }
-
-  try {
-    // Markers still count on procActivity adapters: an older client may have written one.
-    const probes = Promise.all([box.processes(), runMarkers(box), procScanBusy(provider, id)]);
-    let found: Awaited<typeof probes>;
-
-    try {
-      found = await probes;
-    } catch (error) {
-      // A probe refused because the sandbox went to sleep mid-check proves nothing: leave it alone.
-      if (provider.readsMetadataOnlyWhenRunning) return "busy";
-      throw error;
-    }
-
-    const [processes, runs, scanned] = found;
-
-    const live = processes.some(
-      (process) => process.status === "running" || process.status === "starting",
-    );
-
-    return live || runs.length > 0 || scanned ? "busy" : "idle";
-  } finally {
-    await box.close();
-  }
-}
-
-/** Activity markers of in-flight runs; none when the runs directory does not exist. */
-async function runMarkers(box: SandboxBase<unknown>) {
-  try {
-    return await box.files.list(runsDir);
-  } catch (error) {
-    if (isNotFound(error)) return [];
-
-    // Some adapters report a missing path as a generic provider error.
-    if (
-      error instanceof SandboxError &&
-      error.code === "provider" &&
-      !(await box.files.exists(runsDir))
-    )
-      return [];
-    throw error;
+    throw new Redactor().error(error, provider.name);
   }
 }

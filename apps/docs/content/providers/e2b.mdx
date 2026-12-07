@@ -65,7 +65,7 @@ This prints `4`. `await using` destroys the sandbox when the block ends.
 | Preview URLs                   | Yes         | Public `https://` URL by default, no ports to declare. `public: false` requires a token header               |
 | Pause and resume               | Yes         | Memory and files survive                                                                                     |
 | Snapshots                      | Yes         | Kept until you delete them with `deleteSnapshot`. `expiresInMs` fails with `unsupported`                     |
-| Templates                      | Yes         | `buildTemplate` builds from an image or another template                                                     |
+| Templates                      | Yes         | `buildTemplate` and `deleteTemplate`                                                                         |
 | File watching                  | Native      | Events come from envd as they happen, not by polling                                                         |
 | Metrics                        | Yes         | `box.usage()` adds the newest CPU, memory and disk sample; `box.ext.e2b.metrics()` returns the history       |
 | Machine size                   | No          | Fixed by the template                                                                                        |
@@ -207,7 +207,7 @@ await using box = await createSandbox(provider, { from: template.id });
 
 Each `run` command is one build step and runs as root. Without `image`, E2B's base image is used. `env` and `workdir` apply to the build steps only, as in E2B's own template builder: pass `env` to `createSandbox` for the sandboxes. Files a step writes under `/tmp` don't survive into the template, so write to a path such as `/opt` instead. Beyond the portable fields, E2B accepts `fromTemplate` (start from another template instead of an image), `startCommand` and `readyCommand` (a process kept running in the template, and the check that must pass before E2B snapshots it), `tags`, and `skipCache`.
 
-`timeoutMs` covers the whole build, 30 minutes by default. When it runs out, or the signal aborts, the error names the template and build IDs, because the build keeps running on E2B. A failed build throws `provider` naming the failed step; the reason is in the log lines passed to `onLog`.
+`timeoutMs` covers the whole build, 30 minutes by default. When it runs out, or the signal aborts, the error names the template and build IDs, because the build keeps running on E2B. A failed build throws `provider` naming the failed step; the reason is in the log lines passed to `onLog`. Delete a template when you are done with `deleteTemplate(provider, template.id)`, which resolves `false` when it is already gone.
 
 ## Terminal
 

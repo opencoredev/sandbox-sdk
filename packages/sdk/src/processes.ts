@@ -7,6 +7,7 @@ import { SandboxError, invalid, isNotFound, waitDeadlineErrors, type Redactor } 
 import { setLongTimeout } from "./retry.js";
 import { defaults, pathOf, chunkRedactor } from "./run.js";
 import { isObject, isString } from "./shared/narrow.js";
+import { quote } from "./shared/shell.js";
 import {
   checkOwnedStateScript,
   detachedLaunchScript,
@@ -42,8 +43,8 @@ export function defaultProcessName(command: string): string {
 }
 
 export type Readiness =
-  | { port: number }
-  | { http: { port: number; path?: string } }
+  | { port: number; from?: "preview" | "sandbox" }
+  | { http: { port: number; path?: string }; from?: "preview" | "sandbox" }
   | { log: RegExp };
 
 /** `name` defaults to a stable name derived from the command, so the same command always maps to the same process. */
@@ -1674,6 +1675,68 @@ export function makeProcesses(
     }
   }
 
+  function sandboxProbeCommand(port: number, httpPath: string | undefined): string {
+    if (httpPath === undefined) {
+      const py =
+        'import socket,sys; s=socket.create_connection(("127.0.0.1",int(sys.argv[1])),1); s.close()';
+
+      const js =
+        'const s=require("net").connect({host:"127.0.0.1",port:+process.argv[1]});s.setTimeout(1000,()=>process.exit(1));s.on("connect",()=>{s.end();process.exit(0)});s.on("error",()=>process.exit(1))';
+
+      return (
+        `if command -v python3 >/dev/null 2>&1; then python3 -c ${quote(py)} ${port}; ` +
+        `elif command -v node >/dev/null 2>&1; then node -e ${quote(js)} ${port}; ` +
+        `elif command -v bash >/dev/null 2>&1; then bash -c 'exec 3<>/dev/tcp/127.0.0.1/'"$1" _ ${port}; ` +
+        `elif command -v nc >/dev/null 2>&1; then nc -z 127.0.0.1 ${port}; ` +
+        "else exit 127; fi"
+      );
+    }
+
+    const target = new URL(httpPath, `http://127.0.0.1:${port}`).toString();
+
+    const py =
+      "import sys,urllib.parse as p,urllib.request as u\nclass R(u.HTTPRedirectHandler):\n def redirect_request(self,req,fp,code,msg,hdrs,newurl):\n  a,b=p.urlparse(req.full_url),p.urlparse(newurl)\n  return super().redirect_request(req,fp,code,msg,hdrs,newurl) if (a.scheme,a.netloc)==(b.scheme,b.netloc) else None\nop=u.build_opener(R)\ntry:\n r=op.open(sys.argv[1],timeout=1)\n sys.exit(0 if 200<=r.status<300 else 1)\nexcept Exception:\n sys.exit(1)";
+
+    const js =
+      'const base=new URL(process.argv[1]).origin;(async()=>{let u=process.argv[1];for(let i=0;i<5;i++){const r=await fetch(u,{redirect:"manual",signal:AbortSignal.timeout(1000)});await r.body?.cancel();if(r.ok)process.exit(0);const loc=r.headers.get("location");if(![301,302,303,307,308].includes(r.status)||!loc)process.exit(1);const n=new URL(loc,u);if(n.origin!==base)process.exit(1);u=n.toString();}process.exit(1);})().catch(()=>process.exit(1))';
+
+    return (
+      `if command -v python3 >/dev/null 2>&1; then python3 -c ${quote(py)} ${quote(target)}; ` +
+      `elif command -v node >/dev/null 2>&1; then node -e ${quote(js)} ${quote(target)}; ` +
+      `elif command -v curl >/dev/null 2>&1; then curl -fsS --max-time 1 -o /dev/null ${quote(target)}; ` +
+      `elif command -v wget >/dev/null 2>&1; then wget -q --max-redirect=0 --timeout=1 -O /dev/null ${quote(target)}; ` +
+      "else exit 127; fi"
+    );
+  }
+
+  async function probeInsideSandbox(
+    port: number,
+    httpPath: string | undefined,
+    remainingMs: number,
+    signal: AbortSignal | undefined,
+  ): Promise<"ready" | "not_ready" | "unsupported"> {
+    try {
+      const result = await provider.exec(id, {
+        command: sandboxProbeCommand(port, httpPath),
+        cwd: "/workspace",
+        env: { ...env, ...defaults },
+        timeoutMs: Math.max(1_000, Math.min(5_000, remainingMs)),
+        signal,
+        onChunk() {},
+      });
+
+      if (!result.timedOut && result.exitCode === 0) return "ready";
+
+      if (!result.timedOut && result.exitCode === 127) return "unsupported";
+
+      return "not_ready";
+    } catch (error) {
+      if (signal?.aborted) throw error;
+
+      return "not_ready";
+    }
+  }
+
   async function startRecord(command: string, input: StartOptions): Promise<ProcessHandle> {
     return safe(async () => {
       const options = { ...input, name: input.name ?? defaultProcessName(command) };
@@ -1686,6 +1749,40 @@ export function makeProcesses(
           "Background processes are unsupported. This runtime cannot run the SDK process-record shim. Use its native process API or another provider.",
           { code: "unsupported" },
         );
+
+      if (options.ready && ("port" in options.ready || "http" in options.ready)) {
+        const readyPort = "port" in options.ready ? options.ready.port : options.ready.http.port;
+
+        if (!Number.isInteger(readyPort) || readyPort < 1 || readyPort > 65535)
+          invalid("Port must be between 1 and 65535");
+
+        if (
+          options.ready.from !== undefined &&
+          options.ready.from !== "preview" &&
+          options.ready.from !== "sandbox"
+        )
+          invalid('Readiness "from" must be "preview" or "sandbox"');
+
+        if ("http" in options.ready && options.ready.http.path !== undefined) {
+          let target: URL;
+
+          try {
+            target = new URL(options.ready.http.path, "http://127.0.0.1");
+          } catch {
+            invalid("Readiness path must stay on the local origin");
+          }
+
+          if (target.origin !== "http://127.0.0.1")
+            invalid("Readiness path must stay on the local origin");
+        }
+
+        if (options.ready.from === "sandbox" && streams)
+          throw new SandboxError(
+            "In-sandbox readiness checks are unsupported on runtimes without a POSIX shell. Use preview or log readiness instead.",
+            { code: "unsupported" },
+          );
+      }
+
       const launchCloseSeq = shared.closeSeq;
       const dir = nameOf(options.name);
       shared.activeStarts++;
@@ -3113,54 +3210,98 @@ export function makeProcesses(
                   return;
                 }
               } else if (port) {
-                try {
-                  // Placeholder previews are never served, so issuing the URL is the readiness signal.
-                  const previewOutcome = await raceStartAbort(
-                    preview(
-                      port,
-                      provider.previewMode === "placeholder"
-                        ? {}
-                        : {
-                            path: "http" in options.ready ? options.ready.http.path : undefined,
-                            waitMs: Math.max(1, Math.min(5000, end - Date.now())),
-                          },
-                    ),
+                if (
+                  options.ready &&
+                  ("port" in options.ready || "http" in options.ready) &&
+                  options.ready.from === "sandbox"
+                ) {
+                  const httpPath =
+                    "http" in options.ready ? (options.ready.http.path ?? "/") : undefined;
+
+                  const probeOutcome = await raceStartAbort(
+                    probeInsideSandbox(port, httpPath, Math.max(1, end - Date.now()), startSignal),
                   );
 
-                  if (previewOutcome === "aborted" || startSignal?.aborted)
-                    return await abortOwned();
+                  if (probeOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
                   assertOwned();
 
-                  // Re-check native exit before publishing readiness so an immediate boot crash is
-                  // never masked by a placeholder preview or an exit arriving during the port probe.
-                  if (
-                    early === undefined &&
-                    !hookFailed &&
-                    hookExit &&
-                    provider.previewMode === "placeholder"
-                  ) {
-                    const settleOutcome = await raceStartAbort(Promise.race([hookExit, delay(50)]));
+                  if (probeOutcome === "unsupported")
+                    throw new SandboxError(
+                      "In-sandbox readiness check failed. None of python3, node, bash, nc, curl, or wget are available in the sandbox. Install one or use preview/log readiness.",
+                      { code: "unsupported" },
+                    );
 
-                    if (settleOutcome === "aborted" || startSignal?.aborted)
+                  if (probeOutcome === "ready") {
+                    const accessOutcome = await raceStartAbort(
+                      preview(port).catch(() => undefined),
+                    );
+
+                    if (accessOutcome === "aborted" || startSignal?.aborted)
                       return await abortOwned();
                     assertOwned();
+
+                    if ((await assertReadyOwned()) === "exited") {
+                      exited = true;
+                      continue;
+                    }
+
+                    if (accessOutcome !== undefined) controller?.access(accessOutcome.url);
+                    controller?.ready(true);
+
+                    return;
                   }
+                } else {
+                  try {
+                    // Placeholder previews are never served, so issuing the URL is the readiness signal.
+                    const previewOutcome = await raceStartAbort(
+                      preview(
+                        port,
+                        provider.previewMode === "placeholder"
+                          ? {}
+                          : {
+                              path: "http" in options.ready ? options.ready.http.path : undefined,
+                              waitMs: Math.max(1, Math.min(5000, end - Date.now())),
+                            },
+                      ),
+                    );
 
-                  if ((await assertReadyOwned()) === "exited") {
-                    exited = true;
-                    continue;
+                    if (previewOutcome === "aborted" || startSignal?.aborted)
+                      return await abortOwned();
+                    assertOwned();
+
+                    // Re-check native exit before publishing readiness so an immediate boot crash is
+                    // never masked by a placeholder preview or an exit arriving during the port probe.
+                    if (
+                      early === undefined &&
+                      !hookFailed &&
+                      hookExit &&
+                      provider.previewMode === "placeholder"
+                    ) {
+                      const settleOutcome = await raceStartAbort(
+                        Promise.race([hookExit, delay(50)]),
+                      );
+
+                      if (settleOutcome === "aborted" || startSignal?.aborted)
+                        return await abortOwned();
+                      assertOwned();
+                    }
+
+                    if ((await assertReadyOwned()) === "exited") {
+                      exited = true;
+                      continue;
+                    }
+
+                    const access = previewOutcome;
+                    controller?.access(access.url);
+                    controller?.ready(true);
+
+                    return;
+                  } catch (error) {
+                    if (startSignal?.aborted) return await abortOwned();
+
+                    if (!(error instanceof SandboxError) || error.code !== "port_not_ready")
+                      throw error;
                   }
-
-                  const access = previewOutcome;
-                  controller?.access(access.url);
-                  controller?.ready(true);
-
-                  return;
-                } catch (error) {
-                  if (startSignal?.aborted) return await abortOwned();
-
-                  if (!(error instanceof SandboxError) || error.code !== "port_not_ready")
-                    throw error;
                 }
               }
 

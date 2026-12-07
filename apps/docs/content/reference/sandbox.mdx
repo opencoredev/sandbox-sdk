@@ -34,7 +34,7 @@ bun add @opencoredev/sandbox-sdk
   </Tab>
 </Tabs>
 
-The root entry exports `createSandbox`, `connectSandbox`, `listSandboxes`, `reapSandboxes`, `deleteSnapshot`, `buildTemplate`, `hasCapability`, `withRetry`, `SandboxError`, and the types on this page (including `SandboxEvent`). Providers live on subpaths: `/local`, `/agentos`, `/e2b`, `/vercel`, `/modal`, `/baseten`, `/daytona`, `/upstash`, `/railway`, `/boat`, `/sandboxer`, `/tenki`, `/superserve`, `/boxd`, `/freestyle`, `/instabox`, `/archil`, `/maritime`, `/microsandbox`, `/styne`, `/buddy`, `/agent37`, `/beam`, and `/memory`. Agent tools live on `/ai`, `/mastra`, `/openai`, and zero-dependency MCP on `/mcp`; framework-neutral Zod schemas live on `/tools`. The adapter contract is on `/provider`, the conformance suite on `/testing`, and the CLI ships as `sandbox-sdk` ([CLI reference](/reference/cli)).
+The root entry exports `createSandbox`, `validateCreateOptions`, `connectSandbox`, `listSandboxes`, `reapSandboxes`, `deleteSnapshot`, `buildTemplate`, `deleteTemplate`, `hasCapability`, `withRetry`, `SandboxError`, and the types on this page (including `SandboxEvent`). Providers live on subpaths: `/local`, `/agentos`, `/e2b`, `/vercel`, `/modal`, `/baseten`, `/daytona`, `/upstash`, `/railway`, `/boat`, `/sandboxer`, `/tenki`, `/superserve`, `/boxd`, `/freestyle`, `/instabox`, `/archil`, `/maritime`, `/microsandbox`, `/styne`, `/buddy`, `/agent37`, `/beam`, and `/memory`. Agent tools live on `/ai`, `/mastra`, `/openai`, and zero-dependency MCP on `/mcp`; framework-neutral Zod schemas live on `/tools`. The adapter contract is on `/provider`, the conformance suite on `/testing`, and the CLI ships as `sandbox-sdk` ([CLI reference](/reference/cli)).
 
 ## `createSandbox(provider, options?)`
 
@@ -69,6 +69,17 @@ await using box = await createSandbox(e2b(), { key: "user:123", timeoutMs: 60 * 
 ### Returns
 
 `Promise<Sandbox>`, typed per provider. Throws `SandboxError` when creation fails.
+
+## `validateCreateOptions(provider, options?)`
+
+Runs the same local option and capability checks as `createSandbox(provider, options)` without allocating a sandbox or calling the provider. Throws `SandboxError` (`invalid_argument`, `unsupported`, or `provider`) on invalid options.
+
+```ts
+import { validateCreateOptions } from "@opencoredev/sandbox-sdk";
+import { e2b } from "@opencoredev/sandbox-sdk/e2b";
+
+validateCreateOptions(e2b(), { ports: [3000], timeoutMs: 10 * 60_000 });
+```
 
 ## `connectSandbox(provider, id, options?)`
 
@@ -107,6 +118,19 @@ Deletes a snapshot by the ID `box.snapshot()` returned. Resolves `true` when it 
 Builds a reusable template and resolves `{ id, name, buildId? }` once it is ready. Start sandboxes from it with `createSandbox(provider, { from: template.id })`. Needs the `"templates"` capability, gated like `deleteSnapshot`.
 
 The portable `spec` is `{ name, image?, env?, workdir?, run?, size? }`: `run` is a list of shell commands, one build step each, `env` and `workdir` apply to those steps only, and `size` is `{ cpu, memoryMb }`. A provider may accept more fields, and the spec's type follows the provider you pass: [E2B](/providers/e2b#templates) adds `fromTemplate`, `startCommand`, `readyCommand`, `tags`, and `skipCache`. Options: `timeoutMs?` (one deadline for the whole build), `signal?`, and `onLog?(line)` for build log lines.
+
+## `deleteTemplate(provider, templateId)`
+
+Deletes a template by the ID `buildTemplate()` returned. Resolves `true` when it was deleted and `false` when it was already gone. Needs the `"templates"` capability, gated like `buildTemplate`.
+
+```ts
+import { buildTemplate, deleteTemplate } from "@opencoredev/sandbox-sdk";
+import { e2b } from "@opencoredev/sandbox-sdk/e2b";
+
+const provider = e2b();
+const template = await buildTemplate(provider, { name: "temp-build", image: "ubuntu:24.04" });
+console.log(await deleteTemplate(provider, template.id)); // true
+```
 
 ## `withRetry(action, options?)`
 

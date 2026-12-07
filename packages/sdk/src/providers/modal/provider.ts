@@ -1134,6 +1134,22 @@ export function createModalProvider<N extends NativeSandbox>(
 
         return true;
       }),
+    deleteTemplate: (templateId) =>
+      safe(undefined, async () => {
+        const modal = await sdk();
+
+        // Modal's delete succeeds for an image that is already gone, so look it up first.
+        try {
+          await modal.images.fromId(templateId);
+        } catch (error) {
+          if (modalError(error).code === "not_found") return false;
+          throw error;
+        }
+
+        await modal.images.delete(templateId);
+
+        return true;
+      }),
     buildTemplate: (spec: TemplateSpec, settings: TemplateBuildOptions): Promise<TemplateInfo> =>
       safe(undefined, async () => {
         if (spec.size !== undefined)

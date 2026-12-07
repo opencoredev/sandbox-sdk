@@ -53,6 +53,7 @@ await using box = await createSandbox(e2b({ template: "base" }), {
   - Pass `locator: { get(key), set(key, id), delete?(key) }` to cache key-to-ID lookups in any KV store and recover from stale IDs. A two-function locator cannot enforce uniqueness across hosts, because `get` then `set` is not atomic.
   - For exact mode on a best-effort provider, pass `keyMode: "exact"` and add `locator.withLock(key, action)`, backed by a distributed lock or transaction. Without `withLock`, `createSandbox` rejects exact mode with `unsupported`.
   - A stale stored ID gets recreated transparently.
+- **Validation.** `validateCreateOptions(provider, options?)` runs `createSandbox`'s local option and capability checks without allocating a sandbox or calling the provider.
 - **Lookup and cleanup.**
   - `connectSandbox(provider, id)` reattaches by native ID.
   - `listSandboxes(provider, { labels? })` returns `{ id, key?, labels, state, createdAt }[]`, covering only sandboxes this SDK created, which carry the `sandbox-sdk` label.
@@ -96,7 +97,10 @@ await box.$`ls ${dir}`.cwd("/workspace"); // same RunHandle, chainable .cwd/.env
 const dev = await box.start("pnpm dev --port 3000", {
   name: "dev", // unique per sandbox; reattach by name
   cwd: "app",
-  ready: { port: 3000 } | { http: { port: 3000, path: "/" } } | { log: /Local:/ },
+  ready:
+    | { port: 3000, from?: "preview" | "sandbox" }
+    | { http: { port: 3000, path: "/" }, from?: "preview" | "sandbox" }
+    | { log: /Local:/ },
   readyTimeoutMs: 60_000,
 });
 dev.url; // preview URL when ready included a port, verified to answer
@@ -186,6 +190,7 @@ Provider-level capabilities gate root functions that need no sandbox:
 | ----------------------------------------- | ------------------- | --------------------------------------------------------- |
 | `deleteSnapshot(provider, snapshotId)`    | `"snapshot-delete"` | `true` when deleted, `false` when already gone            |
 | `buildTemplate(provider, spec, options?)` | `"templates"`       | `{ id, name, buildId? }` once ready; `id` works as `from` |
+| `deleteTemplate(provider, templateId)`    | `"templates"`       | `true` when deleted, `false` when already gone            |
 
 - `network` policy and `size` are creation-time options that fail closed when the provider can't enforce them.
 - `box.capabilities` is a `ReadonlySet<"pause" | "snapshot" | "snapshot-delete" | "templates" | "terminal" | "network-policy" | "size">`.

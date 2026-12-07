@@ -9,8 +9,8 @@ import type { SandboxBase } from "./types.js";
 /**
  * Portable optional features. Sandbox-level ones add methods to the handle (`pause`, `snapshot`,
  * `terminal`); provider-level ones gate root functions (`snapshot-delete` for `deleteSnapshot`,
- * `templates` for `buildTemplate`); `network-policy` and `size` gate creation options.
- * Provider-specific features belong in {@link Provider.extensions} instead.
+ * `templates` for `buildTemplate` and `deleteTemplate`); `network-policy` and `size` gate creation
+ * options. Provider-specific features belong in {@link Provider.extensions} instead.
  */
 export type Capability =
   | "pause"
@@ -327,6 +327,8 @@ export interface Provider<
   deleteSnapshot?(snapshotId: string): Promise<boolean>;
   /** Build a template and wait until it is ready. Requires `"templates"`. Widen `spec` for provider fields. */
   buildTemplate?(spec: TemplateSpec, options: TemplateBuildOptions): Promise<TemplateInfo>;
+  /** Delete a template by ID. `false` when it was already gone. Requires `"templates"`. */
+  deleteTemplate?(templateId: string): Promise<boolean>;
   /** Provider-specific features, exposed as `box.ext.<name>`. They keep the portable API free of one provider's shape. */
   readonly extensions?: ExtensionFactories<Native, X>;
   startProcess?(id: string, input: Omit<ExecInput, "timeoutMs">): Promise<NativeProcess>;

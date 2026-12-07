@@ -29,13 +29,15 @@ console.log(dev.status, dev.url);
 
 ## Readiness checks
 
-| `ready`                                     | Passes when                                     |
-| ------------------------------------------- | ----------------------------------------------- |
-| `{ port: 3000 }`                            | Something accepts TCP connections on port 3000  |
-| `{ http: { port: 3000, path: "/health" } }` | An HTTP request to that path gets a response    |
-| `{ log: /Local:/ }`                         | A line of output matches the regular expression |
+| `ready`                                                      | Passes when                                                              |
+| ------------------------------------------------------------ | ------------------------------------------------------------------------ |
+| `{ port: 3000 }`                                             | The preview URL answers on port 3000 from outside the sandbox            |
+| `{ port: 3000, from: "sandbox" }`                            | Something accepts TCP connections on `127.0.0.1:3000` inside the sandbox |
+| `{ http: { port: 3000, path: "/health" } }`                  | An HTTP request to the preview URL path gets a 2xx response              |
+| `{ http: { port: 3000, path: "/health" }, from: "sandbox" }` | An HTTP request to `http://127.0.0.1:3000/health` inside gets a 2xx      |
+| `{ log: /Local:/ }`                                          | A line of output matches the regular expression                          |
 
-Without `ready`, `start` returns as soon as the process is running.
+Without `ready`, `start` returns as soon as the process is running. Use `from: "sandbox"` when the sandbox runs on a private network, behind a firewall, or on a self-hosted node whose preview URL is not reachable from the caller.
 
 Two things can go wrong:
 
