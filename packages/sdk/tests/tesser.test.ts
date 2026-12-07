@@ -54,7 +54,7 @@ function recording() {
 
 interface FakeBox {
   id: string;
-  power: "awake" | "asleep";
+  power: "launching" | "awake" | "asleep";
   createdAt: string;
 }
 
@@ -161,6 +161,9 @@ async function runLocally(box: FakeBox, body: ExecBody) {
   };
 }
 
+/** Some of the names tesser's exec `env` refuses because they can run code. */
+const refusedEnv = /^(PAGER|EDITOR|NODE_OPTIONS|GIT_.*|BUN_.*)$/;
+
 type Hook = (box: FakeBox, body: ExecBody) => Response | Promise<Response> | undefined;
 
 /** A fake tesser API over `boxes`; exec runs locally; touch can be slowed with `touchDelayMs`. */
@@ -207,11 +210,26 @@ function fakeApi(
 
       if (path.endsWith("/exec")) {
         if (!body) return failure(400, "invalid_request");
+        const refused = Object.keys(body.env ?? {}).find((key) => refusedEnv.test(key));
+
+        if (refused) return failure(400, "invalid_request", `${refused} can run code on the box`);
 
         if (box.power === "asleep") return failure(409, "box_asleep_waking");
+
+        if (box.power === "launching") return failure(409, "boxd_offline");
         const hooked = await options.exec?.(box, body);
 
         return hooked ?? ok(await runLocally(box, body));
+      }
+
+      if (path.endsWith("/fork")) {
+        const copy = makeBox("launching", undefined, ++created);
+
+        if (existsSync(markerFile(box.id)))
+          writeFileSync(markerFile(copy.id), readFileSync(markerFile(box.id)));
+        boxes.push(copy);
+
+        return ok({ boxes: [boxJson(copy)] });
       }
 
       if (path.endsWith("/touch")) {
@@ -381,7 +399,7 @@ describe("tesser adapter over a fake exec", () => {
 
     const result = await box.run(`printf '%s:%s:' "$PWD" "$GREETING"; cat; echo oops >&2; exit 3`, {
       cwd: dir,
-      env: { GREETING: "hi" },
+      env: { GREETING: "hi", EDITOR: "it's vi" },
       stdin: "from-stdin",
       timeoutMs: 20_000,
     });
@@ -396,7 +414,8 @@ describe("tesser adapter over a fake exec", () => {
 
     expect(sent).toHaveLength(1);
     expect(sent[0]?.body).toMatchObject({ cwd: dir, stdin: "from-stdin", timeoutMs: 20_000 });
-    expect(sent[0]?.body?.env).toMatchObject({ GREETING: "hi" });
+    expect(Object.keys(sent[0]?.body?.env ?? {})).toEqual(["SANDBOX_SDK_TESSER_RUN"]);
+    expect(sent[0]?.body?.command).toContain(`export EDITOR='it'\\''s vi'`);
     expect(readFileSync(join(fake, `${boxes[0]?.id}.env`), "utf8")).toContain("FROM_CREATE");
     await box.destroy();
   });
@@ -581,6 +600,23 @@ describe("tesser markers and lookups over a fake exec", () => {
 
     expect(requests.some((r) => r.path.endsWith("/rm"))).toBe(false);
     expect(boxes).toHaveLength(2);
+  });
+
+  test("a snapshot is a sleeping copy marked a snapshot, woken before exec, and a sandbox restores from it", async () => {
+    const { provider, boxes } = fakeApi([]);
+    const box = await createSandbox(provider, { labels: { app: "x" } });
+    const snap = await box.snapshot();
+    const copy = boxes.find((b) => b.id === snap.id);
+
+    expect(copy?.power).toBe("asleep");
+    expect(parseMarker(readFileSync(markerFile(snap.id), "utf8"), markerKey())).toMatchObject({
+      id: snap.id,
+      kind: "snapshot",
+    });
+    const restored = await createSandbox(provider, { from: snap.id });
+
+    expect(restored.id).not.toBe(snap.id);
+    expect((await restored.run("echo ok")).stdout).toBe("ok\n");
   });
 
   test("deleteSnapshot removes a box whose own marker names it a snapshot, and reports one already gone", async () => {

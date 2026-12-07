@@ -26,6 +26,17 @@ export const envScript = (env: Record<string, string>): string =>
     .map(([key, value]) => `[ -n "\${${key}+x}" ] || export ${key}=${quote(value)}\n`)
     .join("");
 
+/**
+ * A call's `env` as shell lines the command starts with. tesser's exec `env` refuses names that can
+ * run code (`PAGER`, `EDITOR`, `NODE_OPTIONS`, `GIT_*`, ...), so a call's variables travel in the
+ * command text instead.
+ */
+export const exportScript = (env: Record<string, string>): string =>
+  Object.entries(env)
+    .filter(([key]) => identifier.test(key))
+    .map(([key, value]) => `export ${key}=${quote(value)}\n`)
+    .join("");
+
 /** What every command runs first: the create's environment under the call's. */
 export const envPrefix = `[ -r ${envPath} ] && . ${envPath}; `;
 

@@ -52,6 +52,7 @@ import {
   chunkBytes,
   envPrefix,
   envScript,
+  exportScript,
   killCommand,
   modeArg,
   readCommand,
@@ -621,7 +622,13 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
 
     if (!copy) throw fail("the fork made no box", "provider", { sandboxId: id });
 
-    return copy;
+    // A copy starts `launching` and fork has no `wait`, so exec would find no agent yet; a touch
+    // waits until it is up.
+    try {
+      return await wake(copy.id, signal);
+    } catch (error) {
+      return abandon(copy.id, error);
+    }
   }
 
   /** A box made by `snapshot()`, copied: the copy, awake, else `invalid_argument`. */
@@ -863,7 +870,7 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
       const tag = randomUUID();
       let stdin = input.stdin;
       let staged = "";
-      let body = input.command;
+      let body = exportScript(input.env) + input.command;
 
       try {
         await within(prove(id), signal, id);
@@ -898,7 +905,7 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
         {
           command: envPrefix + staged + body,
           cwd: input.cwd,
-          env: { ...input.env, [runTag]: tag },
+          env: { [runTag]: tag },
           stdin,
           timeoutMs: Math.max(1, Math.ceil(input.timeoutMs)),
         },

@@ -26,7 +26,7 @@ console.log((await box.run("cat hello.txt")).stdout);
 | Run      | `POST /box/{boxId}/exec`                           |
 | Read     | `GET /boxes/{boxId}`, `GET /boxes`                 |
 | Pause    | `POST /boxes/{boxId}/sleep`                        |
-| Snapshot | `POST /boxes/{boxId}/fork` then sleep the copy     |
+| Snapshot | `POST /boxes/{boxId}/fork`, touch, sleep the copy  |
 | Destroy  | `POST /boxes/{boxId}/rm`                           |
 | Preview  | `POST /boxes/{boxId}/share/public` (`port`)        |
 
@@ -37,6 +37,9 @@ three times.
 ## Commands and files
 
 - Each command is one `exec` call: `{ command, cwd, env, stdin, timeoutMs }`.
+  The call's variables are `export` lines at the head of `command`, since
+  `env` refuses names that can run code (`PAGER`, `EDITOR`, `GIT_*`, ...); `env`
+  carries only the run tag.
   tesser runs it under `bash -lc` as `ubuntu` (passwordless `sudo`) in a
   process group of its own, kills the group at `timeoutMs`, and answers when it
   exits with its exit code and output. A command whose background child keeps
