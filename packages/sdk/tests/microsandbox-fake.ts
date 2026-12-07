@@ -125,6 +125,8 @@ export interface Faults {
    * listed) before it is gone, as Microsandbox finishes a delete later. `Infinity` never finishes. Kept.
    */
   deleteLingerReads?: number;
+  /** `DELETE /v1/sandboxes/{id}` answers this status and deletes nothing. Kept. */
+  sandboxDeleteRefuse?: number;
   /** `DELETE /v1/services/{slug}` answers 500. Kept. */
   serviceDeleteFails?: boolean;
   /** Slugs another organization holds: `POST /v1/services` answers 409. Kept. */
@@ -650,6 +652,9 @@ export async function microsandboxFake(): Promise<MicrosandboxFake> {
       }
 
       if (b === undefined && method === "DELETE") {
+        if (faults.sandboxDeleteRefuse !== undefined)
+          return failure(response, faults.sandboxDeleteRefuse, "forbidden");
+
         stopChildren(sandbox);
 
         if (faults.deleteLingerReads !== undefined) {

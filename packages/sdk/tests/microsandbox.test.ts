@@ -14,6 +14,7 @@ import type {
 import {
   createMicrosandboxProvider,
   isOwnedSlug,
+  type MicrosandboxComputeType,
   type MicrosandboxHooks,
   type MicrosandboxOptions,
 } from "../src/providers/microsandbox/provider.js";
@@ -319,12 +320,24 @@ describe("create: start, readiness and wire body", () => {
     expect(fake.requests.some((r) => r.method === "DELETE")).toBe(true);
   });
 
+  test("a sandbox on the wrong tier whose delete fails still names the tier", async () => {
+    fake.faults.compute = "shared";
+    fake.faults.sandboxDeleteRefuse = 403;
+    const p = provider({ computeType: "standard" });
+    await expect(p.create({ labels: { tier: "wrong-kept" } })).rejects.toMatchObject({
+      code: "outcome_unknown",
+      message: expect.stringContaining("runs on shared compute, not standard"),
+    });
+  });
+
   test("performance and standard match the same dedicated tier across create, list, find, and peer options", async () => {
     fake.faults.compute = "performance";
     const before = fake.contexts.length;
     const standard = provider({ computeType: "standard" });
     const performance = provider({ computeType: "performance" });
     const shared = provider({ computeType: "shared" });
+    const reported: MicrosandboxComputeType | undefined = performance.computeType;
+    expect(reported).toBe("standard");
 
     const a = await standard.create({ key: "perf-key", labels: { scope: "perf" } });
     const b = await performance.create({ key: "perf-key-2", labels: { scope: "perf" } });

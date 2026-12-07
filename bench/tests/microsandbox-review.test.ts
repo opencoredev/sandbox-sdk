@@ -1116,6 +1116,29 @@ describe("independent review reproductions", () => {
     expect(peerComputeTypes).toEqual(["standard", "standard"]);
   });
 
+  test("a raw sandbox on the wrong tier whose delete fails still names the tier", async () => {
+    fake.faults.compute = "shared";
+    fake.faults.sandboxDeleteRefuse = 503;
+    const admitted: string[] = [];
+
+    await expect(
+      createRawMicrosandbox({
+        connection: { apiKey: key, baseUrl: fake.url },
+        computeType: "standard",
+        labels: labels(),
+        peer: {
+          RemoteContext: class {
+            sandboxes = { get: async () => ({ exec: async () => ({ code: 0 }) }) };
+          },
+        },
+        admit: (box) => void admitted.push(box.id),
+      }),
+    ).rejects.toThrow(
+      "Microsandbox sandbox runs on shared compute, not standard; its delete failed: Microsandbox delete failed: HTTP 503",
+    );
+    expect(admitted).toHaveLength(1);
+  });
+
   test("R15 a journaled sandbox with the wrong tier label is ineligible for deletion", async () => {
     const p = adapter();
     const other = await p.create({ labels: labels("shared") });

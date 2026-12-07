@@ -143,12 +143,13 @@ export interface MicrosandboxOptions {
   /** The API host. Default: MSB_API_URL, else https://api.microsandbox.dev. */
   baseUrl?: string;
   /**
-   * Compute tier of new sandboxes and snapshot restores: `"performance"` (dedicated CPU, also
-   * accepted as `"standard"`) or `"shared"`. When set, a create whose sandbox comes back on another
-   * tier is deleted and refused, and `list()` and `find()` see only sandboxes on this tier. Default:
-   * the account's default.
+   * Compute tier of new sandboxes and snapshot restores: `"standard"` (dedicated CPU, which
+   * Microsandbox Cloud now calls `"performance"`; both names are accepted and the provider reports
+   * `"standard"`) or `"shared"`. When set, a create whose sandbox comes back on another tier is deleted
+   * and refused, and `list()` and `find()` see only sandboxes on this tier. Default: the account's
+   * default.
    */
-  computeType?: MicrosandboxComputeType;
+  computeType?: MicrosandboxComputeType | "performance";
   /** OCI image of fresh sandboxes. Default: `node:22-bookworm`. */
   image?: string;
   /** Hard lifetime of a sandbox created without `timeoutMs` (`max_duration_secs`). Default: 1 hour. */
@@ -391,7 +392,7 @@ export function createMicrosandboxProvider(
     .replace(/\/+$/, "");
 
   const requestTimeoutMs = options.requestTimeoutMs ?? 60_000;
-  const computeType = options.computeType;
+  const computeType = options.computeType === "performance" ? "standard" : options.computeType;
   let hooks: MicrosandboxHooks = options.hooks ?? {};
 
   /** Sandbox ID to name: names route the guest agent and Services; IDs never change. */
@@ -484,16 +485,11 @@ export function createMicrosandboxProvider(
 
   // ---------------------------------------------------------------- the peer
 
-  /**
-   * The `RemoteContext` options: this adapter's key, URL, timeout and tier, never the process's defaults.
-   * `"performance"` maps to `"standard"` for the `microsandbox` peer (`^0.8.1`), which validates
-   * `"standard"` and `"shared"` and treats `"standard"` as an alias for dedicated compute.
-   */
+  /** The `RemoteContext` options: this adapter's key, URL, timeout and tier, never the process's defaults. */
   function peerSettings(): PeerContextOptions {
     const settings: PeerContextOptions = { url: root, apiKey: apiKey(), requestTimeoutMs };
 
-    if (computeType !== undefined)
-      settings.computeType = computeType === "performance" ? "standard" : computeType;
+    if (computeType !== undefined) settings.computeType = computeType;
 
     return settings;
   }
@@ -1171,8 +1167,11 @@ export function createMicrosandboxProvider(
     try {
       await destroy(id);
     } catch {
+      const why =
+        cause instanceof SandboxError ? ` (${cause.message.replace(/^Microsandbox: /, "")})` : "";
+
       throw fail(
-        `the sandbox was created but did not finish setting up, and it could not be confirmed deleted. Delete it before retrying`,
+        `the sandbox was created but did not finish setting up${why}, and it could not be confirmed deleted. Delete it before retrying`,
         "outcome_unknown",
         { sandboxId: id },
       );

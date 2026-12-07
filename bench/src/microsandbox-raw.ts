@@ -199,10 +199,18 @@ export async function createRawMicrosandbox(input: {
 
       // This create's sandbox on the other tier would time the wrong machine: it is deleted, never used.
       if (!sameMicrosandboxTier(record.compute?.type, input.computeType)) {
-        await admitted.destroy();
-        throw new Error(
-          `Microsandbox sandbox runs on ${record.compute?.type ?? "an unknown"} compute, not ${input.computeType}; it was deleted`,
-        );
+        const mismatch = `Microsandbox sandbox runs on ${record.compute?.type ?? "an unknown"} compute, not ${input.computeType}`;
+
+        try {
+          await admitted.destroy();
+        } catch (error) {
+          throw new Error(
+            `${mismatch}; its delete failed: ${error instanceof Error ? error.message : "unknown error"}`,
+            { cause: error },
+          );
+        }
+
+        throw new Error(`${mismatch}; it was deleted`);
       }
 
       if (record.status === "running") return admitted;
