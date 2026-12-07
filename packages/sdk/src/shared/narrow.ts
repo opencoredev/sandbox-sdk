@@ -12,10 +12,6 @@ export function isBoolean(value: unknown): value is boolean {
   return typeof value === "boolean";
 }
 
-export function isFunction(value: unknown): value is (...args: never[]) => void {
-  return typeof value === "function";
-}
-
 /** A non-null object, so `"key" in value` narrows its properties. */
 export function isObject(value: unknown): value is object {
   return typeof value === "object" && value !== null;

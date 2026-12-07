@@ -23,7 +23,7 @@ import {
   type SandboxEvent,
   type SandboxEventBase,
 } from "./events.js";
-import { attachHandle, detachHandle, forgetSandbox, withKeyLock } from "./keys.js";
+import { attachHandle, detachHandle, forgetSandbox, untilAborted, withKeyLock } from "./keys.js";
 import { makeRun, chunkRedactor, defaults, pathOf, secretRecoveryCommand } from "./run.js";
 import { quote } from "./shared/shell.js";
 import { isString } from "./shared/narrow.js";
@@ -725,58 +725,14 @@ export async function makeHandle<N>(
     ),
     start: async (command, startOptions) => {
       const started = Date.now();
-      const signal = startOptions?.signal;
-
-      const makeStartAborted = () => {
-        const error = new SandboxError("Process start aborted.", { code: "aborted" });
-
-        return recovered
-          ? error
-          : makeWithheld("Process start aborted while recovering sandbox secrets.", error, true);
-      };
-
-      const awaitRecovery = async (): Promise<void> => {
-        check();
-
-        if (signal?.aborted) throw makeStartAborted();
-
-        if (!signal) {
-          await guard();
-
-          return;
-        }
-
-        let onAbort: (() => void) | undefined;
-
-        const aborted = new Promise<"aborted">((resolve) => {
-          onAbort = () => resolve("aborted");
-          signal.addEventListener("abort", onAbort, { once: true });
-        });
-
-        const guardOutcome = (async () => {
-          try {
-            await guard();
-
-            return { ok: true as const };
-          } catch (error) {
-            return { ok: false as const, error };
-          }
-        })();
-
-        try {
-          const outcome = await Promise.race([guardOutcome, aborted]);
-
-          if (outcome === "aborted" || signal.aborted) throw makeStartAborted();
-
-          if (!outcome.ok) throw outcome.error;
-        } finally {
-          if (onAbort) signal.removeEventListener("abort", onAbort);
-        }
-      };
 
       try {
         const proc = await direct(async () => {
-          await awaitRecovery();
+          const signal = startOptions?.signal;
+
+          if (signal?.aborted)
+            throw new SandboxError("Process start aborted.", { code: "aborted" });
+          await untilAborted(guard(), signal, "Process start aborted.");
 
           return gate(await processes.start(command, startOptions));
         });
@@ -839,22 +795,15 @@ export async function makeHandle<N>(
         // Adapters key local resources by sandbox ID, so another open handle still needs them.
         const last = release();
 
-        // Advance the close epoch before provider.close() detaches provider-local monitors so any
-        // pre-close hooks or in-flight launches are invalidated once close commits, while launches
-        // started by a concurrent reattach keep a newer epoch and remain live.
-        const closeToken = last && provider.close ? processes.beginProviderClose() : undefined;
-
         try {
           if (last) await provider.close?.(info.id);
         } catch (error) {
-          if (closeToken) processes.cancelProviderClose(closeToken);
           holding = true;
           attachHandle(provider, info.id);
           throw error;
         }
 
         files[Symbol.dispose]();
-        processes.dispose(false, closeToken);
         closed = true;
       })().finally(() => {
         closing = undefined;
@@ -877,7 +826,6 @@ export async function makeHandle<N>(
         forgetSandbox(provider, info.id);
         await provider.destroy(info.id);
         files[Symbol.dispose]();
-        processes.dispose(true);
         destroyed = true;
         release();
         const key = options.key;
