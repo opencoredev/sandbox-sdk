@@ -83,7 +83,7 @@ console.log(result.stdout);
 
 ## Compute tiers
 
-`microsandbox({ computeType: "standard" })` runs on dedicated CPUs, and `"shared"` on shared CPUs with dedicated memory and disk at a lower price. When you set it, the adapter sends it on every create, checks the tier of the sandbox it gets back (and deletes it if the tier is wrong), and `listSandboxes` and key lookups see only sandboxes on that tier. Without it, Microsandbox picks the account's default: standard on paid plans.
+`microsandbox({ computeType: "performance" })` (also accepted as `"standard"`) runs on dedicated CPUs, and `"shared"` on shared CPUs with dedicated memory and disk at a lower price. When you set it, the adapter sends it on every create, checks the tier of the sandbox it gets back (and deletes it if the tier is wrong), and `listSandboxes` and key lookups see only sandboxes on that tier. Without it, Microsandbox picks the account's default.
 
 ## Run commands
 
@@ -140,15 +140,15 @@ Standard compute bills $0.048 per vCPU-hour, $0.003 per GiB-hour of memory and $
 
 ## Configuration
 
-| Option             | Type                       | Default                        | Env var       |
-| ------------------ | -------------------------- | ------------------------------ | ------------- |
-| `apiKey`           | `string`                   |                                | `MSB_API_KEY` |
-| `baseUrl`          | `string`                   | `https://api.microsandbox.dev` | `MSB_API_URL` |
-| `computeType`      | `"standard"` or `"shared"` | the account's default          |               |
-| `image`            | `string`                   | `node:22-bookworm`             |               |
-| `timeoutMs`        | `number`                   | 1 hour                         |               |
-| `requestTimeoutMs` | `number`                   | 60 seconds                     |               |
-| `peer`             | `() => Promise<module>`    | `() => import("microsandbox")` |               |
+| Option             | Type                                         | Default                        | Env var       |
+| ------------------ | -------------------------------------------- | ------------------------------ | ------------- |
+| `apiKey`           | `string`                                     |                                | `MSB_API_KEY` |
+| `baseUrl`          | `string`                                     | `https://api.microsandbox.dev` | `MSB_API_URL` |
+| `computeType`      | `"performance"`, `"standard"`, or `"shared"` | the account's default          |               |
+| `image`            | `string`                                     | `node:22-bookworm`             |               |
+| `timeoutMs`        | `number`                                     | 1 hour                         |               |
+| `requestTimeoutMs` | `number`                                     | 60 seconds                     |               |
+| `peer`             | `() => Promise<module>`                      | `() => import("microsandbox")` |               |
 
 ## Limitations
 

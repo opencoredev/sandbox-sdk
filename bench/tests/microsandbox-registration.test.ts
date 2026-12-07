@@ -4,6 +4,7 @@ import { cloudProviders } from "../src/attempts.js";
 import {
   collectProvider,
   decodeMicrosandbox,
+  microsandboxUsageRowSchema,
   rateMicrosandboxRow,
   type MicrosandboxUsageRow,
   type Transport,
@@ -202,12 +203,14 @@ describe("Microsandbox existence: read-only, failed is present", () => {
     const id = "00000000-0000-0000-0000-0000000000b2";
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
-      Response.json({ id, name: "sbx-x", status: "running", compute: { type: "standard" } }),
+      Response.json({ id, name: "sbx-x", status: "running", compute: { type: "performance" } }),
     );
 
     const { memory } = await import("@opencoredev/sandbox-sdk/memory");
+    const standard = bound({ ...memory(), name: "microsandbox", computeType: "standard" });
     const shared = bound({ ...memory(), name: "microsandbox", computeType: "shared" });
 
+    expect((await lookupSandbox(standard, id, 5000)).result).toBe("present");
     expect((await lookupSandbox(shared, id, 5000)).result).toBe("unavailable");
     expect(
       (await lookupSandbox(bound({ ...memory(), name: "microsandbox" }), id, 5000)).result,
@@ -218,6 +221,9 @@ describe("Microsandbox existence: read-only, failed is present", () => {
 describe("Microsandbox billing: rated per row, never a false zero, always provisional", () => {
   it("rates each row at its own compute type", () => {
     expect(rateMicrosandboxRow(row())).toBeCloseTo(0.22, 9);
+    expect(
+      rateMicrosandboxRow(microsandboxUsageRowSchema.parse(row({ compute_type: "performance" }))),
+    ).toBeCloseTo(0.22, 9);
     expect(rateMicrosandboxRow(row({ compute_type: "shared" }))).toBeCloseTo(0.035, 9);
 
     const mixed = decodeMicrosandbox({

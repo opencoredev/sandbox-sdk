@@ -11,7 +11,13 @@ const live = process.env.SANDBOX_MICROSANDBOX_LIVE === "1" && Boolean(process.en
 if (live) vi.setConfig({ testTimeout: 600_000, hookTimeout: 600_000 });
 
 const run = process.env.SANDBOX_TEST_RUN_ID ?? `microsandbox-${Date.now()}`;
-const computeType = process.env.MSB_COMPUTE_TYPE === "shared" ? "shared" : "standard";
+
+const computeType =
+  process.env.MSB_COMPUTE_TYPE === "shared"
+    ? "shared"
+    : process.env.MSB_COMPUTE_TYPE === "performance"
+      ? "performance"
+      : "standard";
 
 /** Snapshot IDs this run made, checked gone at the end. */
 const snapshots = new Set<string>();

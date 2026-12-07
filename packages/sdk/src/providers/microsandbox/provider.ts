@@ -39,6 +39,7 @@ import { bootRepairScript } from "../../shell/process-records.js";
 import {
   allocLabel,
   capturedFrom,
+  isComputeType,
   keyLabel,
   leakPatterns,
   nestedTokens,
@@ -50,6 +51,7 @@ import {
   parseService,
   parseServicePage,
   parseSnapshot,
+  sameComputeType,
   serviceUrl,
   sourceLabel,
   toInfo,
@@ -141,9 +143,10 @@ export interface MicrosandboxOptions {
   /** The API host. Default: MSB_API_URL, else https://api.microsandbox.dev. */
   baseUrl?: string;
   /**
-   * Compute tier of new sandboxes and snapshot restores: `"standard"` (dedicated CPU) or `"shared"`. When
-   * set, a create whose sandbox comes back on another tier is deleted and refused, and `list()` and
-   * `find()` see only sandboxes on this tier. Default: the account's default (standard on paid plans).
+   * Compute tier of new sandboxes and snapshot restores: `"performance"` (dedicated CPU, also
+   * accepted as `"standard"`) or `"shared"`. When set, a create whose sandbox comes back on another
+   * tier is deleted and refused, and `list()` and `find()` see only sandboxes on this tier. Default:
+   * the account's default.
    */
   computeType?: MicrosandboxComputeType;
   /** OCI image of fresh sandboxes. Default: `node:22-bookworm`. */
@@ -425,8 +428,8 @@ export function createMicrosandboxProvider(
   /** Tokens seen in answers, for redaction. Kept for the client's life. */
   const tokens = new Set<string>();
 
-  if (computeType !== undefined && computeType !== "standard" && computeType !== "shared")
-    throw fail(`computeType must be "standard" or "shared"`, "invalid_argument");
+  if (computeType !== undefined && !isComputeType(computeType))
+    throw fail(`computeType must be "performance", "standard", or "shared"`, "invalid_argument");
 
   /** The key this adapter resolved first. REST and the guest context it builds once both use it. */
   let pinnedKey: string | undefined;
@@ -481,11 +484,16 @@ export function createMicrosandboxProvider(
 
   // ---------------------------------------------------------------- the peer
 
-  /** The `RemoteContext` options: this adapter's key, URL, timeout and tier, never the process's defaults. */
+  /**
+   * The `RemoteContext` options: this adapter's key, URL, timeout and tier, never the process's defaults.
+   * `"performance"` maps to `"standard"` for the `microsandbox` peer (`^0.8.1`), which validates
+   * `"standard"` and `"shared"` and treats `"standard"` as an alias for dedicated compute.
+   */
   function peerSettings(): PeerContextOptions {
     const settings: PeerContextOptions = { url: root, apiKey: apiKey(), requestTimeoutMs };
 
-    if (computeType !== undefined) settings.computeType = computeType;
+    if (computeType !== undefined)
+      settings.computeType = computeType === "performance" ? "standard" : computeType;
 
     return settings;
   }
@@ -643,7 +651,7 @@ export function createMicrosandboxProvider(
   };
 
   const onTier = (sandbox: MicrosandboxSandbox) =>
-    computeType === undefined || sandbox.compute === computeType;
+    computeType === undefined || sameComputeType(sandbox.compute, computeType);
 
   /** Sandboxes whose labels include every one of `labels`, on this adapter's tier, across all pages. */
   async function listSandboxes(
@@ -1393,7 +1401,7 @@ export function createMicrosandboxProvider(
       if (input.signal?.aborted) throw fail("creation aborted", "aborted", { sandboxId: id });
 
       // The tier the cloud chose must be the one asked for.
-      if (computeType !== undefined && sandbox.compute !== computeType)
+      if (computeType !== undefined && !sameComputeType(sandbox.compute, computeType))
         throw fail(
           `the sandbox runs on ${sandbox.compute ?? "an unknown"} compute, not ${computeType}`,
           "provider",

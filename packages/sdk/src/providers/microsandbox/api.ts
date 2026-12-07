@@ -19,13 +19,26 @@ export const allocLabel = "sandbox-sdk-alloc";
 /** The snapshot label naming the sandbox it was captured from. */
 export const sourceLabel = "sandbox-sdk-source";
 
-/** Microsandbox Cloud's compute tiers (`CloudComputeType`). */
-export type MicrosandboxComputeType = "standard" | "shared";
+/** Microsandbox Cloud's compute tiers (`CloudComputeType`). `"standard"` is accepted as an alias for `"performance"`. */
+export type MicrosandboxComputeType = "performance" | "standard" | "shared";
 
-const computeTypes: ReadonlySet<string> = new Set<MicrosandboxComputeType>(["standard", "shared"]);
+const computeTypes: ReadonlySet<string> = new Set<MicrosandboxComputeType>([
+  "performance",
+  "standard",
+  "shared",
+]);
 
 export const isComputeType = (value: JsonValue | undefined): value is MicrosandboxComputeType =>
   isString(value) && computeTypes.has(value);
+
+/** Whether two compute tiers refer to the same class (`"standard"` and `"performance"` are the same dedicated tier). */
+export const sameComputeType = (
+  actual: MicrosandboxComputeType | undefined,
+  expected: MicrosandboxComputeType,
+): boolean =>
+  actual === expected ||
+  (actual === "performance" && expected === "standard") ||
+  (actual === "standard" && expected === "performance");
 
 /** `SandboxStatus`. */
 export type SandboxStatus =
