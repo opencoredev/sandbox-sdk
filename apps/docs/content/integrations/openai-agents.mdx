@@ -9,7 +9,7 @@ The Agents SDK also ships its own `SandboxAgent` in `@openai/agents/sandbox`, an
 
 For the tools themselves and how to limit them, see [Give your agent a sandbox](/guides/give-your-agent-a-sandbox).
 
-[OpenAI Agents SDK sandbox in TypeScript](https://sandbox-sdk.app/blog/openai-agents-sdk-sandbox-typescript) puts `SandboxAgent` and `sandboxTools` side by side, and shows how to test the `run` tool from `sandboxTools` against `memory()` with no OpenAI key or sandbox account.
+[OpenAI Agents SDK sandbox in TypeScript](https://sandbox-sdk.app/blog/openai-agents-sdk-sandbox-typescript) puts `SandboxAgent` and `sandboxTools` side by side, and shows how to test the `run` tool from `sandboxTools` against `memory()` with no OpenAI key or sandbox account. Use the [agent sandbox starter generator](https://sandbox-sdk.app/blog/sandbox-tool-starters) to copy a runnable OpenAI Agents SDK starter for E2B, Daytona, Vercel Sandbox, Modal, Upstash Box, Docker, or `memory()`.
 
 ## Install
 
@@ -100,3 +100,17 @@ With a key, `await using` closes the handle and leaves the sandbox running. `box
 ## What the Agents SDK gets
 
 Each tool is a `strict` function tool with a Zod schema, so the model's arguments are validated before the tool runs. A tool returns its compact text result: a verdict line and capped output. Aborting the run aborts the command inside the sandbox too.
+
+## FAQ
+
+### How do I add a sandbox tool to the OpenAI Agents SDK in TypeScript?
+
+Install `@opencoredev/sandbox-sdk`, `@openai/agents`, and `zod`, create a sandbox with `createSandbox(provider)`, and pass `sandboxTools(box)` from `@opencoredev/sandbox-sdk/openai` as the `tools` array on `new Agent`. The agent gets strict Zod-validated function tools for shell commands, files, and background processes across E2B, Daytona, Vercel Sandbox, and local Docker.
+
+### When should I use `sandboxTools` instead of OpenAI's `SandboxAgent`?
+
+Use OpenAI's `SandboxAgent` when you want OpenAI's dedicated sandbox client interface and workspace model. Use `sandboxTools(box)` on a regular `Agent` when you want the same agent definition to move across 21 cloud providers, local Docker, and `memory()` by swapping one provider factory.
+
+### How do I test OpenAI Agents SDK sandbox tools without an API key?
+
+Pass `memory()` from `@opencoredev/sandbox-sdk/memory` to `createSandbox` and invoke the `run` tool directly with `new RunContext()` from `@openai/agents`. Nothing touches the network, and you need neither an OpenAI key nor a cloud sandbox account.

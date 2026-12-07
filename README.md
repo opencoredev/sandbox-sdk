@@ -149,6 +149,7 @@ See the [CLI reference](https://sandbox-sdk.app/docs/reference/cli) for all flag
 
 ## Guides
 
+- [Agent sandbox starter generator](https://sandbox-sdk.app/blog/sandbox-tool-starters): pick Vercel AI SDK, OpenAI Agents SDK, or Mastra and a provider to copy a complete runnable `sandboxTools` starter.
 - [How to add agent sandboxes to your app in TypeScript](https://sandbox-sdk.app/blog/add-agent-sandboxes-to-your-app): a sandbox per user or chat, tools for the model, previews, and switching providers.
 - [Docker sandbox for AI agents in TypeScript](https://sandbox-sdk.app/blog/docker-sandbox-for-ai-agents): run an agent's commands in a container, lock it down, then move to a cloud provider.
 - [E2B Embed: self-host E2B or use plain Docker](https://sandbox-sdk.app/blog/e2b-self-hosted): run E2B on your own machine, or the same sandbox code in Docker.

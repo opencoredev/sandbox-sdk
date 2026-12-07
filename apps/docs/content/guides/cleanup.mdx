@@ -7,7 +7,7 @@ To clean up a sandbox automatically when your code throws, create it with `await
 
 `await using` can't help when the process itself dies, or for a keyed sandbox, which is meant to outlive the request that made it. If your app forgets one, it keeps running, and cloud sandboxes cost money while they run. This guide sets up two layers of protection for those cases: limits the provider enforces on its own, and a reaper you run on a schedule.
 
-For what `close`, `destroy`, and `await using` do, see [Lifecycle and cleanup](/concepts/lifecycle-and-cleanup).
+For what `close`, `destroy`, and `await using` do, see [Lifecycle and cleanup](/concepts/lifecycle-and-cleanup). For a route where a stream outlives the function body, see the [AI SDK streaming cleanup pattern](/integrations/ai-sdk#stream-to-a-chat-ui).
 
 ## 1. Label every sandbox
 

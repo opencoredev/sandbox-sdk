@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 
 import { BLOG_DESCRIPTION, BLOG_TITLE, SITE_URL, formatDate, getPosts } from "@/lib/blog";
+import { STARTER_TOOL_META } from "@/lib/sandbox-tool-starters";
 import { socialImage } from "@/lib/shared";
 
 import landing from "../(home)/landing.module.css";
@@ -64,6 +65,18 @@ export default function BlogIndex() {
           <p className={landing.lede}>{BLOG_DESCRIPTION}</p>
         </header>
         <ul className={styles.list}>
+          <li className={styles.item}>
+            <Link href={`/blog/${STARTER_TOOL_META.slug}`}>
+              <h2>{STARTER_TOOL_META.title}</h2>
+              <time className={styles.meta} dateTime={STARTER_TOOL_META.published}>
+                December 7, 2026
+              </time>
+              <p>{STARTER_TOOL_META.description}</p>
+              <span className={styles.arrow}>
+                <Arrow />
+              </span>
+            </Link>
+          </li>
           {posts.map((post) => (
             <li key={post.slug} className={styles.item}>
               <Link href={`/blog/${post.slug}`}>
