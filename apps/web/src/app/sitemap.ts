@@ -1,6 +1,7 @@
 import type { MetadataRoute } from "next";
 
 import { SITE_URL, getPosts, latestUpdate } from "@/lib/blog";
+import { STARTER_TOOL_META } from "@/lib/sandbox-tool-starters";
 
 export const dynamic = "force-static";
 
@@ -14,11 +15,19 @@ const HOME_UPDATED = "2026-11-16";
 // robots.ts lists both. Each lastModified is the page's real last change, not the build time.
 export default function sitemap(): MetadataRoute.Sitemap {
   const posts = getPosts();
-  const blogUpdated = latestUpdate(posts);
+  const latestPost = latestUpdate(posts);
+
+  const blogUpdated =
+    latestPost && latestPost > STARTER_TOOL_META.updated ? latestPost : STARTER_TOOL_META.updated;
 
   return [
     { url: SITE_URL, lastModified: HOME_UPDATED, changeFrequency: "weekly", priority: 1 },
-    ...(blogUpdated ? [{ url: `${SITE_URL}/blog`, lastModified: blogUpdated, priority: 0.7 }] : []),
+    { url: `${SITE_URL}/blog`, lastModified: blogUpdated, priority: 0.7 },
+    {
+      url: `${SITE_URL}/blog/${STARTER_TOOL_META.slug}`,
+      lastModified: STARTER_TOOL_META.updated,
+      priority: 0.7,
+    },
     ...posts.map((post) => ({
       url: `${SITE_URL}/blog/${post.slug}`,
       lastModified: post.updated,
