@@ -3,6 +3,7 @@
  * checked against live answers on 2026-12-04. Every parser takes parsed JSON and returns only the
  * fields the adapter uses.
  */
+import { createHmac, timingSafeEqual } from "node:crypto";
 import type { SandboxInfo } from "../../provider.js";
 import { isJsonObject, type JsonValue } from "../../shared/json.js";
 import { isNumber, isString } from "../../shared/narrow.js";
@@ -122,7 +123,33 @@ export interface Marker {
 
 export const markerPath = "/var/lib/sandbox-sdk/tesser.json";
 
-export function parseMarker(text: string): Marker | undefined {
+/**
+ * The bytes a marker's MAC covers. Code in a box can rewrite its marker (it runs as `ubuntu` with
+ * passwordless sudo), so a marker counts only when its MAC, made with a secret the guest never sees,
+ * matches: a guest can't claim another box's id, key or labels, or turn a box into a snapshot.
+ */
+const signed = (marker: Marker) =>
+  JSON.stringify([
+    marker.id,
+    marker.kind,
+    marker.key ?? null,
+    Object.entries(marker.labels).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+  ]);
+
+/** The marker MAC key for `secret`, bound to the API host and org so a marker can't move between orgs. */
+export const markerKeyOf = (secret: string, host: string, org: string): Buffer =>
+  createHmac("sha256", secret).update(`sandbox-sdk tesser marker\n${host}\n${org}`).digest();
+
+/** The marker file's text: the marker and its MAC under `secret`. */
+export function sealMarker(marker: Marker, secret: Uint8Array): string {
+  return JSON.stringify({ ...marker, mac: macOf(marker, secret) });
+}
+
+const macOf = (marker: Marker, secret: Uint8Array) =>
+  createHmac("sha256", secret).update(signed(marker)).digest("base64url");
+
+/** The marker in a marker file's text, or undefined when it is malformed or its MAC does not match. */
+export function parseMarker(text: string, secret: Uint8Array): Marker | undefined {
   let raw: JsonValue;
 
   try {
@@ -135,15 +162,24 @@ export function parseMarker(text: string): Marker | undefined {
   const kind = field(raw, "kind");
   const key = field(raw, "key");
   const rawLabels = field(raw, "labels");
+  const mac = field(raw, "mac");
 
-  if (!isString(id) || (kind !== "sandbox" && kind !== "snapshot")) return undefined;
+  if (!isString(id) || (kind !== "sandbox" && kind !== "snapshot") || !isString(mac))
+    return undefined;
   const labels: Record<string, string> = {};
 
   if (isJsonObject(rawLabels))
-    for (const [k, v] of Object.entries(rawLabels)) if (isString(v)) labels[k] = v;
+    for (const [k, v] of Object.entries(rawLabels)) {
+      if (!isString(v)) return undefined;
+      labels[k] = v;
+    }
+  else if (rawLabels !== undefined) return undefined;
   const marker: Marker = { id, kind, labels };
 
   if (isString(key)) marker.key = key;
+  else if (key !== undefined) return undefined;
+  const want = Buffer.from(macOf(marker, secret));
+  const got = Buffer.from(mac);
 
-  return marker;
+  return got.length === want.length && timingSafeEqual(got, want) ? marker : undefined;
 }

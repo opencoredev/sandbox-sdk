@@ -10,8 +10,9 @@
  * answers once the box is awake and has installed that key, so the first SSH connection succeeds.
  *
  * tesser keeps no name, label or metadata on a box, so the adapter's marker file inside each box is
- * the only record of what the SDK made: a sandbox (with its key and labels) or a snapshot. A sleeping
- * box's marker can be read only by waking it.
+ * the only record of what the SDK made: a sandbox (with its key and labels) or a snapshot. The guest
+ * can rewrite that file, so each marker carries a MAC under a secret the guest never sees, and one
+ * that does not verify counts as no marker. A sleeping box's marker can be read only by waking it.
  */
 import { createHash, randomUUID } from "node:crypto";
 import { SandboxError } from "../../errors.js";
@@ -31,6 +32,7 @@ import { isJsonObject } from "../../shared/json.js";
 import { isString } from "../../shared/narrow.js";
 import { quote } from "../../shared/shell.js";
 import {
+  markerKeyOf,
   markerPath,
   parseBoxAnswer,
   parseBoxList,
@@ -38,13 +40,22 @@ import {
   parseMarker,
   parseMembership,
   parsePublicLink,
+  sealMarker,
   stateOf,
   type Box,
   type Marker,
 } from "./api.js";
 import { fail, mapError, provider as name } from "./errors.js";
 import { envFile, execFrame, killCommand, launcher, setupCommand, writeCommand } from "./exec.js";
-import { collect, connect, keyFile, type Connection, type KeyFile, type Remote } from "./ssh.js";
+import {
+  collect,
+  connect,
+  keyFile,
+  persistSeconds,
+  type Connection,
+  type KeyFile,
+  type Remote,
+} from "./ssh.js";
 
 export type TesserCapability = "pause" | "snapshot" | "snapshot-delete" | "size";
 
@@ -61,6 +72,12 @@ export interface TesserOptions {
    * (tesser keeps an account's newest 32 keys).
    */
   privateKey?: string;
+  /**
+   * Signs the marker each box keeps its key and labels in, so code in one sandbox can't claim another
+   * sandbox's key or labels. Default: the token. A box signed under another secret is not this SDK's:
+   * `find`, `list` and `connect` skip it, so set a stable secret before you rotate tokens.
+   */
+  markerSecret?: string;
   /** Deadline for each API request, retries included. Default: 60 seconds. */
   requestTimeoutMs?: number;
   /** For tests. */
@@ -154,6 +171,44 @@ function within<T>(work: Promise<T>, signal: AbortSignal | undefined, sandboxId?
  */
 const registrations = new Map<string, Promise<void>>();
 
+/**
+ * What every provider instance in this process shares for one org: keyed lookups take turns, and a
+ * box any instance holds a connection to is never put back to sleep by another instance's lookup.
+ */
+interface OrgState {
+  lookups: Promise<void>;
+  held: Map<string, number>;
+}
+
+const orgs = new Map<string, OrgState>();
+
+function orgState(host: string, org: string): OrgState {
+  const id = `${host}\n${org}`;
+  let state = orgs.get(id);
+
+  if (!state) {
+    state = { lookups: Promise.resolve(), held: new Map() };
+    orgs.set(id, state);
+  }
+
+  return state;
+}
+
+/** A box's connection, opened once and shared; `stop` cancels the open while it runs. */
+interface Entry {
+  conn: Promise<Connection>;
+  stop?: AbortController;
+}
+
+/** A connection idle this long is checked before it is used again. */
+const checkAfterMs = 2_000;
+
+/**
+ * A connection idle this long is reopened through a wake instead: its master is about to exit by
+ * itself, and the box may have fallen asleep under it.
+ */
+const reopenAfterMs = (persistSeconds - 20) * 1000;
+
 export function createTesserProvider(options: TesserOptions = {}): TesserProvider {
   const rawToken = () => options.token ?? process.env.TESSER_TOKEN;
 
@@ -196,6 +251,10 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
     authHint: "Set TESSER_TOKEN to an org API token from `tesser member token create`.",
     mapError,
   });
+
+  const shared = () => orgState(host, orgId());
+
+  const markerKey = () => markerKeyOf(options.markerSecret ?? token(), host, orgId());
 
   const api = createNativeApi<"api">({ http, placeholder: "boxId" });
   const natives = new Map<string, TesserNative>();
@@ -299,8 +358,12 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
       }
   }
 
-  /** Puts a box this adapter woke back to sleep, best effort, on a fresh short deadline. */
-  async function putBack(id: string) {
+  /**
+   * Puts a box this adapter woke back to sleep, best effort, on a fresh short deadline, unless a
+   * connection other than the caller's `own` ones holds it in this process.
+   */
+  async function putBack(id: string, own = 0) {
+    if ((shared().held.get(id) ?? 0) > own) return;
     await http
       .cleanup({ method: "POST", ...boxPath(id, "/sleep"), readOnly: true })
       .catch(() => undefined);
@@ -308,8 +371,31 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
 
   // One SSH connection per box, opened on first use. `ready` holds boxes just answered awake with the key
   // installed (a create or a wake), so their first connection needs no touch.
-  const connections = new Map<string, Promise<Connection>>();
+  const connections = new Map<string, Entry>();
   const ready = new Map<string, Box>();
+
+  function hold(id: string, entry: Entry) {
+    if (!connections.has(id)) {
+      const held = shared().held;
+
+      held.set(id, (held.get(id) ?? 0) + 1);
+    }
+
+    connections.set(id, entry);
+  }
+
+  /** Drops `id`'s connection entry, only when it is still `entry` if one is given. */
+  function release(id: string, entry?: Entry) {
+    const current = connections.get(id);
+
+    if (!current || (entry && current !== entry)) return;
+    connections.delete(id);
+    const held = shared().held;
+    const left = (held.get(id) ?? 1) - 1;
+
+    if (left > 0) held.set(id, left);
+    else held.delete(id);
+  }
 
   /** Boxes this instance made, or whose marker proved them an SDK sandbox: commands may run in them. */
   const trusted = new Set<string>();
@@ -377,7 +463,7 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
         retryable: true,
       });
 
-    return parseMarker(Buffer.from(result.stdout).toString("utf8"));
+    return parseMarker(Buffer.from(result.stdout).toString("utf8"), markerKey());
   }
 
   const notSandbox = (id: string, marker: Marker | undefined) =>
@@ -392,9 +478,12 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
   /**
    * Opens a box's connection, waking it when it sleeps. A box this instance has not made or proved
    * runs nothing until its marker shows it is an SDK sandbox; one that is not (a snapshot, a fork,
-   * someone else's box) is put back to sleep if this woke it, and refused.
+   * someone else's box) is put back to sleep if this woke it, and refused. `signal` is the entry's:
+   * `forget` fires it, and nothing after it fires starts a wake or keeps a connection. A wake already
+   * sent runs to its answer even so: tesser wakes the box either way, and a pause waiting on this
+   * open then puts it to sleep after it is up, not while it is still waking.
    */
-  async function open(id: string): Promise<Connection> {
+  async function open(id: string, signal: AbortSignal): Promise<Connection> {
     let woke = false;
 
     for (let attempt = 0; ; attempt++) {
@@ -402,17 +491,20 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
       ready.delete(id);
 
       if (!box) {
-        if (!trusted.has(id) && attempt === 0) woke = (await readBox(id)).power === "asleep";
+        if (!trusted.has(id) && attempt === 0)
+          woke = (await readBox(id, signal)).power === "asleep";
+
+        if (signal.aborted) throw fail("the call was cancelled", "aborted", { sandboxId: id });
         box = await wake(id);
       }
 
       let conn: Connection;
 
       try {
-        conn = await dial(box, await key());
+        conn = await dialWithin(box, await key(signal), signal);
       } catch (error) {
-        if (attempt >= 2 || (error instanceof SandboxError && !error.retryable)) {
-          if (woke) await putBack(id);
+        if (signal.aborted || attempt >= 2 || (error instanceof SandboxError && !error.retryable)) {
+          if (woke) await putBack(id, 1);
           throw error;
         }
 
@@ -426,11 +518,11 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
       let marker: Marker | undefined;
 
       try {
-        marker = await markerOf(conn);
+        marker = await markerOf(conn, signal);
       } catch (error) {
         conn.close();
 
-        if (woke) await putBack(id);
+        if (woke) await putBack(id, 1);
         throw error;
       }
 
@@ -442,9 +534,22 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
 
       conn.close();
 
-      if (woke) await putBack(id);
+      if (woke) await putBack(id, 1);
       throw notSandbox(id, marker);
     }
+  }
+
+  /** Whether a cached connection can carry the next call without a wake. A stale one is closed. */
+  async function usable(conn: Connection): Promise<boolean> {
+    if (conn.closed) return false;
+    const idle = conn.idleMs();
+
+    if (idle < checkAfterMs) return true;
+
+    if (idle < reopenAfterMs && (await conn.alive())) return true;
+    conn.close();
+
+    return false;
   }
 
   /** The box's shared connection. `signal` stops this caller's wait, not an open other callers share. */
@@ -455,33 +560,52 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
       let live: Connection | undefined;
 
       try {
-        live = await within(existing, signal, id);
+        live = await within(existing.conn, signal, id);
       } catch (error) {
         // A failed open is opened again below; only this caller's own cancellation ends here.
         if (signal?.aborted) throw error;
       }
 
-      if (live && !live.closed) return live;
+      if (live && (await usable(live))) return live;
 
-      if (connections.get(id) === existing) connections.delete(id);
+      release(id, existing);
     }
 
     if (signal?.aborted) throw fail("the call was cancelled", "aborted", { sandboxId: id });
-    const opening = open(id);
-    connections.set(id, opening);
-    opening.catch(() => {
-      if (connections.get(id) === opening) connections.delete(id);
-    });
+    const raced = connections.get(id);
 
-    return within(opening, signal, id);
+    // Another caller opened one while this one checked the old connection.
+    if (raced) return connection(id, signal);
+    const stop = new AbortController();
+    const entry: Entry = { conn: open(id, stop.signal), stop };
+
+    hold(id, entry);
+    entry.conn.then(
+      () => {
+        entry.stop = undefined;
+      },
+      () => release(id, entry),
+    );
+
+    return within(entry.conn, signal, id);
   }
 
-  function forget(id: string) {
+  /**
+   * Drops the box's connection: cancels an open still running and closes the connection. Resolves
+   * once that open has settled, so nothing it started can wake the box after this returns.
+   */
+  async function forget(id: string): Promise<void> {
     ready.delete(id);
     natives.delete(id);
     const existing = connections.get(id);
-    connections.delete(id);
-    void existing?.then((c) => c.close()).catch(() => undefined);
+
+    if (!existing) return;
+    release(id, existing);
+    existing.stop?.abort();
+    await existing.conn.then(
+      (c) => c.close(),
+      () => undefined,
+    );
   }
 
   /** Runs an adapter step; a non-zero exit is a failure. */
@@ -498,11 +622,11 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
     shell(
       id,
       `t=${quote(`${markerPath}.tmp`)}; cat > "$t" && mv -f "$t" ${quote(markerPath)}`,
-      Buffer.from(JSON.stringify(marker)),
+      Buffer.from(sealMarker(marker, markerKey())),
     );
 
   async function remove(id: string) {
-    forget(id);
+    void forget(id);
     trusted.delete(id);
     sleepers.delete(id);
 
@@ -607,7 +731,7 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
     const existing = connections.get(box.id);
 
     if (existing) {
-      const marker = await markerOf(await within(existing, signal, box.id), signal);
+      const marker = await markerOf(await within(existing.conn, signal, box.id), signal);
 
       return isSandboxMarker(marker, box.id) ? infoOf(box, marker) : undefined;
     }
@@ -622,7 +746,7 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
       trusted.add(box.id);
 
       if (!connections.has(box.id)) {
-        connections.set(box.id, Promise.resolve(conn));
+        hold(box.id, { conn: Promise.resolve(conn) });
         keep = true;
       }
 
@@ -764,11 +888,19 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
       }
 
       // ssh exits 255 for its own failures too: a command's 255 holds only while the connection does.
-      if (outcome === null || (outcome === 255 && !(await conn.alive())))
-        throw fail("the SSH connection closed before the command finished", "unavailable", {
-          sandboxId: id,
-          retryable: true,
-        });
+      // The command had started by then and may have had effects, so it is never safe to repeat; its
+      // group is killed on a fresh connection so it does not keep running unseen.
+      if (outcome === null || (outcome === 255 && !(await conn.alive()))) {
+        const stopped = await kill(id, tag, remote, input.activityPath);
+
+        throw fail(
+          stopped
+            ? "the SSH connection closed while the command ran; it may have run in part, and it is stopped now"
+            : "the SSH connection closed while the command ran; it may still be running in the sandbox",
+          "outcome_unknown",
+          { sandboxId: id },
+        );
+      }
 
       return { exitCode: outcome, timedOut: false };
     } finally {
@@ -877,10 +1009,6 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
     writeSupportsMode: true,
   };
 
-  // Serializes sleeping-box probing across concurrent find() calls so two lookups never wake the
-  // same boxes and put each other's chosen sandbox back to sleep.
-  let findLock: Promise<void> = Promise.resolve();
-
   const provider: TesserProvider = {
     name,
     keyMode: "best-effort",
@@ -943,7 +1071,7 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
               secretNames:
                 input.secretNames === undefined ? null : JSON.stringify(input.secretNames),
               markerPath,
-              marker: JSON.stringify(marker),
+              marker: sealMarker(marker, markerKey()),
             }),
           ),
         );
@@ -971,10 +1099,13 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
       const signal = findOptions?.signal;
 
       if (signal?.aborted) throw fail("the lookup was cancelled", "aborted");
-      const previous = findLock;
+      // Lookups in this process take turns per org, whichever provider instance makes them, so two
+      // never wake the same boxes and put each other's chosen sandbox back to sleep.
+      const state = shared();
+      const previous = state.lookups;
       let releaseLock!: () => void;
 
-      findLock = new Promise<void>((resolve) => {
+      state.lookups = new Promise<void>((resolve) => {
         releaseLock = resolve;
       });
 
@@ -1034,7 +1165,7 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
               if (read === chosen) return;
               read.conn.close();
 
-              if (read.woke && !connections.has(read.awake.id)) await putBack(read.awake.id);
+              if (read.woke) await putBack(read.awake.id);
             }),
           );
 
@@ -1046,7 +1177,7 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
           hints.set(key, id);
 
           if (connections.has(id)) chosen.conn.close();
-          else connections.set(id, Promise.resolve(chosen.conn));
+          else hold(id, { conn: Promise.resolve(chosen.conn) });
 
           return infoOf(chosen.awake, chosen.marker);
         }
@@ -1075,7 +1206,7 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
       const marker = await markerOf(await connection(id));
 
       if (!isSandboxMarker(marker, id)) {
-        forget(id);
+        await forget(id);
         throw notSandbox(id, marker);
       }
 
@@ -1083,16 +1214,19 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
     },
 
     async list(labels: Labels) {
-      // Sleeping boxes are left out: proving one is this SDK's would wake it.
-      return (await scan()).found.filter((info) =>
-        Object.entries(labels).every(([k, v]) => info.labels[k] === v),
-      );
+      // Sleeping boxes are left out: proving one is this SDK's would wake it. An awake box that could
+      // not be read fails the list rather than drop out of it, so reaping never skips it unseen.
+      const { found, error } = await scan();
+
+      if (error !== undefined) throw error;
+
+      return found.filter((info) => Object.entries(labels).every(([k, v]) => info.labels[k] === v));
     },
 
     destroy: (id) => remove(id),
 
     async close(id) {
-      forget(id);
+      await forget(id);
     },
 
     exec,
@@ -1116,7 +1250,8 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
     },
 
     async pause(id) {
-      forget(id);
+      // Waits for an open still running (a timed-out command's, say) so it can't wake the box after.
+      await forget(id);
       await http.request({ method: "POST", ...boxPath(id, "/sleep"), readOnly: true });
     },
 
@@ -1143,7 +1278,7 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
       try {
         ready.set(copy.id, await wake(copy.id));
         await writeMarker(copy.id, { id: copy.id, kind: "snapshot", labels: {} });
-        forget(copy.id);
+        await forget(copy.id);
         trusted.delete(copy.id);
         await http.request({ method: "POST", ...boxPath(copy.id, "/sleep"), readOnly: true });
       } catch (error) {
@@ -1183,7 +1318,7 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
         }
       }
 
-      forget(snapshotId);
+      void forget(snapshotId);
 
       try {
         await http.request({ method: "POST", ...boxPath(snapshotId, "/rm") });

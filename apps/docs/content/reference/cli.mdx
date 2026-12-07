@@ -15,14 +15,14 @@ Or install it in your project and run `npx sandbox-sdk` / `bunx sandbox-sdk`.
 
 ## Commands
 
-| Command                                         | Purpose                                                                                      |
-| ----------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| `sandbox-sdk doctor`                            | Check Node/Bun version, host `tar`, Docker reachability, credentials, and optional peer SDKs |
-| `sandbox-sdk providers`                         | List all built-in providers, peer packages, credential env vars, and readiness               |
-| `sandbox-sdk run [options] [--] <cmd...>`       | Create a sandbox, run a command, stream output, and clean up                                 |
-| `sandbox-sdk exec [options] <id> [--] <cmd...>` | Connect to an existing sandbox by ID, run a command, and detach without destroying it        |
-| `sandbox-sdk list [options]`                    | List sandboxes created by Sandbox SDK on a provider                                          |
-| `sandbox-sdk mcp [options]`                     | Serve sandbox tools over MCP stdio (stdout stays protocol-only)                              |
+| Command                                         | Purpose                                                                                                                   |
+| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `sandbox-sdk doctor`                            | Check Node/Bun version, host `tar`, Docker reachability, the OpenSSH client (tesser), credentials, and optional peer SDKs |
+| `sandbox-sdk providers`                         | List all built-in providers, peer packages, credential env vars, and readiness                                            |
+| `sandbox-sdk run [options] [--] <cmd...>`       | Create a sandbox, run a command, stream output, and clean up                                                              |
+| `sandbox-sdk exec [options] <id> [--] <cmd...>` | Connect to an existing sandbox by ID, run a command, and detach without destroying it                                     |
+| `sandbox-sdk list [options]`                    | List sandboxes created by Sandbox SDK on a provider                                                                       |
+| `sandbox-sdk mcp [options]`                     | Serve sandbox tools over MCP stdio (stdout stays protocol-only)                                                           |
 
 ## Check your setup
 

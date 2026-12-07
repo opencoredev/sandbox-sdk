@@ -18,6 +18,7 @@ import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { connectSandbox, createSandbox } from "../src/index.js";
 import type { JsonValue } from "../src/shared/json.js";
 import { tesser } from "../src/providers/tesser/index.js";
+import { markerKeyOf, parseMarker, sealMarker } from "../src/providers/tesser/api.js";
 import {
   execDir,
   execFrame,
@@ -72,7 +73,9 @@ function guest(command: string, stdin?: Uint8Array) {
 
 // A fake `ssh` on PATH that runs the remote command locally, so the adapter's real launcher, killer and
 // writer run as they would in a box. A box's marker is `$FAKE/<ip>.marker`; every call's arguments are
-// logged to `$FAKE/log`; `$FAKE/kill-fails` makes the killer fail.
+// logged to `$FAKE/log`; `$FAKE/kill-fails` makes the killer fail. `$FAKE/<ip>.dead` is a master that
+// died with its box unreachable at that address: `-O check` and every new session fail until a touch
+// wakes the box.
 const fake = mkdtempSync(join(tmpdir(), "tesser-fake-"));
 const savedPath = process.env.PATH;
 
@@ -80,7 +83,8 @@ const fakeSsh = `#!/bin/sh
 printf '%s\\n' "$*" >> "${fake}/log"
 ip=
 for a; do case $a in ubuntu@*) ip=\${a#ubuntu@} ;; esac; last=$a; done
-for a; do [ "$a" = -O ] && exit 0; done
+for a; do [ "$a" = -O ] && { [ -e "${fake}/$ip.dead" ] && exit 255; exit 0; }; done
+[ -e "${fake}/$ip.dead" ] && exit 255
 [ "$last" = true ] && exit 0
 case $last in
   *tesser.json*)
@@ -125,13 +129,17 @@ const boxJson = (box: FakeBox) => ({
 });
 
 /** A fake tesser API over `boxes`; touch can be slowed with `touchDelayMs`. */
-function fakeApi(boxes: FakeBox[], options: { touchDelayMs?: number; token?: string } = {}) {
+function fakeApi(
+  boxes: FakeBox[],
+  options: { touchDelayMs?: number; token?: string; markerSecret?: string } = {},
+) {
   const requests: { method: string; path: string }[] = [];
   const ok = (body: JsonValue) => new Response(JSON.stringify(body), { status: 200 });
 
   const provider = tesser({
     token: options.token ?? token,
     orgId: org,
+    markerSecret: options.markerSecret,
     fetch: async (url, init) => {
       const method = init.method ?? "GET";
       const path = new URL(url).pathname.replace(`/v1/${org}`, "");
@@ -154,6 +162,7 @@ function fakeApi(boxes: FakeBox[], options: { touchDelayMs?: number; token?: str
       if (path.endsWith("/touch")) {
         if (options.touchDelayMs) await new Promise((r) => setTimeout(r, options.touchDelayMs));
         box.power = "awake";
+        rmSync(join(fake, `${box.ip}.dead`), { force: true });
       } else if (path.endsWith("/sleep")) box.power = "asleep";
       else if (path.endsWith("/rm")) {
         boxes.splice(boxes.indexOf(box), 1);
@@ -176,8 +185,18 @@ interface MarkerFields {
   labels: Record<string, string>;
 }
 
-const marker = (ip: string, value: MarkerFields) =>
-  writeFileSync(join(fake, `${ip}.marker`), JSON.stringify(value));
+const markerKey = (secret = token) => markerKeyOf(secret, "https://api.tesser.sh", org);
+
+/** Writes a box's marker as the adapter would, signed with `secret` (the token by default). */
+const marker = (
+  ip: string,
+  value: Omit<MarkerFields, "labels"> & { id: string; labels?: Record<string, string> },
+  secret?: string,
+) =>
+  writeFileSync(
+    join(fake, `${ip}.marker`),
+    sealMarker({ ...value, labels: value.labels ?? {} }, markerKey(secret)),
+  );
 
 const fakeLog = () =>
   existsSync(join(fake, "log")) ? readFileSync(join(fake, "log"), "utf8") : "";
@@ -807,6 +826,167 @@ describe("tesser adapter over a fake ssh", () => {
     await run.done;
     expect(existsSync(activityPath)).toBe(false);
     expect(existsSync(`${execDir}/${tag}`)).toBe(false);
+  });
+
+  test("a marker the guest rewrote to claim another key or labels is no marker", async () => {
+    const victim = makeBox("asleep", { kind: "sandbox", key: "victim", labels: {} }, 1);
+    const attacker = makeBox("awake", undefined, 2);
+    const resigned = makeBox("awake", undefined, 3);
+
+    // What one command in the attacker's sandbox can write: the victim's key, any MAC it likes.
+    writeFileSync(
+      join(fake, `${attacker.ip}.marker`),
+      JSON.stringify({
+        id: attacker.id,
+        kind: "sandbox",
+        key: "victim",
+        labels: { team: "a" },
+        mac: "AAAA",
+      }),
+    );
+    // A marker signed under another secret (another org's token, say) proves nothing either.
+    marker(resigned.ip, { id: resigned.id, kind: "sandbox", key: "victim" }, "another-secret");
+    const { provider } = fakeApi([victim, attacker, resigned]);
+
+    expect(await provider.list({})).toEqual([]);
+    expect(await provider.find("victim")).toMatchObject({ id: victim.id, key: "victim" });
+    await expect(provider.connect(attacker.id)).rejects.toMatchObject({ code: "not_found" });
+    await provider.close?.(victim.id);
+  });
+
+  test("a marker verifies only with its own MAC: changing the id, kind, key or a label breaks it", () => {
+    const key = markerKey();
+    const text = sealMarker({ id: "box_1", kind: "sandbox", key: "k", labels: { a: "b" } }, key);
+
+    expect(parseMarker(text, key)).toEqual({
+      id: "box_1",
+      kind: "sandbox",
+      key: "k",
+      labels: { a: "b" },
+    });
+
+    for (const [from, to] of [
+      ['"id":"box_1"', '"id":"box_2"'],
+      ['"kind":"sandbox"', '"kind":"snapshot"'],
+      ['"key":"k"', '"key":"other"'],
+      ['"labels":{"a":"b"}', '"labels":{"a":"c"}'],
+      ['"labels":{"a":"b"}', '"labels":{"a":"b","b":"c"}'],
+    ] as const) {
+      expect(text).toContain(from);
+      expect(parseMarker(text.replace(from, to), key)).toBeUndefined();
+    }
+
+    expect(parseMarker(text, markerKey("another-secret"))).toBeUndefined();
+  });
+
+  test("markerSecret signs markers in place of the token, so a new token finds the same sandbox", async () => {
+    const box = makeBox("asleep", undefined);
+
+    marker(box.ip, { id: box.id, kind: "sandbox", key: "stable" }, "app-secret");
+
+    const rotated = fakeApi([box], {
+      token: `tsr_api_${"1".repeat(64)}`,
+      markerSecret: "app-secret",
+    });
+
+    expect(await rotated.provider.find("stable")).toMatchObject({ id: box.id });
+    await rotated.provider.close?.(box.id);
+  });
+
+  test("a connection whose master died while the box slept is reopened through a wake", async () => {
+    const box = makeBox("awake", { kind: "sandbox", labels: {} });
+    const { provider, requests } = fakeApi([box]);
+
+    const run = (command: string) =>
+      provider.exec(box.id, { command, cwd: "/", env: {}, timeoutMs: 10_000, onChunk: noop });
+
+    expect(await run("true")).toEqual({ exitCode: 0, timedOut: false });
+    const touches = requests.filter((r) => r.path.endsWith("/touch")).length;
+
+    // The master exits (ControlPersist, or the box sleeping under it) and the org puts the box to sleep.
+    writeFileSync(join(fake, `${box.ip}.dead`), "");
+    box.power = "asleep";
+    await new Promise((resolve) => setTimeout(resolve, 2_100));
+
+    expect(await run("true")).toEqual({ exitCode: 0, timedOut: false });
+    expect(requests.filter((r) => r.path.endsWith("/touch")).length).toBe(touches + 1);
+    expect(box.power).toBe("awake");
+    await provider.close?.(box.id);
+  });
+
+  test("an SSH drop while a command runs is outcome_unknown, never retryable, and its group is killed", async () => {
+    const box = makeBox("awake", { kind: "sandbox", labels: {} });
+    const { provider } = fakeApi([box]);
+    const log = fakeLog().length;
+
+    // The command takes the connection down with it: ssh exits 255 and the master is gone.
+    await expect(
+      provider.exec(box.id, {
+        command: `touch ${join(fake, `${box.ip}.dead`)}; exit 255`,
+        cwd: "/",
+        env: {},
+        timeoutMs: 10_000,
+        onChunk: noop,
+      }),
+    ).rejects.toMatchObject({ code: "outcome_unknown", retryable: false });
+    expect(fakeLog().slice(log)).toContain("kill -KILL");
+    await provider.close?.(box.id);
+  });
+
+  test("a pause waits out an open a timed-out command left running, so the box stays asleep", async () => {
+    const box = makeBox("awake", { kind: "sandbox", labels: {} });
+    const { provider } = fakeApi([box], { touchDelayMs: 400 });
+
+    const run = (timeoutMs: number) =>
+      provider.exec(box.id, { command: "true", cwd: "/", env: {}, timeoutMs, onChunk: noop });
+
+    // A sandbox this instance has proved: reopening it wakes it with nothing to put back on failure.
+    expect(await run(10_000)).toEqual({ exitCode: 0, timedOut: false });
+    await provider.pause?.(box.id);
+    expect(box.power).toBe("asleep");
+
+    // The command times out while its open still waits on the wake.
+    expect(await run(50)).toEqual({ exitCode: null, timedOut: true });
+    await provider.pause?.(box.id);
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    expect(box.power).toBe("asleep");
+  });
+
+  test("lookups from two provider instances never put each other's chosen box back to sleep", async () => {
+    const boxA = makeBox("asleep", { kind: "sandbox", key: "inst-a", labels: {} }, 1);
+    const boxB = makeBox("asleep", { kind: "sandbox", key: "inst-b", labels: {} }, 2);
+    const boxes = [boxA, boxB];
+    const one = fakeApi(boxes, { touchDelayMs: 50 });
+    const two = fakeApi(boxes, { touchDelayMs: 50 });
+
+    const [foundA, foundB] = await Promise.all([
+      one.provider.find("inst-a"),
+      two.provider.find("inst-b"),
+    ]);
+
+    expect(foundA).toMatchObject({ id: boxA.id });
+    expect(foundB).toMatchObject({ id: boxB.id });
+    expect(boxA.power).toBe("awake");
+    expect(boxB.power).toBe("awake");
+    await one.provider.close?.(boxA.id);
+    await two.provider.close?.(boxB.id);
+  });
+
+  test("list fails when an awake box can't be read, rather than leave it out", async () => {
+    const box = makeBox("awake", { kind: "sandbox", labels: { reap: "me" } });
+    const { provider } = fakeApi([box]);
+    const failFlag = join(fake, `${box.ip}.marker-fail`);
+
+    writeFileSync(failFlag, "");
+
+    try {
+      await expect(provider.list({ reap: "me" })).rejects.toMatchObject({ code: "unavailable" });
+    } finally {
+      rmSync(failFlag, { force: true });
+    }
+
+    expect(await provider.list({ reap: "me" })).toMatchObject([{ id: box.id }]);
+    await provider.close?.(box.id);
   });
 });
 

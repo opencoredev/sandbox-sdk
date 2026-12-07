@@ -251,11 +251,16 @@ export interface RunOptions {
 /** Sessions at once on one connection, under sshd's default MaxSessions of 10. */
 const limits: Record<Lane, number> = { user: 8, control: 2 };
 
+/** How long the master connection outlives its last session, in seconds. */
+export const persistSeconds = 120;
+
 /** One multiplexed SSH connection to one box, shared by every command and file call on it. */
 export interface Connection {
   run(command: string, options?: RunOptions): Promise<Remote>;
-  /** Whether the master connection still answers. */
+  /** Whether the master connection still answers. A master that does not is closed. */
   alive(): Promise<boolean>;
+  /** Milliseconds since the last session ended, or 0 while one runs. */
+  idleMs(): number;
   close(): void;
   readonly closed: boolean;
 }
@@ -359,7 +364,7 @@ export async function connect(input: {
       "LogLevel=ERROR",
       "ControlMaster=auto",
       `ControlPath=${socket}`,
-      "ControlPersist=120",
+      `ControlPersist=${persistSeconds}`,
     ].flatMap((option) => ["-o", option]),
   ];
 
@@ -429,7 +434,10 @@ export async function connect(input: {
     }
   }
 
+  let lastUsed = Date.now();
+
   const release = (lane: Lane) => {
+    lastUsed = Date.now();
     lanes[lane].active--;
     lanes[lane].waiting.shift()?.();
   };
@@ -448,6 +456,9 @@ export async function connect(input: {
   return {
     get closed() {
       return closed;
+    },
+    idleMs() {
+      return lanes.user.active + lanes.control.active > 0 ? 0 : Date.now() - lastUsed;
     },
     async run(command, runOptions = {}) {
       const lane = runOptions.lane ?? "user";

@@ -76,7 +76,13 @@ box_asleep_waking`; the adapter asks again (a create with the same
   keeps its mode unless `mode` is given; the temporary file is removed on
   every failure.
 - `ssh` exits 255 for its own failures, so a 255 counts as the command's only
-  while the master connection still answers `-O check`.
+  while the master connection still answers `-O check`. A connection that drops
+  while a command runs is `outcome_unknown`, never retryable, since the command
+  may have had effects; the adapter kills its group on a fresh connection.
+- A connection idle 2 seconds is checked with `-O check` before its next call,
+  and one idle 100 seconds (the master exits at 120) is reopened through a
+  wake, so a box that fell asleep under an idle connection wakes for the next
+  command instead of failing it.
 - The create's `env` lives in `/var/lib/sandbox-sdk/env.json` (0600), read
   by every command, so a second client sees it too.
 
@@ -85,7 +91,15 @@ box_asleep_waking`; the adapter asks again (a create with the same
 The marker `/var/lib/sandbox-sdk/tesser.json` holds the box's own ID, the key
 and the labels, written last at create. tesser keeps no name, label or
 metadata on a box (checked 2026-12-06: create ignores such fields and no route
-sets them), so the marker is the only record. A fork copies the disk, so a
+sets them), so the marker is the only record. Code in the box runs as `ubuntu`
+with passwordless sudo and can rewrite it, so the marker carries an
+HMAC-SHA256 over the ID, kind, key and labels, under a key derived from
+`markerSecret` (default: the token), the API host and the org. The guest never
+sees that secret, and a marker whose MAC does not match counts as none: a
+sandbox can't claim another's key or labels, or pass itself off as a snapshot.
+A box signed under another secret is not this SDK's, so a token rotation
+without a fixed `markerSecret` leaves earlier sandboxes out of `find`, `list`
+and `connect`. A fork copies the disk, so a
 copy's marker names another box: such a box is never listed or found as a
 sandbox, and a restore accepts only a box whose marker is a snapshot naming
 itself. Only boxes the token's membership owns are read, since only they take
@@ -103,8 +117,15 @@ address). The adapter sets `readsMetadataOnlyWhenRunning`, and:
   wakes asleep boxes to read their markers: first the box this process last
   saw under the key and boxes `connect` just reported asleep (the core's
   stored-ID path), one at a time, then the rest four at a time, oldest first.
-  It returns the first match and puts every other box it woke back to sleep.
-  With many paused sandboxes, a `locator` keeps lookups to one wake.
+  It returns the first match and puts every other box it woke back to sleep,
+  except one another provider instance in the process holds a connection to.
+  Lookups take turns per org across every instance in the process; separate
+  processes do not coordinate. With many paused sandboxes, a `locator` keeps
+  lookups to one wake.
+- `list` fails when an awake box can't be read, rather than leave it out, so
+  reaping never skips a live sandbox unseen.
+- `pause` waits for a connection still opening (a timed-out command's, say)
+  before it sends `/sleep`, so nothing that open started wakes the box after.
 - `deleteSnapshot(id)` removes a snapshot this process made directly. For any
   other ID it wakes the box if it sleeps and reads its marker; only a marker
   that names the box itself as a snapshot lets it remove the box. Any other
