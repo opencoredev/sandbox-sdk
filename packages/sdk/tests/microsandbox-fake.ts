@@ -43,7 +43,7 @@ export interface FakeSandbox {
   name: string;
   root: string;
   status: Status;
-  compute: "standard" | "shared";
+  compute: string;
   labels: Record<string, string>;
   env: Record<string, string>;
   resources: JsonObject;
@@ -105,7 +105,7 @@ export interface Faults {
   /** Sandbox reads answer `spec: null` this many more times. */
   specNull?: number;
   /** Sandboxes report this compute type, whatever was asked. Kept. */
-  compute?: "standard" | "shared";
+  compute?: string;
   /** A start leaves the sandbox `failed`. Kept. */
   startFails?: boolean;
   /** Starts answer 500 and leave the sandbox stopped. Kept. */
@@ -165,7 +165,7 @@ export interface MicrosandboxFake {
 const strings = z.record(z.string(), z.string());
 
 const createBody = z.object({
-  compute: z.object({ type: z.enum(["standard", "shared"]) }).optional(),
+  compute: z.object({ type: z.enum(["performance", "shared", "standard"]) }).optional(),
   spec: z.looseObject({
     name: z.string(),
     source: z.enum(["oci", "disk_snapshot"]),
@@ -529,7 +529,8 @@ export async function microsandboxFake(): Promise<MicrosandboxFake> {
       name: spec.name,
       root,
       status: start ? (faults.createStatus ?? "running") : "created",
-      compute: faults.compute ?? body.compute?.type ?? "standard",
+      // Like the cloud since the 2026-12 rename: "standard" is accepted and answered as "performance".
+      compute: faults.compute ?? (body.compute?.type === "shared" ? "shared" : "performance"),
       labels: spec.labels,
       env: Object.fromEntries(spec.env.map(({ key, value }) => [key, value])),
       resources: spec.resources ?? { vcpus: 1, memory_mib: 512 },

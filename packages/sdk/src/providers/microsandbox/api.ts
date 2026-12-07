@@ -19,13 +19,24 @@ export const allocLabel = "sandbox-sdk-alloc";
 /** The snapshot label naming the sandbox it was captured from. */
 export const sourceLabel = "sandbox-sdk-source";
 
-/** Microsandbox Cloud's compute tiers (`CloudComputeType`). */
-export type MicrosandboxComputeType = "standard" | "shared";
+/**
+ * Microsandbox Cloud's compute tiers (`CloudComputeType`). `"standard"` is the old name of
+ * `"performance"` (renamed 2026-12): the API still accepts it and answers `"performance"`.
+ */
+export type MicrosandboxComputeType = "performance" | "shared" | "standard";
 
-const computeTypes: ReadonlySet<string> = new Set<MicrosandboxComputeType>(["standard", "shared"]);
-
-export const isComputeType = (value: JsonValue | undefined): value is MicrosandboxComputeType =>
-  isString(value) && computeTypes.has(value);
+/** The tier a compute type names, under its current name; undefined for a type this adapter does not know. */
+export function computeTier(type: string | undefined): "performance" | "shared" | undefined {
+  switch (type) {
+    case "performance":
+    case "standard":
+      return "performance";
+    case "shared":
+      return "shared";
+    default:
+      return undefined;
+  }
+}
 
 /** `SandboxStatus`. */
 export type SandboxStatus =
@@ -85,8 +96,8 @@ export interface MicrosandboxSandbox {
   id: string;
   name: string;
   status: SandboxStatus;
-  /** `compute.type`; undefined when the answer has no readable one. */
-  compute: MicrosandboxComputeType | undefined;
+  /** `compute.type` as answered, a type this adapter does not know included; undefined when absent. */
+  compute: string | undefined;
   spec: SandboxSpec | null;
   createdAt: number;
 }
@@ -106,7 +117,7 @@ export function parseSandbox(raw: JsonValue | undefined): MicrosandboxSandbox {
     id,
     name,
     status,
-    compute: isComputeType(compute) ? compute : undefined,
+    compute: isString(compute) ? compute : undefined,
     spec: isJsonObject(rawSpec) ? { labels: labelsOf(rawSpec.labels) } : null,
     createdAt: timeOf(field(raw, "created_at")),
   };

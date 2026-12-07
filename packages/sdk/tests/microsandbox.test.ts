@@ -319,6 +319,52 @@ describe("create: start, readiness and wire body", () => {
     expect(fake.requests.some((r) => r.method === "DELETE")).toBe(true);
   });
 
+  test("a standard adapter keeps a sandbox the cloud answers as performance", async () => {
+    const p = provider({ computeType: "standard" });
+    const box = await p.create({ key: "std", labels: { tier: "standard" } });
+    expect(posts("/v1/sandboxes")[0]?.body).toMatchObject({ compute: { type: "standard" } });
+    expect(fake.sandboxes.get(box.id)?.compute).toBe("performance");
+    expect(fake.requests.some((r) => r.method === "DELETE")).toBe(false);
+    expect((await p.find("std"))?.id).toBe(box.id);
+    await p.destroy(box.id);
+  });
+
+  test("a performance adapter asks for performance and hands the peer its old name", async () => {
+    const before = fake.contexts.length;
+    const p = provider({ computeType: "performance" });
+    const box = await p.create({ key: "perf", labels: { tier: "performance" } });
+    expect(posts("/v1/sandboxes")[0]?.body).toMatchObject({ compute: { type: "performance" } });
+    expect(fake.contexts.slice(before)).toMatchObject([{ computeType: "standard" }]);
+    expect((await p.list({ tier: "performance" })).map((s) => s.id)).toEqual([box.id]);
+    await p.destroy(box.id);
+  });
+
+  test("a shared adapter keeps a shared sandbox", async () => {
+    const p = provider({ computeType: "shared" });
+    const box = await p.create({ key: "sh", labels: { tier: "shared" } });
+    expect(fake.sandboxes.get(box.id)?.compute).toBe("shared");
+    expect((await p.find("sh"))?.id).toBe(box.id);
+    await p.destroy(box.id);
+  });
+
+  test("an unknown compute type is data: the started sandbox is kept and listed", async () => {
+    fake.faults.compute = "turbo";
+    const p = provider({ computeType: "standard" });
+    const box = await p.create({ key: "odd", labels: { tier: "unknown" } });
+    expect(box).toMatchObject({ state: "running" });
+    expect(fake.sandboxes.has(box.id)).toBe(true);
+    expect(fake.requests.some((r) => r.method === "DELETE")).toBe(false);
+    expect((await p.find("odd"))?.id).toBe(box.id);
+    await p.destroy(box.id);
+  });
+
+  test("an unknown computeType option is refused before anything is sent", () => {
+    expect(() =>
+      provider({ computeType: "turbo" as unknown as MicrosandboxOptions["computeType"] }),
+    ).toThrow(expect.objectContaining({ code: "invalid_argument" }));
+    expect(fake.requests).toEqual([]);
+  });
+
   test("a 4xx refusal is final: no lookup by name", async () => {
     fake.faults.createRefuse = 400;
     const p = provider();
@@ -475,6 +521,16 @@ describe("tier-scoped list and find", () => {
     ).toBe(true);
     await standard.destroy(a.id);
     await shared.destroy(b.id);
+  });
+
+  test("standard and performance name one tier", async () => {
+    const standard = provider({ computeType: "standard" });
+    const performance = provider({ computeType: "performance" });
+    const shared = provider({ computeType: "shared" });
+    const a = await standard.create({ key: "same-tier", labels: { scope: "renamed" } });
+    expect((await performance.find("same-tier"))?.id).toBe(a.id);
+    expect(await shared.find("same-tier")).toBeUndefined();
+    await standard.destroy(a.id);
   });
 });
 

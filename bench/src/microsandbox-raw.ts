@@ -6,7 +6,7 @@
  */
 import { z } from "zod";
 import type { MicrosandboxConfig } from "./connections.js";
-import { microsandboxFetch, readMicrosandboxJson } from "./microsandbox.js";
+import { microsandboxFetch, onBenchTier, readMicrosandboxJson } from "./microsandbox.js";
 
 /**
  * `text` without the configured key or anything shaped like a Microsandbox credential (an organization
@@ -195,7 +195,7 @@ export async function createRawMicrosandbox(input: {
       }
 
       // This create's sandbox on the other tier would time the wrong machine: it is deleted, never used.
-      if (record.compute?.type !== input.computeType) {
+      if (!onBenchTier(record.compute?.type, input.computeType)) {
         await admitted.destroy();
         throw new Error(
           `Microsandbox sandbox runs on ${record.compute?.type ?? "an unknown"} compute, not ${input.computeType}; it was deleted`,

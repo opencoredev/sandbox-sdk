@@ -15,7 +15,7 @@ returns the sandbox from `context.sandboxes.get(name)`.
 import { createSandbox } from "@opencoredev/sandbox-sdk";
 import { microsandbox } from "@opencoredev/sandbox-sdk/microsandbox";
 
-await using box = await createSandbox(microsandbox({ computeType: "standard" }), {
+await using box = await createSandbox(microsandbox({ computeType: "performance" }), {
   key: "user:123",
   size: { cpu: 4, memoryMb: 8192, diskGb: 64 },
   timeoutMs: 30 * 60_000,
@@ -34,7 +34,8 @@ into `cause`, redacted. Writes follow no redirect, so none is sent twice.
 ## The peer
 
 `create()` loads `microsandbox` and constructs
-`new RemoteContext({ url, apiKey, requestTimeoutMs, computeType })` before it
+`new RemoteContext({ url, apiKey, requestTimeoutMs, computeType })` (the
+performance tier under its old name, `standard`, which the peer knows) before it
 sends anything. The context is built once per provider, with explicit options,
 never from `MSB_*` variables or the peer's process-wide defaults, and never
 through the static `Sandbox.get()`. A missing package fails with `unavailable`
@@ -95,8 +96,10 @@ deleted. Another marker under the name is left alone and reported as
 Once the sandbox is this call's:
 
 1. An abort deletes it and throws `aborted`.
-2. With `computeType`, `compute.type` must match, else it is deleted and the
-   create fails with `provider`.
+2. With `computeType`, `compute.type` must not name the other tier, else it is
+   deleted and the create fails with `provider`. `standard` and `performance`
+   are one tier (Microsandbox renamed it and answers `performance`), and a type
+   the adapter doesn't know is kept as data.
 3. `created` is started (`POST /v1/sandboxes/{id}/start?wait_for=running`, a
    409 waited out) and `created` or `starting` is polled until `running`, on a
    180-second deadline; `failed` or any other end state deletes it and throws.
@@ -108,8 +111,8 @@ error is thrown; a delete that cannot be confirmed is `outcome_unknown`.
 The sandbox's ID is its immutable `SandboxResponse.id`; the adapter keeps
 `id -> name` in memory and reads `GET /v1/sandboxes/{id}` on a miss.
 `list()` and `find()` page `GET /v1/sandboxes?labels=<JSON>` and filter again
-locally: every label must match, and with `computeType` only sandboxes on that
-tier count, so a standard client never sees a shared sandbox. `find()` skips
+locally: every label must match, and with `computeType` sandboxes on the other
+tier don't count, so a performance client never sees a shared sandbox. `find()` skips
 `failed` sandboxes and prefers one whose status is `running`. Without one, a
 `starting` match is waited for, and a stopped one (its lifetime or idle
 timeout ended; `stopping` and `saving_state` are waited out first) is started

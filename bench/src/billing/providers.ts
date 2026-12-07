@@ -8,7 +8,7 @@ import { credentialedEndpoint, endpoint } from "../connections.js";
 import type { Json } from "../json.js";
 import { archilControlUrl, archilSandboxBody, archilUsageBody } from "../archil.js";
 import { pricing } from "../pricing.js";
-import { checkMicrosandboxEndpoint } from "../microsandbox.js";
+import { benchTier, checkMicrosandboxEndpoint } from "../microsandbox.js";
 import { microsandboxTier } from "../providers.js";
 import type { OwnedSandbox } from "./input.js";
 import { collectModal, modalBillingSource, type ModalReport } from "./modal.js";
@@ -429,7 +429,7 @@ export function decodeArchil(
 /** One `SandboxDailyUsage` row of `GET /v1/billing/usage/sandbox`. */
 export const microsandboxUsageRowSchema = z.object({
   sandbox_id: z.string(),
-  compute_type: z.enum(["standard", "shared"]),
+  compute_type: z.string(),
   day: z.string(),
   vcpu_seconds: money,
   mem_mib_seconds: money,
@@ -455,7 +455,10 @@ export const microsandboxSummarySchema = z.object({
 
 /** One usage row priced at its own compute type's published rates. */
 export function rateMicrosandboxRow(row: MicrosandboxUsageRow): number {
-  const price = pricing[row.compute_type === "shared" ? "microsandbox-shared" : "microsandbox"];
+  const tier = benchTier(row.compute_type);
+
+  if (tier === undefined) throw new Error("Microsandbox pricing is missing for this compute type");
+  const price = pricing[tier === "shared" ? "microsandbox-shared" : "microsandbox"];
 
   if (!price) throw new Error("Microsandbox pricing is missing");
 

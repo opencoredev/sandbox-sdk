@@ -197,6 +197,29 @@ describe("Microsandbox existence: read-only, failed is present", () => {
       expect(methods).toEqual([`GET /v1/sandboxes/${id}`]);
     });
 
+  it("a sandbox the cloud answers as performance is the Standard tier's, an unknown type is data", async () => {
+    vi.stubEnv("MSB_API_KEY", "msb_test_key_123456");
+    const id = "00000000-0000-0000-0000-0000000000b3";
+    let type = "performance";
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      Response.json({ id, name: "sbx-x", status: "running", compute: { type } }),
+    );
+
+    const { memory } = await import("@opencoredev/sandbox-sdk/memory");
+
+    for (const computeType of ["standard", "performance"])
+      expect(
+        (await lookupSandbox(bound({ ...memory(), name: "microsandbox", computeType }), id, 5000))
+          .result,
+      ).toBe("present");
+
+    const shared = bound({ ...memory(), name: "microsandbox", computeType: "shared" });
+    expect((await lookupSandbox(shared, id, 5000)).result).toBe("unavailable");
+    type = "turbo";
+    expect((await lookupSandbox(shared, id, 5000)).result).toBe("present");
+  });
+
   it("a sandbox on the other tier, or an adapter with no tier, is never present", async () => {
     vi.stubEnv("MSB_API_KEY", "msb_test_key_123456");
     const id = "00000000-0000-0000-0000-0000000000b2";
@@ -219,6 +242,9 @@ describe("Microsandbox billing: rated per row, never a false zero, always provis
   it("rates each row at its own compute type", () => {
     expect(rateMicrosandboxRow(row())).toBeCloseTo(0.22, 9);
     expect(rateMicrosandboxRow(row({ compute_type: "shared" }))).toBeCloseTo(0.035, 9);
+    // Performance is Standard renamed, at the same published rates.
+    expect(rateMicrosandboxRow(row({ compute_type: "performance" }))).toBeCloseTo(0.22, 9);
+    expect(() => rateMicrosandboxRow(row({ compute_type: "turbo" }))).toThrow(/compute type/);
 
     const mixed = decodeMicrosandbox({
       id: row().sandbox_id,

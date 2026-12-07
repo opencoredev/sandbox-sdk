@@ -14,6 +14,29 @@ export const attemptLabel = "sandbox-bench-attempt";
 /** The label that names a Microsandbox sandbox's compute tier in bench sweeps. */
 export const tierLabel = "sandbox-bench-tier";
 
+/**
+ * The bench tier a Microsandbox compute type names. Microsandbox renamed Standard to Performance in
+ * 2026-12 and answers "performance" for it; undefined for a type the bench does not know.
+ */
+export function benchTier(type: string | null | undefined): "standard" | "shared" | undefined {
+  switch (type) {
+    case "performance":
+    case "standard":
+      return "standard";
+    case "shared":
+      return "shared";
+    default:
+      return undefined;
+  }
+}
+
+/** False only for a compute type on a known tier other than `tier`: an unknown type is data. */
+export const onBenchTier = (type: string | null | undefined, tier: "standard" | "shared") => {
+  const its = benchTier(type);
+
+  return its === undefined || its === tier;
+};
+
 /** The adapter's allocation marker label (`spec.labels`). */
 const allocLabel = "sandbox-sdk-alloc";
 
@@ -206,7 +229,7 @@ export async function settleAllocationAttempt(
   if (sandbox.spec.labels[allocLabel] !== entry.allocId)
     return { kind: "pending", reason: "A sandbox under this name carries another marker" };
 
-  if (sandbox.compute?.type !== tier)
+  if (!onBenchTier(sandbox.compute?.type, tier))
     return {
       kind: "pending",
       reason: `Sandbox is on ${sandbox.compute?.type ?? "an unknown"} compute`,

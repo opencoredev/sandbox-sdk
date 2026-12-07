@@ -22,7 +22,7 @@ import {
   modalClientParams,
   type ModalClientParams,
 } from "./connections.js";
-import { microsandboxFetch, readMicrosandboxJson } from "./microsandbox.js";
+import { benchTier, microsandboxFetch, onBenchTier, readMicrosandboxJson } from "./microsandbox.js";
 import { deadline } from "./timing.js";
 
 const statusFields = z.object({
@@ -381,7 +381,7 @@ function isDaytonaSandboxApi(api: unknown): api is DaytonaSandboxApi {
 export function adapterComputeTier(provider: Provider): "standard" | "shared" | undefined {
   const tier = "computeType" in provider ? provider.computeType : undefined;
 
-  return tier === "standard" || tier === "shared" ? tier : undefined;
+  return typeof tier === "string" ? benchTier(tier) : undefined;
 }
 
 /** The fields of a Microsandbox `SandboxResponse` the exact lookup reads, `compute.type` included. */
@@ -945,7 +945,7 @@ export async function lookupSandbox(
           const sandbox = await readMicrosandboxJson(response, microsandboxInfo);
 
           // A sandbox on the other tier is never this adapter's evidence, present or not.
-          if (sandbox.compute?.type !== tier)
+          if (!onBenchTier(sandbox.compute?.type, tier))
             throw new Error("Native lookup compute tier mismatch");
 
           return { id: sandbox.id, status: sandbox.status };

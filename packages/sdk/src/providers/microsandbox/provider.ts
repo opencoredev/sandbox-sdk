@@ -39,6 +39,7 @@ import { bootRepairScript } from "../../shell/process-records.js";
 import {
   allocLabel,
   capturedFrom,
+  computeTier,
   keyLabel,
   leakPatterns,
   nestedTokens,
@@ -141,9 +142,11 @@ export interface MicrosandboxOptions {
   /** The API host. Default: MSB_API_URL, else https://api.microsandbox.dev. */
   baseUrl?: string;
   /**
-   * Compute tier of new sandboxes and snapshot restores: `"standard"` (dedicated CPU) or `"shared"`. When
-   * set, a create whose sandbox comes back on another tier is deleted and refused, and `list()` and
-   * `find()` see only sandboxes on this tier. Default: the account's default (standard on paid plans).
+   * Compute tier of new sandboxes and snapshot restores: `"performance"` (dedicated CPU; `"standard"` is its
+   * old name and counts as the same tier) or `"shared"`. When set, a create whose sandbox comes back on
+   * the other tier is deleted and refused, and `list()` and `find()` skip sandboxes on the other tier. A
+   * sandbox whose compute type this adapter does not know counts as on this tier. Default: the account's
+   * default.
    */
   computeType?: MicrosandboxComputeType;
   /** OCI image of fresh sandboxes. Default: `node:22-bookworm`. */
@@ -425,8 +428,10 @@ export function createMicrosandboxProvider(
   /** Tokens seen in answers, for redaction. Kept for the client's life. */
   const tokens = new Set<string>();
 
-  if (computeType !== undefined && computeType !== "standard" && computeType !== "shared")
-    throw fail(`computeType must be "standard" or "shared"`, "invalid_argument");
+  const tier = computeType === undefined ? undefined : computeTier(computeType);
+
+  if (computeType !== undefined && tier === undefined)
+    throw fail(`computeType must be "performance", "standard" or "shared"`, "invalid_argument");
 
   /** The key this adapter resolved first. REST and the guest context it builds once both use it. */
   let pinnedKey: string | undefined;
@@ -485,7 +490,8 @@ export function createMicrosandboxProvider(
   function peerSettings(): PeerContextOptions {
     const settings: PeerContextOptions = { url: root, apiKey: apiKey(), requestTimeoutMs };
 
-    if (computeType !== undefined) settings.computeType = computeType;
+    // The `microsandbox` package knows the performance tier only by its old name.
+    if (tier !== undefined) settings.computeType = tier === "performance" ? "standard" : "shared";
 
     return settings;
   }
@@ -642,8 +648,12 @@ export function createMicrosandboxProvider(
     return own !== undefined && Object.entries(labels).every(([k, v]) => own[k] === v);
   };
 
-  const onTier = (sandbox: MicrosandboxSandbox) =>
-    computeType === undefined || sandbox.compute === computeType;
+  /** False only for a sandbox on a known tier other than this adapter's; an unknown compute type is data. */
+  const onTier = (sandbox: MicrosandboxSandbox) => {
+    const its = computeTier(sandbox.compute);
+
+    return tier === undefined || its === undefined || its === tier;
+  };
 
   /** Sandboxes whose labels include every one of `labels`, on this adapter's tier, across all pages. */
   async function listSandboxes(
@@ -1393,7 +1403,7 @@ export function createMicrosandboxProvider(
       if (input.signal?.aborted) throw fail("creation aborted", "aborted", { sandboxId: id });
 
       // The tier the cloud chose must be the one asked for.
-      if (computeType !== undefined && sandbox.compute !== computeType)
+      if (!onTier(sandbox))
         throw fail(
           `the sandbox runs on ${sandbox.compute ?? "an unknown"} compute, not ${computeType}`,
           "provider",
