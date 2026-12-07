@@ -148,63 +148,88 @@ export async function execute(
 
         if (path === "cancelled") return { exitCode: null, timedOut: true };
         environment += `. ${quote(path)} || exit 1; `;
-      } else {
-        envDir = `/tmp/.sandbox-sdk/env-${crypto.randomUUID()}`;
-        const envPath = `${envDir}/env`;
-        const directory = envDir;
+      } else if (input.envMode === "sandbox") {
+        // Shared per-sandbox env preparation stays independent of any single caller's deadline
+        // so cancelling one run never aborts another run waiting on the same cached env file.
+        const directory = `/tmp/.sandbox-sdk/env-${crypto.randomUUID()}`;
+        const envPath = `${directory}/env`;
 
-        const prepare = async () => {
+        const prepareShared = async () => {
           const script =
             "const f=require('fs');f.mkdirSync('/tmp/.sandbox-sdk',{recursive:true});f.mkdirSync(process.argv[1],{mode:0o700});f.writeFileSync(process.argv[1]+'/env','',{flag:'wx',mode:0o600})";
 
-          const result = await send(
-            http,
-            id,
-            {
+          try {
+            const result = await send(http, id, {
               command: `node -e ${quote(script)} ${quote(directory)}`,
               timeoutSeconds: 60,
-            },
-            false,
-            deadline,
-          );
+            });
 
-          if (result.kind !== "finished" || result.exitCode !== 0)
-            throw failure("Boat could not prepare command environment", "provider", id);
-          await writeFile(
-            http,
-            id,
-            {
+            if (result.kind !== "finished" || result.exitCode !== 0)
+              throw failure("Boat could not prepare command environment", "provider", id);
+            await writeFile(http, id, {
               path: envPath,
               content:
                 overrides.map(([key, value]) => `export ${quote(`${key}=${value}`)}`).join("\n") +
                 "\n",
               encoding: "utf8",
-            },
-            deadline,
-          );
+            });
 
-          return envPath;
+            return envPath;
+          } catch (error) {
+            environmentFiles.delete(key);
+            await send(
+              http,
+              id,
+              { command: `rm -rf -- ${quote(directory)}`, timeoutSeconds: 10 },
+              true,
+            ).catch(() => {});
+            throw error;
+          }
         };
 
-        const prepared = prepare();
+        const prepared = prepareShared();
+        void prepared.catch(() => {});
+        environmentFiles.set(key, prepared);
 
-        if (input.envMode === "sandbox") environmentFiles.set(key, prepared);
+        const path = await Promise.race([prepared, cancellation]);
 
-        try {
-          await prepared;
-        } catch (error) {
-          if (input.envMode === "sandbox") environmentFiles.delete(key);
-          throw error;
-        }
+        if (path === "cancelled") return { exitCode: null, timedOut: true };
+        environment += `. ${quote(path)} || exit 1; `;
+      } else {
+        envDir = `/tmp/.sandbox-sdk/env-${crypto.randomUUID()}`;
+        const envPath = `${envDir}/env`;
+        const directory = envDir;
 
-        if (input.envMode === "sandbox") {
-          // Retain the private file for this sandbox's stable handle env. Only
-          // explicit per-run overrides need another upload and eager deletion.
-          envDir = undefined;
-          environment += `. ${quote(envPath)} || exit 1; `;
-        } else {
-          environment += `chmod 600 ${quote(envPath)} && . ${quote(envPath)} && /bin/rm -f -- ${quote(envPath)} && /bin/rmdir -- ${quote(directory)} || exit 1; `;
-        }
+        const script =
+          "const f=require('fs');f.mkdirSync('/tmp/.sandbox-sdk',{recursive:true});f.mkdirSync(process.argv[1],{mode:0o700});f.writeFileSync(process.argv[1]+'/env','',{flag:'wx',mode:0o600})";
+
+        const result = await send(
+          http,
+          id,
+          {
+            command: `node -e ${quote(script)} ${quote(directory)}`,
+            timeoutSeconds: 60,
+          },
+          false,
+          deadline,
+        );
+
+        if (result.kind !== "finished" || result.exitCode !== 0)
+          throw failure("Boat could not prepare command environment", "provider", id);
+        await writeFile(
+          http,
+          id,
+          {
+            path: envPath,
+            content:
+              overrides.map(([key, value]) => `export ${quote(`${key}=${value}`)}`).join("\n") +
+              "\n",
+            encoding: "utf8",
+          },
+          deadline,
+        );
+
+        environment += `chmod 600 ${quote(envPath)} && . ${quote(envPath)} && /bin/rm -f -- ${quote(envPath)} && /bin/rmdir -- ${quote(directory)} || exit 1; `;
       }
     }
 
@@ -292,6 +317,13 @@ export async function execute(
     return result;
   } catch (error) {
     if (processId !== undefined && !finished) await stop();
+
+    if (
+      !launchAttempted &&
+      (cancelled || deadline.signal.aborted) &&
+      ["aborted", "timeout"].includes(boatError(error, id).code)
+    )
+      return { exitCode: null, timedOut: true };
 
     if (
       launchAttempted &&

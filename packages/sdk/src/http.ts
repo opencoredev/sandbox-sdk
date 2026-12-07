@@ -275,7 +275,7 @@ function isPrivateHost(hostname: string): boolean {
 
 export function createDeadline(timeoutMs: number, parent?: AbortSignal): Deadline {
   const at = Date.now() + timeoutMs;
-  const timeout = AbortSignal.timeout(Math.max(0, timeoutMs));
+  const timeout = AbortSignal.timeout(Math.max(0, Math.ceil(timeoutMs)));
 
   return {
     signal: parent ? AbortSignal.any([parent, timeout]) : timeout,

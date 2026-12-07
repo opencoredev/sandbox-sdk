@@ -210,7 +210,9 @@ describe("E2B apiUrl and sandboxUrl options (#69)", () => {
     }
 
     expect(seenClient[0]?.apiUrl).toBe("http://127.0.0.1:3000");
+    expect(seenClient[0]?.sandboxUrl).toBe("http://127.0.0.1:3002");
     expect(seenSandbox[0]?.apiUrl).toBe("http://127.0.0.1:3000");
+    expect(seenSandbox[0]?.sandboxUrl).toBe("http://127.0.0.1:3002");
   });
 });
 

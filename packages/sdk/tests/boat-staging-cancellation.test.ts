@@ -58,7 +58,7 @@ function abortableWait(signal: AbortSignal | null | undefined, gate: Promise<voi
 }
 
 describe("Boat exec cancellation and deadline propagation through staging (#37)", () => {
-  test("aborting during env preparation aborts the staging fetch, skips PUT/launch, and runs cleanup", async () => {
+  test("aborting during per-run env preparation aborts the staging fetch, skips PUT/launch, runs cleanup, and resolves timedOut", async () => {
     const calls: { method: string; command?: string; detached?: boolean }[] = [];
     const entered = deferred();
     const release = deferred();
@@ -93,8 +93,7 @@ describe("Boat exec cancellation and deadline propagation through staging (#37)"
     await entered.promise;
     controller.abort();
 
-    await expect(pending).rejects.toMatchObject({ code: "aborted" });
-
+    expect(await pending).toEqual({ exitCode: null, timedOut: true });
     expect(firstSignal?.aborted).toBe(true);
     expect(calls.some((call) => call.method === "PUT")).toBe(false);
     expect(calls.some((call) => call.detached)).toBe(false);
@@ -103,7 +102,7 @@ describe("Boat exec cancellation and deadline propagation through staging (#37)"
     ).toBe(true);
   });
 
-  test("timeout during stdin preparation reaches the staging fetch and skips PUT/launch", async () => {
+  test("timeout during stdin preparation POST keeps outcome_unknown while skipping PUT/launch and running cleanup", async () => {
     const calls: { method: string; command?: string; detached?: boolean }[] = [];
     const entered = deferred();
     const release = deferred();
@@ -148,9 +147,50 @@ describe("Boat exec cancellation and deadline propagation through staging (#37)"
 
     if (!(failure instanceof SandboxError)) throw new Error("Expected SandboxError");
 
-    expect(["timeout", "outcome_unknown"]).toContain(failure.code);
+    expect(failure.code).toBe("outcome_unknown");
     expect(firstSignal?.aborted).toBe(true);
     expect(calls.some((call) => call.method === "PUT")).toBe(false);
+    expect(calls.some((call) => call.detached)).toBe(false);
+    expect(
+      calls.some((call) => call.command?.startsWith("rm -rf -- '/tmp/.sandbox-sdk/stdin-")),
+    ).toBe(true);
+  });
+
+  test("timing out during an idempotent stdin PUT aborts the upload, skips launch, cleans up, and resolves timedOut", async () => {
+    const calls: { method: string; command?: string; detached?: boolean }[] = [];
+    const putEntered = deferred();
+    const releasePut = deferred();
+    let putSignal: AbortSignal | null | undefined;
+
+    vi.stubGlobal("fetch", async (_url: string | URL | Request, init?: RequestInit) => {
+      const method = init?.method ?? "GET";
+      const body = parseCommandBody(init?.body);
+      calls.push({ method, command: body.command, detached: body.detached });
+
+      if (method === "PUT") {
+        putSignal = init?.signal;
+        putEntered.resolve();
+        await abortableWait(init?.signal, releasePut.promise);
+      }
+
+      return Response.json({ stdout: "", stderr: "", exitCode: 0 });
+    });
+
+    const provider = boat({ apiKey: "synthetic-only", baseUrl: "https://mock.invalid/api/v1" });
+
+    const pending = provider.exec("probe-vm", {
+      command: "cat",
+      cwd: "/tmp",
+      env: {},
+      stdin: "synthetic",
+      timeoutMs: 40,
+      onChunk() {},
+    });
+
+    await putEntered.promise;
+
+    expect(await pending).toEqual({ exitCode: null, timedOut: true });
+    expect(putSignal?.aborted).toBe(true);
     expect(calls.some((call) => call.detached)).toBe(false);
     expect(
       calls.some((call) => call.command?.startsWith("rm -rf -- '/tmp/.sandbox-sdk/stdin-")),
@@ -177,8 +217,8 @@ describe("Boat exec cancellation and deadline propagation through staging (#37)"
     // > 4 MiB forces 2 stdin staging parts.
     const largeStdin = "a".repeat(4 * 1024 * 1024 + 16);
 
-    await expect(
-      provider.exec("probe-vm", {
+    expect(
+      await provider.exec("probe-vm", {
         command: "wc -c",
         cwd: "/tmp",
         env: {},
@@ -187,13 +227,13 @@ describe("Boat exec cancellation and deadline propagation through staging (#37)"
         signal: controller.signal,
         onChunk() {},
       }),
-    ).rejects.toMatchObject({ code: "aborted" });
+    ).toEqual({ exitCode: null, timedOut: true });
 
     expect(calls.filter((call) => call.method === "PUT")).toHaveLength(1);
     expect(calls.some((call) => call.detached)).toBe(false);
   });
 
-  test("cached-env waiter cancels cleanly without aborting the first run's shared preparation", async () => {
+  test("aborting the first caller during shared sandbox env preparation does not cancel a second concurrent caller", async () => {
     const envEntered = deferred();
     const releaseEnv = deferred();
     let firstEnvSignal: AbortSignal | null | undefined;
@@ -234,6 +274,7 @@ describe("Boat exec cancellation and deadline propagation through staging (#37)"
     });
 
     const provider = boat({ apiKey: "synthetic-only", baseUrl: "https://mock.invalid/api/v1" });
+    const firstController = new AbortController();
 
     const run1 = provider.exec("probe-vm", {
       command: "echo first",
@@ -241,12 +282,11 @@ describe("Boat exec cancellation and deadline propagation through staging (#37)"
       env: { SHARED: "1" },
       envMode: "sandbox",
       timeoutMs: 5_000,
+      signal: firstController.signal,
       onChunk() {},
     });
 
     await envEntered.promise;
-
-    const waiterController = new AbortController();
 
     const run2 = provider.exec("probe-vm", {
       command: "echo second",
@@ -254,16 +294,47 @@ describe("Boat exec cancellation and deadline propagation through staging (#37)"
       env: { SHARED: "1" },
       envMode: "sandbox",
       timeoutMs: 5_000,
-      signal: waiterController.signal,
       onChunk() {},
     });
 
-    waiterController.abort();
-    expect(await run2).toEqual({ exitCode: null, timedOut: true });
+    firstController.abort();
+    expect(await run1).toEqual({ exitCode: null, timedOut: true });
     expect(firstEnvSignal?.aborted).toBe(false);
 
     releaseEnv.resolve();
-    expect(await run1).toEqual({ exitCode: 0, timedOut: false });
+    expect(await run2).toEqual({ exitCode: 0, timedOut: false });
     expect(firstEnvPutSeen).toBe(true);
+  });
+
+  test("fractional timeoutMs values are accepted cleanly without throwing RangeError", async () => {
+    vi.stubGlobal("fetch", async (_url: string | URL | Request, init?: RequestInit) => {
+      const method = init?.method ?? "GET";
+      const body = parseCommandBody(init?.body);
+
+      if (method === "POST" && body.detached) return Response.json({ processId: 7 });
+
+      if (method === "GET") {
+        return new Response(
+          '{"type":"attached"}\n{"type":"exit","exitCode":0,"timedOut":false}\n',
+          {
+            headers: { "content-type": "application/x-ndjson" },
+          },
+        );
+      }
+
+      return Response.json({ stdout: "", stderr: "", exitCode: 0 });
+    });
+
+    const provider = boat({ apiKey: "synthetic-only", baseUrl: "https://mock.invalid/api/v1" });
+
+    expect(
+      await provider.exec("probe-vm", {
+        command: "echo ok",
+        cwd: "/tmp",
+        env: {},
+        timeoutMs: 123.45,
+        onChunk() {},
+      }),
+    ).toEqual({ exitCode: 0, timedOut: false });
   });
 });

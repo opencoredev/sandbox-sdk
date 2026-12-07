@@ -76,17 +76,22 @@ export interface E2BSandboxInit {
   apiKey?: string;
   domain?: string;
   /**
-   * The control-plane URL, which the `e2b` package accepts. The adapter leaves it out, so the
-   * package reads E2B_API_URL, then E2B_DEBUG (localhost), then the domain.
+   * The control-plane URL, which the `e2b` package accepts. Passed when explicitly set via
+   * `options.apiUrl`; otherwise omitted so the package reads E2B_API_URL, then E2B_DEBUG, then the domain.
    */
   apiUrl?: string;
+  /**
+   * The sandbox (envd / client-proxy) URL, which the `e2b` package accepts. Passed when explicitly
+   * set via `options.sandboxUrl`; otherwise omitted so the package reads E2B_SANDBOX_URL or the domain.
+   */
+  sandboxUrl?: string;
   requestTimeoutMs?: number;
 }
 
 /** The connection options `provider.api.sdk(load)` passes to the `E2B` client. */
 export type E2BClientInit = Pick<
   E2BSandboxInit,
-  "apiKey" | "domain" | "apiUrl" | "requestTimeoutMs"
+  "apiKey" | "domain" | "apiUrl" | "sandboxUrl" | "requestTimeoutMs"
 >;
 
 /** `box.native.sdk`: pass `() => import("e2b")` and get that module's `Sandbox` for this sandbox. */
@@ -1027,6 +1032,8 @@ export function e2b(options: E2BOptions = {}): E2BProvider {
       };
 
       if (options.apiUrl) credentials.apiUrl = options.apiUrl;
+
+      if (options.sandboxUrl) credentials.sandboxUrl = options.sandboxUrl;
 
       if (sandboxId === undefined) return sdkConstruct(module, "E2B", [credentials], "e2b");
 
