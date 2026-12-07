@@ -535,11 +535,15 @@ function rejectNetworkOnReuse(box: Sandbox, network: string | undefined, key: st
     );
 }
 
-/** Scrub every string leaf so JSON syntax stays intact and escaped secrets still match. */
-function scrubJsonValue(value: JsonValue, scrub: (text: string) => string): JsonValue {
+/** Scrub every string leaf (and optionally dynamic object keys) so JSON syntax stays intact. */
+function scrubJsonValue(
+  value: JsonValue,
+  scrub: (text: string) => string,
+  scrubKeys = false,
+): JsonValue {
   if (isString(value)) return scrub(value);
 
-  if (Array.isArray(value)) return value.map((entry) => scrubJsonValue(entry, scrub));
+  if (Array.isArray(value)) return value.map((entry) => scrubJsonValue(entry, scrub, scrubKeys));
 
   if (!isJsonObject(value)) return value;
   const out: JsonObject = {};
@@ -547,8 +551,8 @@ function scrubJsonValue(value: JsonValue, scrub: (text: string) => string): Json
   // defineProperty keeps a provider-supplied "__proto__" key as plain data.
   for (const [key, entry] of Object.entries(value))
     if (entry !== undefined)
-      Object.defineProperty(out, scrub(key), {
-        value: scrubJsonValue(entry, scrub),
+      Object.defineProperty(out, scrubKeys ? scrub(key) : key, {
+        value: scrubJsonValue(entry, scrub, scrubKeys),
         enumerable: true,
         configurable: true,
         writable: true,
@@ -819,7 +823,8 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
 
             if (box.key !== undefined) entry.key = box.key;
 
-            if (box.labels !== undefined) entry.labels = { ...box.labels };
+            if (box.labels !== undefined)
+              entry.labels = scrubJsonValue(box.labels, scrubHost, true);
 
             return entry;
           });

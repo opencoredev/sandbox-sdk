@@ -23,7 +23,7 @@ import {
   type SandboxEvent,
   type SandboxEventBase,
 } from "./events.js";
-import { attachHandle, detachHandle, forgetSandbox, withKeyLock } from "./keys.js";
+import { attachHandle, detachHandle, forgetSandbox, untilAborted, withKeyLock } from "./keys.js";
 import { makeRun, chunkRedactor, defaults, pathOf, secretRecoveryCommand } from "./run.js";
 import { quote } from "./shared/shell.js";
 import { isString } from "./shared/narrow.js";
@@ -727,7 +727,16 @@ export async function makeHandle<N>(
       const started = Date.now();
 
       try {
-        const proc = await safe(async () => gate(await processes.start(command, startOptions)));
+        const proc = await direct(async () => {
+          const signal = startOptions?.signal;
+
+          if (signal?.aborted)
+            throw new SandboxError("Process start aborted.", { code: "aborted" });
+          await untilAborted(guard(), signal, "Process start aborted.");
+
+          return gate(await processes.start(command, startOptions));
+        });
+
         emit({
           ...baseEvent(started, "ok"),
           type: "sandbox.start",

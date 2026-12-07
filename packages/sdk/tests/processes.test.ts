@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { expect, test, vi } from "vitest";
 import { connectSandbox, createSandbox, SandboxError } from "../src/index.js";
 import { memory } from "../src/memory.js";
+import type { Provider } from "../src/provider.js";
 import { redactionSedScript } from "../src/shell/process-records.js";
 import { shellProvider } from "./shell-provider.js";
 
@@ -1725,5 +1726,65 @@ test("logs() and lines() redact a secret split across a line break", async () =>
     expect(lines.join("\n")).not.toContain("line-secret-value");
   } finally {
     await box.destroy();
+  }
+});
+
+test("native wait() rejection keeps a live process stoppable instead of recording exit 1", async () => {
+  const base = memory();
+  let stopped = 0;
+
+  const provider: Provider = {
+    ...base,
+    processMode: "stream",
+    async startProcess() {
+      return {
+        pid: 4242,
+        async stop() {
+          stopped++;
+        },
+        wait: () => Promise.reject(new Error("watch stream dropped")),
+      };
+    },
+  };
+
+  await using box = await createSandbox(provider);
+  const proc = await box.start("sleep 30", { name: "watch-drop" });
+  await new Promise((resolve) => setTimeout(resolve, 25));
+
+  expect(await box.processes()).toMatchObject([
+    { name: "watch-drop", status: "running", exitCode: null },
+  ]);
+  await proc.stop({ graceMs: 0 });
+  expect(stopped).toBe(1);
+});
+
+test("stop() throws outcome_unknown without recording exit 143 when kill exec fails or times out", async () => {
+  const base = await shellProvider();
+  let failKill = true;
+
+  const provider: Provider = {
+    ...base,
+    exec: async (id, input) => {
+      if (
+        failKill &&
+        (input.command.includes("kill -TERM") || input.command.includes("kill -KILL"))
+      )
+        return { exitCode: null, timedOut: true };
+
+      return base.exec(id, input);
+    },
+  };
+
+  await using box = await createSandbox(provider);
+  const proc = await box.start("sleep 30", { name: "unkillable" });
+
+  try {
+    await expect(proc.stop({ graceMs: 0 })).rejects.toMatchObject({ code: "outcome_unknown" });
+    expect(await box.processes()).toMatchObject([
+      { name: "unkillable", status: "running", exitCode: null },
+    ]);
+  } finally {
+    failKill = false;
+    await proc.stop({ graceMs: 0 });
   }
 });

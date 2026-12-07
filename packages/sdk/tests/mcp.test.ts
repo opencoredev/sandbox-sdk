@@ -2,6 +2,7 @@ import { describe, expect, test, vi } from "vitest";
 import { z } from "zod";
 import { createSandbox, SandboxError, type Sandbox } from "../src/index.js";
 import { memory } from "../src/memory.js";
+import type { Provider } from "../src/provider.js";
 import {
   createSandboxMcpServer,
   jsonRpcErrorCodes,
@@ -698,5 +699,167 @@ describe("@opencoredev/sandbox-sdk/mcp", () => {
 
     controller.abort();
     await open;
+  });
+
+  test("serveMcpStdio handles empty batches, false writer returns, iterator errors, and busy batch limits/IDs", async () => {
+    await using box = await createSandbox(memory());
+    const server = createSandboxMcpServer(box);
+    await initServer(server, "2025-03-26");
+
+    // 1. Empty batch [] reaches server.handle and returns invalidRequest (-32600).
+    const emptyOut = await serveLines(server, ["[]\n"]);
+    expect(emptyOut).toEqual([
+      expect.objectContaining({
+        id: null,
+        error: expect.objectContaining({ code: jsonRpcErrorCodes.invalidRequest }),
+      }),
+    ]);
+
+    // 2. Writer returning false stops serving cleanly even while input stays open.
+    let writes = 0;
+    await serveMcpStdio(server, {
+      input: (async function* () {
+        yield line({ jsonrpc: "2.0", id: 1, method: "ping" });
+        await new Promise(() => {});
+      })(),
+      write: () => {
+        writes++;
+
+        return false;
+      },
+    });
+    expect(writes).toBe(1);
+
+    // 3. Input iterator rejection calls stop() so queued frames never execute.
+    let started: JsonValue[] = [];
+    let releaseFirst = () => {};
+
+    const spyServer: SandboxMcpServer = {
+      async handle(message) {
+        started.push(message);
+
+        if (started.length === 1)
+          await new Promise<void>((resolve) => {
+            releaseFirst = resolve;
+          });
+
+        return { jsonrpc: "2.0", id: 1, result: {} };
+      },
+    };
+
+    await expect(
+      serveMcpStdio(spyServer, {
+        input: (async function* () {
+          yield line({ jsonrpc: "2.0", id: 1, method: "ping" });
+          yield line({ jsonrpc: "2.0", id: 2, method: "ping" });
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          throw new Error("stdin broke");
+        })(),
+        write: () => {},
+        maxInFlight: 1,
+        maxQueued: 4,
+      }),
+    ).rejects.toThrow("stdin broke");
+
+    releaseFirst();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(started).toHaveLength(1);
+
+    // 4. Batch exceeding maxInFlight + maxQueued is rejected with per-request Server busy errors preserving IDs.
+    const busyOut: JsonValue[] = [];
+    await serveMcpStdio(server, {
+      input: (async function* () {
+        yield line([
+          { jsonrpc: "2.0", id: "r1", method: "ping" },
+          { jsonrpc: "2.0", method: "notifications/initialized" },
+          { jsonrpc: "2.0", id: "r2", method: "ping" },
+        ]);
+      })(),
+      write: (text) => {
+        busyOut.push(JSON.parse(text));
+      },
+      maxInFlight: 1,
+      maxQueued: 0,
+    });
+
+    expect(busyOut).toEqual([
+      [
+        expect.objectContaining({
+          id: "r1",
+          error: expect.objectContaining({ code: jsonRpcErrorCodes.serverBusy }),
+        }),
+        expect.objectContaining({
+          id: "r2",
+          error: expect.objectContaining({ code: jsonRpcErrorCodes.serverBusy }),
+        }),
+      ],
+    ]);
+  });
+
+  test("serveMcpStdio accepts batches fitting maxInFlight + maxQueued and bounds concurrency per member", async () => {
+    await using box = await createSandbox(memory());
+    const server = createSandboxMcpServer(box, { allow: ["run"] });
+    await initServer(server, "2025-03-26");
+
+    // 17-item tools/list batch with default limits (maxInFlight: 16, maxQueued: 256) succeeds.
+    const batch17 = Array.from({ length: 17 }, (_, i) => ({
+      jsonrpc: "2.0",
+      id: `list-${i}`,
+      method: "tools/list",
+    }));
+
+    const out17 = await serveLines(server, [line(batch17)]);
+    expect(out17).toHaveLength(1);
+    const replies17 = expectObjectArray(out17[0]);
+    expect(replies17).toHaveLength(17);
+    expect(replies17.every((reply) => "result" in reply)).toBe(true);
+
+    // A batch larger than maxInFlight (5 > 2) but within maxInFlight + maxQueued (5 <= 6)
+    // runs at most maxInFlight (2) members concurrently even when server allows 16.
+    let active = 0;
+    let peak = 0;
+    const base = memory();
+
+    const tracked: Provider = {
+      ...base,
+      exec: async (id, input) => {
+        active++;
+        peak = Math.max(peak, active);
+
+        try {
+          await new Promise((resolve) => setTimeout(resolve, 30));
+
+          return await base.exec(id, input);
+        } finally {
+          active--;
+        }
+      },
+    };
+
+    await using trackedBox = await createSandbox(tracked);
+    const trackedServer = createSandboxMcpServer(trackedBox, { allow: ["run"] });
+    await initServer(trackedServer, "2025-03-26");
+
+    const batch5 = Array.from({ length: 5 }, (_, i) => runCall(`c-${i}`, "echo ok"));
+    const out5: (JsonObject | JsonObject[])[] = [];
+
+    await serveMcpStdio(trackedServer, {
+      input: (async function* () {
+        yield line(batch5);
+      })(),
+      write: (text) => {
+        const parsed: JsonValue = JSON.parse(text);
+        out5.push(Array.isArray(parsed) ? expectObjectArray(parsed) : expectObject(parsed));
+      },
+      maxInFlight: 2,
+      maxQueued: 4,
+    });
+
+    expect(out5).toHaveLength(1);
+    const replies5 = expectObjectArray(out5[0]);
+    expect(replies5).toHaveLength(5);
+    expect(replies5.every((reply) => "result" in reply)).toBe(true);
+    expect(peak).toBeLessThanOrEqual(2);
+    expect(peak).toBeGreaterThanOrEqual(1);
   });
 });

@@ -54,7 +54,7 @@ function readModalProfiles(path: string): Map<string, Map<string, string>> {
 
   for (const raw of text.split(/\r?\n/)) {
     const line = raw.trim();
-    const header = /^\[\s*"?([^"\]]+?)"?\s*\]$/.exec(line);
+    const header = /^\[\s*"?([^"\]]+?)"?\s*\](?:\s*#.*)?$/.exec(line);
 
     if (header?.[1]) {
       current = new Map();
@@ -62,7 +62,7 @@ function readModalProfiles(path: string): Map<string, Map<string, string>> {
       continue;
     }
 
-    const pair = /^([A-Za-z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|(\S+))/.exec(line);
+    const pair = /^([A-Za-z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^#\s]+))/.exec(line);
 
     if (pair?.[1] && current) current.set(pair[1], pair[2] ?? pair[3] ?? pair[4] ?? "");
   }

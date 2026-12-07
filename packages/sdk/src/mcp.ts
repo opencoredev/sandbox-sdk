@@ -65,7 +65,7 @@ export interface McpStdioOptions {
   readonly input?: AsyncIterable<Uint8Array | string>;
   /**
    * Writes one newline-terminated JSON-RPC message. A returned Promise applies backpressure;
-   * a rejection stops the server. Defaults to a drain-aware `process.stdout` writer.
+   * returning `false` or rejecting stops the server. Defaults to a drain-aware `process.stdout` writer.
    */
   readonly write?: (line: string) => boolean | void | Promise<boolean | void>;
   /** Largest accepted JSON-RPC line in UTF-8 bytes. Default: 1 MiB. */
@@ -176,7 +176,9 @@ function createLimiter(maxInFlight: number, maxQueued: number) {
   const waiting: (() => void)[] = [];
 
   return {
-    acquire(signal?: AbortSignal): Promise<"ok" | "busy" | "aborted"> | "ok" | "busy" {
+    acquire(signal?: AbortSignal): Promise<"ok" | "busy" | "aborted"> | "ok" | "busy" | "aborted" {
+      if (signal?.aborted) return "aborted";
+
       if (active < maxInFlight) {
         active++;
 
@@ -211,11 +213,19 @@ function createLimiter(maxInFlight: number, maxQueued: number) {
   };
 }
 
-/** Per-member cancellation for batches, set privately by {@link serveMcpStdio}. */
-const batchMemberSignals = new WeakMap<
-  McpRequestContext,
-  (id: JsonRpcId) => AbortSignal | undefined
->();
+type Limiter = ReturnType<typeof createLimiter>;
+
+interface StdioBatchContext {
+  readonly signalFor: (id: JsonRpcId) => AbortSignal | undefined;
+  readonly gate: Limiter;
+  readonly stopSignal: AbortSignal;
+}
+
+/** Per-member cancellation and stdio concurrency gate for batches, set privately by {@link serveMcpStdio}. */
+const stdioBatchContext = new WeakMap<McpRequestContext, StdioBatchContext>();
+
+/** Servers created by {@link createSandboxMcpServer}, which enforce stdio batch gates per member. */
+const sdkServers = new WeakSet<SandboxMcpServer>();
 
 const notInitialized = {
   code: jsonRpcErrorCodes.invalidRequest,
@@ -380,27 +390,38 @@ export function createSandboxMcpServer(
     if (rawParams !== undefined && !isJsonObject(rawParams))
       return jsonRpcError(id, jsonRpcErrorCodes.invalidParams, "params must be an object");
 
-    const signal = batchMemberSignals.get(context)?.(id) ?? context.signal;
-    const slot = await limiter.acquire(signal);
+    const stdio = stdioBatchContext.get(context);
+    const signal = stdio?.signalFor(id) ?? context.signal;
+    const stdioSlot = stdio ? await stdio.gate.acquire(signal ?? stdio.stopSignal) : "ok";
 
-    if (slot === "busy") return jsonRpcError(id, jsonRpcErrorCodes.serverBusy, "Server busy");
+    if (stdioSlot === "busy") return jsonRpcError(id, jsonRpcErrorCodes.serverBusy, "Server busy");
 
-    if (slot === "aborted") return undefined;
+    if (stdioSlot === "aborted") return undefined;
 
     try {
-      const outcome = await dispatch(method, rawParams ?? {}, signal);
+      const slot = await limiter.acquire(signal);
 
-      if ("result" in outcome) return { jsonrpc: "2.0", id, result: outcome.result };
+      if (slot === "busy") return jsonRpcError(id, jsonRpcErrorCodes.serverBusy, "Server busy");
 
-      return jsonRpcError(id, outcome.code, outcome.message);
-    } catch {
-      return jsonRpcError(id, jsonRpcErrorCodes.internalError, "Internal error");
+      if (slot === "aborted") return undefined;
+
+      try {
+        const outcome = await dispatch(method, rawParams ?? {}, signal);
+
+        if ("result" in outcome) return { jsonrpc: "2.0", id, result: outcome.result };
+
+        return jsonRpcError(id, outcome.code, outcome.message);
+      } catch {
+        return jsonRpcError(id, jsonRpcErrorCodes.internalError, "Internal error");
+      } finally {
+        limiter.release();
+      }
     } finally {
-      limiter.release();
+      if (stdio) stdio.gate.release();
     }
   }
 
-  return {
+  const server: SandboxMcpServer = {
     async handle(message, context = {}) {
       if (!Array.isArray(message)) return handleSingle(message, context);
 
@@ -428,6 +449,10 @@ export function createSandboxMcpServer(
       return responses.length > 0 ? responses : undefined;
     },
   };
+
+  sdkServers.add(server);
+
+  return server;
 }
 
 /** Default writer: waits for `drain` when stdout is backed up, and rejects once it closes. */
@@ -458,8 +483,6 @@ const isBlank = (bytes: Uint8Array) => bytes.every((byte) => byte === 32 || byte
 
 interface QueuedFrame {
   readonly message: JsonValue;
-  /** Requests in the frame (batch members count one each), charged against the limits. */
-  readonly weight: number;
   readonly controllers: ReadonlyMap<string, AbortController>;
 }
 
@@ -480,10 +503,10 @@ export async function serveMcpStdio(
   const maxQueued = positiveIntOption(options.maxQueued, 256, 0, "maxQueued");
 
   const controllers = new Map<string, AbortController>();
-  const queue: QueuedFrame[] = [];
   const inFlight = new Set<Promise<void>>();
-  let activeWeight = 0;
-  let queuedWeight = 0;
+  const slotLimiter = createLimiter(maxInFlight, Number.MAX_SAFE_INTEGER);
+  const stopController = new AbortController();
+  let reserved = 0;
 
   // Output is written in order; a rejected write means the client is gone, so everything stops.
   let output = Promise.resolve();
@@ -498,6 +521,7 @@ export async function serveMcpStdio(
   const stop = () => {
     if (stopped) return;
     stopped = true;
+    stopController.abort();
 
     for (const controller of controllers.values()) controller.abort();
     onStop();
@@ -514,7 +538,9 @@ export async function serveMcpStdio(
     output = output
       .then(() => (stopped ? undefined : write(line)))
       .then(
-        () => {},
+        (ok) => {
+          if (ok === false) stop();
+        },
         () => stop(),
       )
       .finally(() => pendingWrites--);
@@ -538,16 +564,23 @@ export async function serveMcpStdio(
   async function execute(frame: QueuedFrame): Promise<void> {
     const live = () => [...frame.controllers.values()].some((c) => !c.signal.aborted);
     const batch = Array.isArray(frame.message);
+    const perMemberGate = batch && sdkServers.has(server);
 
     // Single requests and notification-only frames are cancelled by their one controller.
     const signal = batch ? undefined : frame.controllers.values().next().value?.signal;
     const context: McpRequestContext = { signal };
 
-    if (batch)
-      batchMemberSignals.set(context, (id) => frame.controllers.get(JSON.stringify(id))?.signal);
+    if (perMemberGate)
+      stdioBatchContext.set(context, {
+        signalFor: (id) => frame.controllers.get(JSON.stringify(id))?.signal,
+        gate: slotLimiter,
+        stopSignal: stopController.signal,
+      });
+
+    const slot = perMemberGate ? "ok" : await slotLimiter.acquire(signal ?? stopController.signal);
 
     try {
-      if (frame.controllers.size > 0 && !live()) return;
+      if (slot !== "ok" || (frame.controllers.size > 0 && !live())) return;
       const response = await server.handle(frame.message, context);
 
       if (response === undefined || stopped) return;
@@ -567,29 +600,10 @@ export async function serveMcpStdio(
 
       if (kept.length > 0) send(kept);
     } finally {
+      if (!perMemberGate && slot === "ok") slotLimiter.release();
+
       for (const [key, controller] of frame.controllers)
         if (controllers.get(key) === controller) controllers.delete(key);
-    }
-  }
-
-  function pump(): void {
-    while (!stopped) {
-      const frame = queue[0];
-
-      if (!frame || (activeWeight > 0 && activeWeight + frame.weight > maxInFlight)) return;
-      queue.shift();
-      queuedWeight -= frame.weight;
-      activeWeight += frame.weight;
-
-      const task = execute(frame)
-        .catch(() => {})
-        .finally(() => {
-          activeWeight -= frame.weight;
-          inFlight.delete(task);
-          pump();
-        });
-
-      inFlight.add(task);
     }
   }
 
@@ -611,19 +625,25 @@ export async function serveMcpStdio(
     const weight = Math.max(1, requests.length);
 
     // Cancellations apply immediately, even when the queue is full.
-    if (cancellations.length === members.length) {
+    if (members.length > 0 && cancellations.length === members.length) {
       cancellations.forEach(applyCancellation);
 
       return;
     }
 
-    if (activeWeight > 0 && activeWeight + queuedWeight + weight > maxInFlight + maxQueued) {
+    if (reserved + weight > maxInFlight + maxQueued) {
       cancellations.forEach(applyCancellation);
 
       // Notifications get no reply, not even Server busy.
       if (requests.length > 0) {
-        const id = isJsonObject(parsed) && isRequestId(parsed.id) ? parsed.id : null;
-        send(jsonRpcError(id, jsonRpcErrorCodes.serverBusy, "Server busy"));
+        const busy = (member: JsonValue) =>
+          jsonRpcError(
+            isJsonObject(member) && isRequestId(member.id) ? member.id : null,
+            jsonRpcErrorCodes.serverBusy,
+            "Server busy",
+          );
+
+        send(Array.isArray(parsed) ? requests.map(busy) : busy(parsed));
       }
 
       return;
@@ -642,9 +662,16 @@ export async function serveMcpStdio(
 
     // After tracking, so a cancellation in the same batch as its request still applies.
     cancellations.forEach(applyCancellation);
-    queue.push({ message: parsed, weight, controllers: frameControllers });
-    queuedWeight += weight;
-    pump();
+    reserved += weight;
+
+    const task = execute({ message: parsed, controllers: frameControllers })
+      .catch(() => {})
+      .finally(() => {
+        reserved -= weight;
+        inFlight.delete(task);
+      });
+
+    inFlight.add(task);
   }
 
   // Framing works on bytes, so maxMessageBytes is exact and malformed UTF-8 is a parse error.
@@ -724,10 +751,11 @@ export async function serveMcpStdio(
 
     if (!discarding && size > 0) dispatchFrame(Buffer.concat(parts, size));
 
-    while (!stopped && (inFlight.size > 0 || queue.length > 0))
+    while (!stopped && inFlight.size > 0)
       await Promise.race([Promise.all(inFlight), stoppedSignal]);
     await Promise.race([output, stoppedSignal]);
   } finally {
+    stop();
     options.signal?.removeEventListener("abort", stop);
   }
 }

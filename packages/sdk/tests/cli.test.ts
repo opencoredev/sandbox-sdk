@@ -483,7 +483,7 @@ describe("sandbox-sdk CLI", () => {
 
       writeFileSync(
         join(home, ".modal.toml"),
-        '[other]\ntoken_id = "ak-1"\n\n[main]\nactive = true\ntoken_id = "ak-2"\ntoken_secret = "as-2"\n',
+        '[other] # secondary\ntoken_id = "ak-1"\n\n[main] # work account\nactive = true # default\ntoken_id = "ak-2"\ntoken_secret = "as-2"\n',
       );
       expect(await modalReady({})).toBe(true);
       expect(await modalReady({ MODAL_PROFILE: "other" })).toBe(false);
@@ -528,5 +528,21 @@ describe("sandbox-sdk CLI", () => {
     expect(JSON.parse(interrupted.getStdout())).toMatchObject({
       result: { aborted: true, timedOut: false },
     });
+
+    // Fixed JSON envelope keys stay intact even if a registered secret matches an envelope key name.
+    const keySecret = makeIo({
+      env: { S: "stdout" },
+      providers: { memory: () => provider },
+    });
+
+    expect(
+      await runCli(
+        ["run", "--provider", "memory", "--secret-env", "S", "--json", "echo stdout-value"],
+        keySecret.io,
+      ),
+    ).toBe(0);
+    const parsed = JSON.parse(keySecret.getStdout());
+    expect(parsed.result.ok).toBe(true);
+    expect(parsed.result.stdout).toBe("[REDACTED]-value\n");
   });
 });

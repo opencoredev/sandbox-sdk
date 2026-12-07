@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { createSandbox, SandboxError } from "../src/index.js";
+import { createSandbox, SandboxError, withRetry } from "../src/index.js";
 import { memory } from "../src/memory.js";
 import type { Provider } from "../src/provider.js";
 import { shellProvider } from "./shell-provider.js";
@@ -279,5 +279,157 @@ describe("files.append, files.copy, files.move, files.chmod", () => {
     expect(await box.files.search("needle", { maxMatches: 1 })).toEqual([
       { path: "/workspace/b.txt", line: 1, text: "plain needle" },
     ]);
+  });
+
+  test("RPC directory move preserves existing destination on nested symlink, and RPC copy preserves read-only dir modes", async () => {
+    const base = memory();
+
+    const withNestedLink: Provider = {
+      ...base,
+      files: {
+        ...base.files,
+        list: async (id, path) => {
+          const entries = await base.files.list(id, path);
+
+          if (path === "/workspace/src/sub")
+            return [...entries, { path: `${path}/evil`, type: "symlink", size: 0, modifiedAt: 0 }];
+
+          return entries;
+        },
+      },
+    };
+
+    await using linkBox = await createSandbox(withNestedLink);
+    await linkBox.files.write({ "src/sub/ok.txt": "ok", "dest/keep.txt": "still-here" });
+    await expect(linkBox.files.move("src", "dest")).rejects.toMatchObject({
+      code: "invalid_argument",
+    });
+    expect(await linkBox.files.read("dest/keep.txt")).toBe("still-here");
+
+    await using box = await createSandbox(memory());
+    await box.files.write("ro/sub/file.txt", "data", { mode: 0o400 });
+    await box.files.chmod("ro/sub", 0o500);
+    await box.files.chmod("ro", 0o555);
+    await box.files.copy("ro", "ro-copy", { recursive: true });
+    expect(await box.files.read("ro-copy/sub/file.txt")).toBe("data");
+    expect((await box.run("stat -c %a ro-copy")).stdout.trim()).toBe("555");
+    expect((await box.run("stat -c %a ro-copy/sub")).stdout.trim()).toBe("500");
+    expect((await box.run("stat -c %a ro-copy/sub/file.txt")).stdout.trim()).toBe("400");
+  });
+
+  test("guest copy/move rejects destination subdir symlinks, handles read-only dirs and 255-byte names", async () => {
+    await using box = await createSandbox(await shellProvider());
+    await box.files.write({ "src/sub/file.txt": "payload", "outside/keep.txt": "orig" });
+    await box.run("mkdir -p /workspace/dest && ln -s /workspace/outside /workspace/dest/sub");
+
+    await expect(box.files.copy("src", "dest", { recursive: true })).rejects.toMatchObject({
+      code: "invalid_argument",
+    });
+    expect(await box.files.exists("outside/file.txt")).toBe(false);
+
+    // Read-only source directory tree copies cleanly and preserves final directory modes.
+    await box.files.write("ro/inner/a.txt", "secret", { mode: 0o400 });
+    await box.files.chmod("ro/inner", 0o500);
+    await box.files.chmod("ro", 0o555);
+
+    try {
+      await box.files.copy("ro", "ro-copy", { recursive: true });
+      expect(await box.files.read("ro-copy/inner/a.txt")).toBe("secret");
+      expect((await box.run("stat -c %a /workspace/ro-copy")).stdout.trim()).toBe("555");
+      expect((await box.run("stat -c %a /workspace/ro-copy/inner")).stdout.trim()).toBe("500");
+    } finally {
+      await box.run("chmod -R 700 /workspace/ro /workspace/ro-copy 2>/dev/null || true");
+    }
+
+    // Valid 255-byte filenames work in guest copy and move without ENAMETOOLONG.
+    const longFile = "a".repeat(255);
+    const longDir = "d".repeat(255);
+    await box.files.write("short.txt", "long-ok");
+    await box.files.copy("short.txt", longFile);
+    expect(await box.files.read(longFile)).toBe("long-ok");
+
+    await box.files.write({ [`${longDir}/old.txt`]: "old", "newdir/fresh.txt": "fresh" });
+    await box.files.move("newdir", longDir);
+    expect(await box.files.read(`${longDir}/fresh.txt`)).toBe("fresh");
+  });
+
+  test("RPC append wraps retryable post-write chmod failure as non-retryable outcome_unknown", async () => {
+    const base = memory();
+
+    const flakyChmod: Provider = {
+      ...base,
+      files: {
+        ...base.files,
+        writeSupportsMode: false,
+        chmod: async () => {
+          throw new SandboxError("transient chmod failure", {
+            code: "unavailable",
+            retryable: true,
+          });
+        },
+      },
+    };
+
+    await using box = await createSandbox(flakyChmod);
+    let attempts = 0;
+
+    await expect(
+      withRetry(
+        () => {
+          attempts++;
+
+          return box.files.append("audit.log", "once\n", { mode: 0o600 });
+        },
+        { attempts: 3, baseDelayMs: 0 },
+      ),
+    ).rejects.toMatchObject({ code: "outcome_unknown", retryable: false });
+
+    expect(attempts).toBe(1);
+    expect(await box.files.read("audit.log")).toBe("once\n");
+  });
+
+  test("recursive copy into an ancestor directory rejects with invalid_argument on guest and RPC without overwriting source", async () => {
+    for (const provider of [await shellProvider(), memory()]) {
+      await using box = await createSandbox(provider);
+      await box.files.write({
+        "app/staging/config.json": "staging",
+        "app/staging/staging/config.json": "production",
+      });
+
+      await expect(box.files.copy("app/staging", "app", { recursive: true })).rejects.toMatchObject(
+        { code: "invalid_argument" },
+      );
+      expect(await box.files.read("app/staging/config.json")).toBe("staging");
+    }
+  });
+
+  test("failed RPC directory move preserves existing destination when a source file is unreadable", async () => {
+    const posix = await shellProvider();
+
+    const rpcPosix: Provider = {
+      ...posix,
+      files: {
+        ...posix.files,
+        checkpoints: "files",
+      },
+    };
+
+    await using box = await createSandbox(rpcPosix);
+    await box.files.write({
+      "current-release/config.json": "known good",
+      "next-release/config.json": "candidate",
+    });
+
+    await box.files.chmod("next-release/config.json", 0o000);
+
+    try {
+      await expect(box.files.move("next-release", "current-release")).rejects.toMatchObject({
+        code: "provider",
+      });
+      expect(await box.files.read("current-release/config.json")).toBe("known good");
+      expect(await box.files.exists("next-release/config.json")).toBe(true);
+    } finally {
+      await box.files.chmod("next-release/config.json", 0o600);
+    }
   });
 });

@@ -624,3 +624,51 @@ test("hardening R11: per-stream marker preservation, linear non-secret floods, q
     message: expect.stringContaining("Invalid adapter capabilities"),
   });
 });
+
+test("box.start aborts before or during pending secret recovery without running recovery or launching", async () => {
+  const base = memory();
+  let recoveryCalls = 0;
+  let releaseRecovery: (() => void) | undefined;
+
+  const provider: Provider = {
+    ...base,
+    readSecretEnvironment: async (id) => {
+      recoveryCalls++;
+
+      if (releaseRecovery) {
+        const unblock = releaseRecovery;
+        await new Promise<void>((resolve) => {
+          releaseRecovery = () => {
+            unblock();
+            resolve();
+          };
+        });
+      }
+
+      return base.readSecretEnvironment?.(id);
+    },
+  };
+
+  await using created = await createSandbox(provider, { secrets: { TOKEN: "sec-123" } });
+  await using connected = await connectSandbox(provider, created.id);
+  recoveryCalls = 0;
+
+  // Pre-aborted signal rejects before touching remote secret recovery.
+  await expect(
+    connected.start("echo hi", { name: "pre-aborted", signal: AbortSignal.abort() }),
+  ).rejects.toMatchObject({ code: "aborted" });
+  expect(recoveryCalls).toBe(0);
+
+  // Signal aborting while recovery is in flight rejects promptly and does not start the process.
+  releaseRecovery = () => {};
+
+  const controller = new AbortController();
+  const pending = connected.start("echo hi", { name: "mid-recovery", signal: controller.signal });
+  setTimeout(() => controller.abort(), 20);
+
+  await expect(pending).rejects.toMatchObject({ code: "aborted" });
+  expect(recoveryCalls).toBe(1);
+  releaseRecovery();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(await created.processes()).toEqual([]);
+});

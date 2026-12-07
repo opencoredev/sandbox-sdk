@@ -366,7 +366,7 @@ if src==dest:
  sys.exit(0)
 if stat.S_ISDIR(sst.st_mode):
  if not rec:sys.exit(8)
- if dest==src or dest.startswith(src.rstrip("/")+"/"):sys.exit(9)
+ if dest.startswith(src.rstrip("/")+"/") or src.startswith(dest.rstrip("/")+"/"):sys.exit(9)
 try:dst=os.lstat(dest)
 except FileNotFoundError:dst=None
 except Exception:sys.exit(70)
@@ -377,7 +377,7 @@ if dst is not None:
 def copy_file(s,d,st):
  parent=os.path.dirname(d)
  if parent:os.makedirs(parent,exist_ok=True)
- tmp="%s/.%s.%s.sdk-cp"%(parent or ".",os.path.basename(d),os.urandom(6).hex())
+ tmp="%s/.sbx-tmp-%s"%(parent or ".",os.urandom(6).hex())
  fd=os.open(tmp,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
  try:
   with os.fdopen(fd,"wb") as out,open(s,"rb") as inp:
@@ -399,24 +399,38 @@ def walk(s,d):
  for name in os.listdir(s):
   sp=os.path.join(s,name);dp=os.path.join(d,name);st=os.lstat(sp)
   if stat.S_ISLNK(st.st_mode):sys.exit(4)
+  try:ex=os.lstat(dp)
+  except FileNotFoundError:ex=None
+  if ex is not None and stat.S_ISLNK(ex.st_mode):sys.exit(4)
   if stat.S_ISDIR(st.st_mode):
+   if ex is not None and not stat.S_ISDIR(ex.st_mode):sys.exit(7)
    items.append(("d",sp,dp,st));walk(sp,dp)
   elif stat.S_ISREG(st.st_mode):
+   if ex is not None and stat.S_ISDIR(ex.st_mode):sys.exit(7)
    items.append(("f",sp,dp,st))
   else:sys.exit(5)
 walk(src,dest)
-os.makedirs(dest,exist_ok=True)
-os.chmod(dest,stat.S_IMODE(sst.st_mode))
+dirs=[(dest,stat.S_IMODE(sst.st_mode))]
+if dst is None:
+ parent=os.path.dirname(dest)
+ if parent:os.makedirs(parent,exist_ok=True)
+ os.mkdir(dest,0o700)
+else:os.chmod(dest,stat.S_IMODE(dst.st_mode)|0o700)
 for kind,sp,dp,st in items:
  if kind=="d":
-  os.makedirs(dp,exist_ok=True);os.chmod(dp,stat.S_IMODE(st.st_mode))
- else:
-  try:
-   ex=os.lstat(dp)
+  if os.path.islink(dp):sys.exit(4)
+  try:ex=os.lstat(dp)
+  except FileNotFoundError:ex=None
+  if ex is None:os.mkdir(dp,0o700)
+  else:
    if stat.S_ISLNK(ex.st_mode):sys.exit(4)
-   if stat.S_ISDIR(ex.st_mode):sys.exit(7)
-  except FileNotFoundError:pass
-  copy_file(sp,dp,st)`;
+   if not stat.S_ISDIR(ex.st_mode):sys.exit(7)
+   os.chmod(dp,stat.S_IMODE(ex.st_mode)|0o700)
+  dirs.append((dp,stat.S_IMODE(st.st_mode)))
+ else:
+  if os.path.islink(dp):sys.exit(4)
+  copy_file(sp,dp,st)
+for dp,mode in reversed(dirs):os.chmod(dp,mode)`;
 
 // Atomic guest move: os.replace on same filesystem (preserving inode & mode), EXDEV fallback preserving mode.
 // Exit codes: 0 ok, 2 missing src, 4 symlink, 5 special, 6 exists (!overwrite), 7 type mismatch, 9 overlap, 70 fallback, 71 copied but failed to remove src.
@@ -456,7 +470,7 @@ if parent:os.makedirs(parent,exist_ok=True)
 bak=None
 try:
  if dst is not None and stat.S_ISDIR(dst.st_mode):
-  bak="%s/.%s.%s.sdk-mv"%(parent or ".",os.path.basename(dest),os.urandom(6).hex())
+  bak="%s/.sbx-mv-%s"%(parent or ".",os.urandom(6).hex())
   os.replace(dest,bak)
  os.replace(src,dest)
  if bak is not None:
@@ -473,8 +487,13 @@ if stat.S_ISREG(sst.st_mode):
  try:os.unlink(src)
  except Exception:sys.exit(71)
 else:
+ for root,dnames,fnames in os.walk(src):
+  for name in dnames+fnames:
+   st=os.lstat(os.path.join(root,name))
+   if stat.S_ISLNK(st.st_mode):sys.exit(4)
+   if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):sys.exit(5)
  if dst is not None and stat.S_ISDIR(dst.st_mode):
-  bak="%s/.%s.%s.sdk-mv"%(parent or ".",os.path.basename(dest),os.urandom(6).hex())
+  bak="%s/.sbx-mv-%s"%(parent or ".",os.urandom(6).hex())
   os.replace(dest,bak)
  try:
   shutil.copytree(src,dest,symlinks=False)
@@ -801,7 +820,11 @@ export function makeFiles(
     if (mode !== undefined && !fs.writeSupportsMode) await applyMode([dest], mode);
   }
 
-  async function copyTreeRpc(src: string, dest: string) {
+  async function copyTreeRpc(
+    src: string,
+    dest: string,
+    options: { rootMode?: number; replaceDest?: boolean } = {},
+  ) {
     const entries: { kind: "dir" | "file"; src: string; dest: string; mode?: number }[] = [];
 
     async function collect(s: string, d: string) {
@@ -811,26 +834,55 @@ export function makeFiles(
         if (entry.type === "symlink") invalid("Copying symlinks is unsupported");
 
         if (entry.type === "directory") {
-          entries.push({ kind: "dir", src: entry.path, dest: nextDest });
+          entries.push({ kind: "dir", src: entry.path, dest: nextDest, mode: entry.mode });
           await collect(entry.path, nextDest);
         } else entries.push({ kind: "file", src: entry.path, dest: nextDest, mode: entry.mode });
       }
     }
 
     await collect(src, dest);
+
+    const payloads = new Map<string, Uint8Array>();
+
+    if (options.replaceDest) {
+      for (const item of entries)
+        if (item.kind === "file") payloads.set(item.src, await fs.read(id, item.src));
+      await fs.remove(id, dest, { recursive: true });
+    }
+
     await fs.mkdir(id, dest);
 
+    const dirModes: { path: string; mode: number }[] = [];
+
+    if (options.rootMode !== undefined) dirModes.push({ path: dest, mode: options.rootMode });
+
     for (const item of entries) {
-      if (item.kind === "dir") await fs.mkdir(id, item.dest);
-      else {
+      if (item.kind === "dir") {
+        const existing = await statOptional(item.dest);
+
+        if (existing?.type === "symlink") invalid("Destination path is a symlink");
+
+        if (existing && existing.type !== "directory")
+          invalid("Cannot overwrite a file with a directory");
+
+        if (!existing) await fs.mkdir(id, item.dest);
+
+        if (item.mode !== undefined) dirModes.push({ path: item.dest, mode: item.mode });
+      } else {
         const existing = await statOptional(item.dest);
 
         if (existing?.type === "symlink") invalid("Destination path is a symlink");
 
         if (existing?.type === "directory") invalid("Cannot overwrite a directory with a file");
-        await writeCopy(item.dest, await fs.read(id, item.src), item.mode);
+        await writeCopy(
+          item.dest,
+          payloads.get(item.src) ?? (await fs.read(id, item.src)),
+          item.mode,
+        );
       }
     }
+
+    for (const entry of dirModes.reverse()) await applyMode([entry.path], entry.mode);
   }
 
   async function list(
@@ -1194,7 +1246,21 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
             if (!fs.writeCreatesParents) await fs.mkdir(id, posix.dirname(dest));
             await fs.write(id, dest, combined, options);
 
-            if (mode !== undefined && !fs.writeSupportsMode) await applyMode([dest], mode);
+            if (mode !== undefined && !fs.writeSupportsMode) {
+              try {
+                await applyMode([dest], mode);
+              } catch (error) {
+                const normalized = redactor.error(error, provider.name, id);
+
+                if (normalized.retryable)
+                  throw new SandboxError(
+                    `File append outcome unknown at ${path}. Bytes were appended, but applying mode failed. Inspect the file before retrying.`,
+                    { code: "outcome_unknown", cause: normalized },
+                  );
+
+                throw normalized;
+              }
+            }
           });
         }),
       ),
@@ -1233,7 +1299,7 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
             if (exitCode === 8)
               invalid(`Source ${source} is a directory. Pass { recursive: true } to copy it`);
 
-            if (exitCode === 9) invalid("Cannot copy a directory into itself");
+            if (exitCode === 9) invalid("Cannot copy a directory into or over its own hierarchy");
 
             if (!canGuestFallback(exitCode))
               throw guestOutcomeUnknown("File copy", target, exitCode);
@@ -1255,7 +1321,8 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
             if (!recursive)
               invalid(`Source ${source} is a directory. Pass { recursive: true } to copy it`);
 
-            if (isSameOrInside(src, dest)) invalid("Cannot copy a directory into itself");
+            if (isSameOrInside(src, dest) || isSameOrInside(dest, src))
+              invalid("Cannot copy a directory into or over its own hierarchy");
           }
 
           const destStat = await statOptional(dest);
@@ -1270,7 +1337,7 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
           }
 
           if (srcStat.type === "directory") {
-            await copyTreeRpc(src, dest);
+            await copyTreeRpc(src, dest, { rootMode: srcStat.mode });
 
             return;
           }
@@ -1351,8 +1418,10 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
           }
 
           if (srcStat.type === "directory") {
-            if (destStat) await fs.remove(id, dest, { recursive: true });
-            await copyTreeRpc(src, dest);
+            await copyTreeRpc(src, dest, {
+              rootMode: srcStat.mode,
+              replaceDest: Boolean(destStat),
+            });
           } else {
             await writeCopy(dest, await fs.read(id, src), srcStat.mode);
           }

@@ -610,9 +610,22 @@ export function makeProcesses(
           if (hook) await hook.stop({ graceMs: options.graceMs ?? 1000 });
           // pid 0: no launcher recorded a process, so there is no group to signal.
           else if (current.pid > 0) {
-            await exec(`kill -TERM -${current.pid} 2>/dev/null || true`);
+            const term = await exec(`kill -TERM -${current.pid} || true`);
+
+            if (term.timedOut || term.exitCode !== 0)
+              throw new SandboxError(
+                `Process stop outcome unknown. Could not confirm SIGTERM for ${name} (pid ${current.pid}). Check whether it is still running before retrying.`,
+                { code: "outcome_unknown" },
+              );
+
             await delay(options.graceMs ?? 1000);
-            await exec(`kill -KILL -${current.pid} 2>/dev/null || true`);
+            const killed = await exec(`kill -KILL -${current.pid} || true`);
+
+            if (killed.timedOut || killed.exitCode !== 0)
+              throw new SandboxError(
+                `Process stop outcome unknown. Could not confirm SIGKILL for ${name} (pid ${current.pid}). Check whether it is still running before retrying.`,
+                { code: "outcome_unknown" },
+              );
           }
 
           if (!(await files.exists(`${dir}/exit`))) await files.write(`${dir}/exit`, "143");
@@ -1172,10 +1185,9 @@ export function makeProcesses(
               await files.write(`${dir}/exit`, String(result.exitCode ?? 137));
               controller?.state(result.exitCode === 0 ? "exited" : "failed");
             })
-            .catch(async () => {
-              // Nothing awaits this chain. Record exit 1 if the sandbox still takes writes.
-              await files.write(`${dir}/exit`, "1").catch(() => {});
-              controller?.state("failed");
+            .catch(() => {
+              // Do not write a synthetic exit code on a watch/transport error: the process may
+              // still be alive in the sandbox and must stay stoppable via stop().
             });
         } else if (launched) {
           // No resident daemon: a detached process group writes durable records itself.
@@ -1260,9 +1272,9 @@ export function makeProcesses(
                   if (!(await files.exists(`${dir}/exit`)))
                     await files.write(`${dir}/exit`, String(result.exitCode ?? 137));
                 })
-                .catch(async () => {
-                  // Nothing awaits this chain. Record exit 1 if the sandbox still takes writes.
-                  await files.write(`${dir}/exit`, "1").catch(() => {});
+                .catch(() => {
+                  // Do not write a synthetic exit code on a watch/transport error: the process may
+                  // still be alive in the sandbox and must stay stoppable via stop().
                 });
             } else {
               // Without readiness, wait up to ~100 ms in the guest for a command that exits at once.
