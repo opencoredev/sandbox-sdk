@@ -295,7 +295,7 @@ export type E2BProvider = Provider<E2BNative, E2BCapability, { e2b: E2BExtension
   /** The E2B API with this provider's credentials and no sandbox bound, for account calls such as `GET /templates`. */
   readonly api: NativeApi<E2BPlane, E2BClientSdk>;
   buildTemplate(spec: E2BTemplateSpec, options: TemplateBuildOptions): Promise<TemplateInfo>;
-} & Required<Pick<Provider, "terminal" | "deleteSnapshot">>;
+} & Required<Pick<Provider, "terminal" | "deleteSnapshot" | "deleteTemplate">>;
 
 /** The options that choose where an E2B adapter connects and as whom. */
 export type E2BConnection = Pick<E2BOptions, "apiKey" | "domain">;
@@ -1510,6 +1510,21 @@ export function e2b(options: E2BOptions = {}): E2BProvider {
             method: "DELETE",
             path: "/templates/{id}",
             params: { id: snapshotId },
+          });
+
+          return true;
+        } catch (cause) {
+          if (cause instanceof SandboxError && cause.code === "not_found") return false;
+          throw cause;
+        }
+      }),
+    deleteTemplate: (templateId) =>
+      call(undefined, async () => {
+        try {
+          await http.request({
+            method: "DELETE",
+            path: "/templates/{id}",
+            params: { id: templateId },
           });
 
           return true;

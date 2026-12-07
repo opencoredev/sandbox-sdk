@@ -68,7 +68,7 @@ console.log(result.stdout);
 | Pause and resume               | No      | Modal sandboxes can't stop and run again                        |
 | Snapshots                      | Partial | File system only, as an image; with `expiresInMs`               |
 | Snapshot deletion              | Yes     | `deleteSnapshot()`                                              |
-| Templates                      | Yes     | `buildTemplate()` builds a Modal image                          |
+| Templates                      | Yes     | `buildTemplate()` and `deleteTemplate()` on Modal images        |
 | Machine size                   | Partial | Presets or exact CPU and memory; no disk setting                |
 | Network policy                 | Yes     | `"none"`, or an allow list of domains, wildcards, IPs and CIDRs |
 | Hard lifetime (`timeoutMs`)    | Yes     | Whole seconds, up to 24 hours                                   |
@@ -130,7 +130,7 @@ const template = await buildTemplate(provider, {
 await using fromTemplate = await createSandbox(provider, { from: template.id });
 ```
 
-`buildTemplate()` turns `run` steps into Dockerfile `RUN` layers on `image` (default: the factory's `image`) and waits for Modal to build them. `env` applies to the build steps only. Modal caches built layers, so building the same steps again takes seconds. A template has no size; pass `size` to `createSandbox` instead, or `buildTemplate()` fails with `unsupported`. `timeoutMs` and `signal` stop the wait, though Modal may finish the image anyway, and Modal's JavaScript SDK reports no build logs, so `onLog` is never called. Snapshots and templates are both images, so `deleteSnapshot()` deletes either.
+`buildTemplate()` turns `run` steps into Dockerfile `RUN` layers on `image` (default: the factory's `image`) and waits for Modal to build them. `env` applies to the build steps only. Modal caches built layers, so building the same steps again takes seconds. A template has no size; pass `size` to `createSandbox` instead, or `buildTemplate()` fails with `unsupported`. `timeoutMs` and `signal` stop the wait, though Modal may finish the image anyway, and Modal's JavaScript SDK reports no build logs, so `onLog` is never called. Delete a built template with `deleteTemplate(provider, template.id)` (resolves `false` when already gone).
 
 ## Size, network, region, and lifetime
 

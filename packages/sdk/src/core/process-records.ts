@@ -63,7 +63,8 @@ export function parseRestartRecord(text: string, name: string): RestartRecord {
 
   // A log pattern is stored as its source and flags.
   if (isJsonObject(readiness)) {
-    const { log, flags, port, http } = readiness;
+    const { log, flags, port, http, from } = readiness;
+    const readinessFrom = from === "preview" || from === "sandbox" ? from : undefined;
 
     if (isString(log)) {
       try {
@@ -71,11 +72,13 @@ export function parseRestartRecord(text: string, name: string): RestartRecord {
       } catch {
         invalid("Invalid process restart record");
       }
-    } else if (isNumber(port)) options.ready = { port };
-    else if (isJsonObject(http) && isNumber(http.port))
-      options.ready = {
-        http: { port: http.port, path: isString(http.path) ? http.path : undefined },
-      };
+    } else if (isNumber(port)) {
+      options.ready = readinessFrom === undefined ? { port } : { port, from: readinessFrom };
+    } else if (isJsonObject(http) && isNumber(http.port)) {
+      const target = { port: http.port, path: isString(http.path) ? http.path : undefined };
+      options.ready =
+        readinessFrom === undefined ? { http: target } : { http: target, from: readinessFrom };
+    }
   }
 
   return { command: isString(command) ? command : undefined, options };
