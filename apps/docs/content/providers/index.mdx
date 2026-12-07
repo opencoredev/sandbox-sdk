@@ -2,7 +2,7 @@
 title: Compare providers
 sidebar:
   label: Compare providers
-description: Compare Local with Docker or agentOS, E2B, Vercel Sandbox, Modal, Baseten, Daytona, Upstash Box, Railway, Boat, Sandboxer, Luxor, Superserve, boxd, Freestyle, Instabox, Archil, Maritime, Styne, Microsandbox, Buddy, Agent 37, and Memory side by side. Factories, credentials, and what each one is best for.
+description: Compare Local with Docker or agentOS, E2B, Vercel Sandbox, Modal, Baseten, Beam, Daytona, Upstash Box, Railway, Boat, Sandboxer, Luxor, Superserve, boxd, Freestyle, Instabox, Archil, Maritime, Styne, Microsandbox, Buddy, Agent 37, and Memory side by side. Factories, credentials, and what each one is best for.
 ---
 
 A provider is where sandboxes actually run. You pick one by importing its factory from a subpath and passing it to `createSandbox`. The rest of your code stays the same when you switch.
@@ -30,6 +30,7 @@ Not sure where to start? [Choose a provider](/getting-started/choose-a-provider)
 | <img src="/integrations/vercel.svg" alt="" /> [Vercel Sandbox](/providers/vercel)           | `vercel()` from `/vercel`             | OIDC, or `VERCEL_TOKEN`, `VERCEL_TEAM_ID`, `VERCEL_PROJECT_ID` | Apps deployed on Vercel                                             |
 | <img src="/integrations/modal.svg" alt="" /> [Modal](/providers/modal)                      | `modal()` from `/modal`               | `MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET`                         | Exact keys, per-second CPU and memory sizing, image templates       |
 | <img src="/integrations/baseten.svg" alt="" /> [Baseten](/providers/baseten)                | `baseten()` from `/baseten`           | `BASETEN_API_KEY`                                              | Exact keys, automatic standby that keeps memory                     |
+| [Beam](/providers/beam)                                                                     | `beam()` from `/beam`                 | `BEAM_TOKEN`, `BEAM_WORKSPACE_ID`                              | Whole-vCPU and MiB sizes, memory snapshots, public previews         |
 | <img src="/integrations/instabox.svg" alt="" /> [Instabox](/providers/instabox)             | `instabox()` from `/instabox`         | `INSTABOX_API_KEY`                                             | Firecracker machines, pause with memory, snapshots                  |
 | [Archil](/providers/archil)                                                                 | `archil()` from `/archil`             | `ARCHIL_API_KEY`                                               | Exact keys, pause with memory, a terminal, sizes up to 32 vCPUs     |
 | <img src="/integrations/maritime.svg" alt="" /> [Maritime](/providers/maritime)             | `maritime()` from `/maritime`         | `MARITIME_API_KEY`                                             | Per-second VMs, private previews by URL token, snapshots            |
@@ -48,7 +49,7 @@ Not sure where to start? [Choose a provider](/getting-started/choose-a-provider)
 | <img src="/integrations/freestyle.svg" alt="" /> [Freestyle](/providers/freestyle)          | `freestyle()` from `/freestyle`       | `FREESTYLE_API_KEY`                                            | Persistent VMs, default-deny firewall, memory snapshots             |
 | <img src="/integrations/memory.svg" alt="" /> [Memory](/providers/memory)                   | `memory()` from `/memory`             | None                                                           | Unit tests                                                          |
 
-The latest npm release, 1.5.0, ships every provider above. It also ships a Beam adapter (`/beam`), which needs `@beamcloud/beam-js@^1.1.6` and has no page or Peer packages row here yet.
+The latest npm release, 1.5.0, ships every provider above.
 
 ## What each provider supports
 
@@ -76,6 +77,10 @@ Exact providers guarantee that concurrent `createSandbox` calls with the same `k
   <Card title="Baseten" href="/providers/baseten" icon="/integrations/baseten.svg">
     Sandboxes with exact keys that go on standby by themselves and keep memory, files, and
     processes.
+  </Card>
+  <Card title="Beam" href="/providers/beam" icon="zap">
+    Containers with custom CPU and memory sizes, public preview URLs, hard lifetimes, and memory
+    snapshots.
   </Card>
   <Card title="Instabox" href="/providers/instabox" icon="/integrations/instabox.svg">
     Firecracker machines with a persistent disk that pause with memory and take snapshots.

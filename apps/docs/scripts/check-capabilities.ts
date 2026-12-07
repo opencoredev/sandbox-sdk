@@ -35,6 +35,7 @@ import {
 } from "../../../packages/sdk/src/providers/agentos/provider.ts";
 import { createArchilProvider } from "../../../packages/sdk/src/providers/archil/provider.ts";
 import { createBasetenProvider } from "../../../packages/sdk/src/providers/baseten/provider.ts";
+import { createBeamProvider } from "../../../packages/sdk/src/providers/beam/provider.ts";
 import { boat } from "../../../packages/sdk/src/providers/boat/index.ts";
 import { createBoxdProvider } from "../../../packages/sdk/src/providers/boxd/provider.ts";
 import { daytona } from "../../../packages/sdk/src/providers/daytona/index.ts";
@@ -118,6 +119,10 @@ const subjects: readonly Subject[] = [
   {
     column: "Baseten",
     build: () => createBasetenProvider({ apiKey: offlineKey }, stubTransport),
+  },
+  {
+    column: "Beam",
+    build: () => createBeamProvider({ token: offlineKey, workspaceId: offlineKey }, stubTransport),
   },
   {
     column: "Daytona",

@@ -1,0 +1,235 @@
+---
+title: Beam
+seo:
+  title: Beam Sandboxes SDK in TypeScript
+description: Use Beam Sandboxes from TypeScript through @beamcloud/beam-js and Beam's gateway with one portable API. Memory snapshots, custom CPU and memory sizes, hard lifetimes, and public previews.
+---
+
+`beam()` runs each sandbox as a Beam Sandbox container. Fresh creates go through `@beamcloud/beam-js` to prepare the image stub and allocate the container, and every other call talks to Beam's HTTP gateway directly.
+
+With `@opencoredev/sandbox-sdk` you call `createSandbox(beam())` and then `box.run`, `box.files`, `box.preview` and `box.snapshot`, and the same code runs on E2B or Modal when you swap the factory. Beam has no pause, no network policy, no idle timeout, no disk size and no terminal through this API. The [capability matrix](/reference/capabilities) lists what differs per provider, and [`box.native`](/reference/native) calls Beam's gateway directly when you need the rest.
+
+## Install
+
+<Tabs hash={false}>
+  <Tab title="npm">
+
+```bash
+npm install @opencoredev/sandbox-sdk "@beamcloud/beam-js@^1.1.6"
+```
+
+  </Tab>
+  <Tab title="pnpm">
+
+```bash
+pnpm add @opencoredev/sandbox-sdk "@beamcloud/beam-js@^1.1.6"
+```
+
+  </Tab>
+  <Tab title="yarn">
+
+```bash
+yarn add @opencoredev/sandbox-sdk "@beamcloud/beam-js@^1.1.6"
+```
+
+  </Tab>
+  <Tab title="bun">
+
+```bash
+bun add @opencoredev/sandbox-sdk "@beamcloud/beam-js@^1.1.6"
+```
+
+  </Tab>
+</Tabs>
+
+The adapter is written against `@beamcloud/beam-js` 1.1.6 and accepts `^1.1.6`. Set `BEAM_TOKEN` and `BEAM_WORKSPACE_ID` on your server, or pass `beam({ token, workspaceId })`. Keep both out of browser bundles.
+
+## Quickstart
+
+```ts
+import { createSandbox } from "@opencoredev/sandbox-sdk";
+import { beam } from "@opencoredev/sandbox-sdk/beam";
+
+await using box = await createSandbox(beam(), {
+  size: "small",
+  timeoutMs: 30 * 60_000,
+});
+const result = await box.run("cat /etc/os-release");
+console.log(result.stdout);
+```
+
+`await using` stops the sandbox when the block ends. `timeoutMs` sets the sandbox's lifetime in milliseconds (rounded up to whole seconds), so Beam stops it 30 minutes after creation if your process dies first.
+
+## What it supports
+
+| Feature                        | Support     | Notes                                                              |
+| ------------------------------ | ----------- | ------------------------------------------------------------------ |
+| Commands and streaming         | Partial     | Output arrives when the command finishes; needs `python3`          |
+| Files                          | Yes         | Uploads over 4 MiB and downloads at or over 4 MiB move in pieces   |
+| Background processes           | Yes         |                                                                    |
+| Preview URLs                   | Yes         | Public `https://` URLs; no ports to declare                        |
+| Pause and resume               | No          |                                                                    |
+| Snapshots                      | Yes         | Memory snapshots; never expire and cannot be deleted               |
+| Templates                      | No          | Pass a registry image with `image`                                 |
+| Machine size                   | Partial     | Presets, or whole vCPUs and whole MiB; no disk setting             |
+| Network policy                 | No          | Outbound access is always on                                       |
+| Hard lifetime (`timeoutMs`)    | Yes         | Whole seconds from creation; defaults to `keepWarmSeconds` (3600s) |
+| Idle timeout (`idleTimeoutMs`) | No          | Use `timeoutMs` instead                                            |
+| Keys                           | Best-effort | Stored in a guest marker file; concurrent creates can race         |
+| Terminal                       | No          |                                                                    |
+
+## Run commands
+
+Await `box.run` for the result. Iterating works too, though output is paged from guest disk after the command exits, so chunks arrive when the command finishes rather than live.
+
+```ts
+import { createSandbox } from "@opencoredev/sandbox-sdk";
+import { beam } from "@opencoredev/sandbox-sdk/beam";
+
+await using box = await createSandbox(beam(), { size: "small" });
+const result = await box.run("ls -la", { cwd: "/tmp", timeoutMs: 30_000 });
+console.log(result.exitCode, result.stdout);
+
+for await (const chunk of box.run("echo one; echo two")) {
+  process.stdout.write(chunk.text);
+}
+```
+
+The default image is `node:22-bookworm`, Debian with glibc, Node.js 22 and `python3`. Commands run under a Python supervisor through `sh -c`, so any custom `image` needs `python3`. Because Beam's exec endpoint has no stdin, command payloads over 96 KiB are uploaded to a temporary file and redirected in. A timeout or abort kills the command's process group, or throws `outcome_unknown` if the SDK cannot confirm the stop.
+
+## Files
+
+```ts
+import { createSandbox } from "@opencoredev/sandbox-sdk";
+import { beam } from "@opencoredev/sandbox-sdk/beam";
+
+await using box = await createSandbox(beam(), { size: "small" });
+await box.files.write("notes/todo.txt", "ship the docs\n");
+console.log(await box.files.read("notes/todo.txt"));
+console.log(await box.files.list("notes"));
+```
+
+Beam's gateway rejects large single-request uploads (around 10 MiB) and downloads of 4 MiB or more (gRPC's 4 MiB message limit). The adapter splits uploads over 4 MiB into 4 MiB pieces joined in the guest, and copies downloads that hit the cap into 3 MiB pieces in the guest before downloading them. Byte-range reads run through `python3` in the guest.
+
+## Background processes and previews
+
+`box.preview(port)` asks Beam's gateway to expose the port and returns its public `https://` URL. Nothing needs to be declared at creation.
+
+```ts
+import { createSandbox } from "@opencoredev/sandbox-sdk";
+import { beam } from "@opencoredev/sandbox-sdk/beam";
+
+await using box = await createSandbox(beam(), {
+  size: "small",
+  timeoutMs: 30 * 60_000,
+});
+await box.start("python3 -m http.server 8000", { name: "web", ready: { port: 8000 } });
+const preview = await box.preview(8000);
+console.log(preview.url);
+```
+
+Anyone with the URL can open it, so add authentication in your app when the preview is private.
+
+## Snapshots
+
+`box.snapshot()` takes a Beam memory snapshot and returns its checkpoint ID. Pass that ID as `from` to create a new sandbox from the saved state.
+
+```ts
+import { createSandbox } from "@opencoredev/sandbox-sdk";
+import { beam } from "@opencoredev/sandbox-sdk/beam";
+
+const provider = beam();
+await using box = await createSandbox(provider, { size: "small" });
+await box.files.write("/workspace/state.txt", "saved\n");
+
+const { id } = await box.snapshot();
+await using copy = await createSandbox(provider, { from: id });
+console.log(await copy.files.read("/workspace/state.txt"));
+```
+
+- Beam memory snapshots never expire and cannot be deleted through Beam's API. `deleteSnapshot()` is a type error, and passing a positive `expiresInMs` to `box.snapshot()` fails with `unsupported` (`expiresInMs: 0` is accepted).
+- Restoring a snapshot always runs at the snapshot's own CPU and memory size. Passing `size` with `from` fails with `unsupported`.
+- Beam restores a snapshot with the source container's remaining lifetime and files. The adapter rewrites the guest marker and env files for the new sandbox and updates its TTL to the new sandbox's lifetime.
+
+## Size and lifetime
+
+| Preset   | vCPUs | Memory   |
+| -------- | ----- | -------- |
+| `small`  | 1     | 2048 MiB |
+| `medium` | 2     | 4096 MiB |
+| `large`  | 4     | 8192 MiB |
+
+Without `size`, the adapter uses Beam's TypeScript SDK default of 1 vCPU and 128 MiB of memory. Pass a preset or an exact size when your workload needs more than 128 MiB.
+
+An exact `size` takes whole vCPUs (at least 1) and whole MiB, such as `{ cpu: 2, memoryMb: 4096 }`. Fractional values and `diskGb` fail with `unsupported`.
+
+```ts
+import { createSandbox } from "@opencoredev/sandbox-sdk";
+import { beam } from "@opencoredev/sandbox-sdk/beam";
+
+await using box = await createSandbox(beam(), {
+  size: { cpu: 2, memoryMb: 4096 },
+  timeoutMs: 60 * 60_000,
+});
+```
+
+`timeoutMs` sets the container's hard lifetime, rounded up to whole seconds (minimum 1 second), counted from creation. Beam stops the container when it runs out. When you omit `timeoutMs`, the adapter uses `keepWarmSeconds` from `beam()`, which defaults to `3600` seconds (1 hour) instead of Beam's own 60-second default.
+
+`idleTimeoutMs` fails with `unsupported`; use `timeoutMs` instead. `network` accepts only `"all"`, the default. `"none"` and allow lists fail with `unsupported`.
+
+## Configuration
+
+| Option             | Type     | Default                  | Env var             |
+| ------------------ | -------- | ------------------------ | ------------------- |
+| `token`            | `string` |                          | `BEAM_TOKEN`        |
+| `workspaceId`      | `string` |                          | `BEAM_WORKSPACE_ID` |
+| `image`            | `string` | `node:22-bookworm`       |                     |
+| `keepWarmSeconds`  | `number` | `3600` (1 hour)          |                     |
+| `gatewayUrl`       | `string` | `https://app.beam.cloud` |                     |
+| `requestTimeoutMs` | `number` | `30_000` (30 seconds)    |                     |
+
+`requestTimeoutMs` bounds each gateway request, retries included, and `@beamcloud/beam-js` create requests (image builds keep beam-js's own 10-minute timeout). Because `@beamcloud/beam-js` caches one HTTP client per process, that client keeps the `requestTimeoutMs` of the provider whose create runs first, or the timeout set by code that used `beam-js` directly first.
+
+## Call the API directly
+
+`box.native` is a [`NativeApi`](/reference/native) pointed at Beam's gateway (`<gatewayUrl>/api/v1/gateway`, plane `"gateway"`), with your bearer token, retries, error mapping and token redaction. `{containerId}` fills itself from the sandbox, and `box.native` also exposes `containerId` and `stubId`.
+
+```ts
+import { createSandbox } from "@opencoredev/sandbox-sdk";
+import { beam } from "@opencoredev/sandbox-sdk/beam";
+
+await using box = await createSandbox(beam(), { size: "small" });
+console.log(box.native.containerId, box.native.stubId);
+
+await box.native.request("PATCH", "/pods/{containerId}/ttl", {
+  body: { ttl: 7200 },
+});
+```
+
+`box.native` needs the sandbox's `stubId`, which is recorded on create and list or parsed from `sandbox-<stub UUID>-<suffix>` container IDs. For any other ID, connect to the sandbox first. Beam has no `provider.api` and no `box.native.sdk()` binding.
+
+## Limitations
+
+- No pause or resume.
+- No network policy: outbound access is always on.
+- No idle timeout (`idleTimeoutMs`); use `timeoutMs` or `keepWarmSeconds`.
+- No disk size (`diskGb`), and no `size` when restoring from a snapshot (`from`).
+- No terminal or template builds (`buildTemplate`).
+- Keys are best-effort, stored in a guest marker file (`/var/lib/sandbox-sdk/beam.json`), so concurrent creates with one key can create two sandboxes. Pass a [`locator` with `withLock`](/concepts/sandboxes-and-keys#exact-and-best-effort-keys) and `keyMode: "exact"` for distributed exact get-or-create.
+- Memory snapshots never expire and cannot be deleted; a positive `expiresInMs` fails with `unsupported` (`expiresInMs: 0` is accepted).
+- One Beam account per process: `@beamcloud/beam-js` keeps one global configuration and caches one HTTP client for the life of the process. Creating a fresh sandbox with another `token`, `workspaceId` or `gatewayUrl`, or after direct `beam-js` use with another account, fails with `invalid_argument`.
+- Console filtering during fresh creates: `@beamcloud/beam-js` prints build progress with `console.log` and raw HTTP errors (which carry the `Authorization` header) with `console.error`. While a fresh create runs, the adapter drops `console.log` and `console.info` calls inside that create and removes the token and non-string objects from `console.warn` and `console.error`. Calls from elsewhere in the process pass through unchanged. If code replaces a `console` method while a create is running, that replacement receives `beam-js`'s output unfiltered until the create ends.
+- Command output arrives when a command finishes rather than live.
+- Omitting `size` creates a 1 vCPU, 128 MiB container.
+
+## How it works
+
+- Fresh creates load `@beamcloud/beam-js`, cache one `Sandbox` template per `(cpu, memoryMb, ttl)` configuration so Beam reuses the prepared stub, and allocate with `waitForReady: false` before calling `POST /pods/{containerId}/connect`. If setup fails after allocation, the adapter stops the container before throwing, or throws `outcome_unknown` naming the container if the stop is not confirmed.
+- Beam stores no labels or names on containers, so the adapter writes `{ key, labels, createdAt }` to `/var/lib/sandbox-sdk/beam.json` (`0600`) at create and writes creation `env` to `/var/lib/sandbox-sdk-env.json` (`0600`). `listSandboxes()` lists `PENDING` and `RUNNING` containers and reads their marker files eight at a time; containers without the marker are ignored.
+- Every operation after fresh create calls `<gatewayUrl>/api/v1/gateway` over `fetch` directly.
+- Errors keep only the error's name and HTTP status, never Beam's raw response message, which can echo paths or commands.
+
+## Next steps
+
+- [Machine size and network](/guides/machine-size-and-network)
+- [Processes and previews](/concepts/processes-and-previews)
