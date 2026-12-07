@@ -14,6 +14,7 @@ import type {
 import {
   createMicrosandboxProvider,
   isOwnedSlug,
+  type MicrosandboxComputeType,
   type MicrosandboxHooks,
   type MicrosandboxOptions,
 } from "../src/providers/microsandbox/provider.js";
@@ -317,6 +318,46 @@ describe("create: start, readiness and wire body", () => {
     });
     expect([...fake.sandboxes.values()].filter((s) => s.labels.tier === "wrong")).toEqual([]);
     expect(fake.requests.some((r) => r.method === "DELETE")).toBe(true);
+  });
+
+  test("a sandbox on the wrong tier whose delete fails still names the tier", async () => {
+    fake.faults.compute = "shared";
+    fake.faults.sandboxDeleteRefuse = 403;
+    const p = provider({ computeType: "standard" });
+    await expect(p.create({ labels: { tier: "wrong-kept" } })).rejects.toMatchObject({
+      code: "outcome_unknown",
+      message: expect.stringContaining("runs on shared compute, not standard"),
+    });
+  });
+
+  test("performance and standard match the same dedicated tier across create, list, find, and peer options", async () => {
+    fake.faults.compute = "performance";
+    const before = fake.contexts.length;
+    const standard = provider({ computeType: "standard" });
+    const performance = provider({ computeType: "performance" });
+    const shared = provider({ computeType: "shared" });
+    const reported: MicrosandboxComputeType | undefined = performance.computeType;
+    expect(reported).toBe("standard");
+
+    const a = await standard.create({ key: "perf-key", labels: { scope: "perf" } });
+    const b = await performance.create({ key: "perf-key-2", labels: { scope: "perf" } });
+
+    expect(fake.contexts.slice(before)).toEqual([
+      { url: fake.url, apiKey, requestTimeoutMs: 60_000, computeType: "standard" },
+      { url: fake.url, apiKey, requestTimeoutMs: 60_000, computeType: "standard" },
+    ]);
+    expect((await standard.list({ scope: "perf" })).map((s) => s.id)).toEqual([a.id, b.id]);
+    expect((await performance.list({ scope: "perf" })).map((s) => s.id)).toEqual([a.id, b.id]);
+    expect((await standard.find("perf-key"))?.id).toBe(a.id);
+    expect((await performance.find("perf-key"))?.id).toBe(a.id);
+    expect(await shared.list({ scope: "perf" })).toEqual([]);
+    await expect(shared.create({ labels: { scope: "perf-wrong" } })).rejects.toMatchObject({
+      code: "provider",
+      message: expect.stringContaining("performance"),
+    });
+
+    await standard.destroy(a.id);
+    await performance.destroy(b.id);
   });
 
   test("a 4xx refusal is final: no lookup by name", async () => {

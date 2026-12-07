@@ -19,13 +19,26 @@ export const allocLabel = "sandbox-sdk-alloc";
 /** The snapshot label naming the sandbox it was captured from. */
 export const sourceLabel = "sandbox-sdk-source";
 
-/** Microsandbox Cloud's compute tiers (`CloudComputeType`). */
+/** Microsandbox Cloud's compute tiers as this adapter names them: dedicated CPU is `"standard"`. */
 export type MicrosandboxComputeType = "standard" | "shared";
 
-const computeTypes: ReadonlySet<string> = new Set<MicrosandboxComputeType>(["standard", "shared"]);
+/** `compute.type` on the wire (`CloudComputeType`): Cloud renamed `"standard"` to `"performance"` and still accepts the old name. */
+export type ComputeTier = MicrosandboxComputeType | "performance";
 
-export const isComputeType = (value: JsonValue | undefined): value is MicrosandboxComputeType =>
+const computeTypes: ReadonlySet<string> = new Set<ComputeTier>([
+  "performance",
+  "standard",
+  "shared",
+]);
+
+export const isComputeType = (value: JsonValue | undefined): value is ComputeTier =>
   isString(value) && computeTypes.has(value);
+
+/** Whether a sandbox's tier is `expected`; `"performance"` is the dedicated tier, `"standard"`. */
+export const sameComputeType = (
+  actual: ComputeTier | undefined,
+  expected: MicrosandboxComputeType,
+): boolean => actual === expected || (actual === "performance" && expected === "standard");
 
 /** `SandboxStatus`. */
 export type SandboxStatus =
@@ -86,7 +99,7 @@ export interface MicrosandboxSandbox {
   name: string;
   status: SandboxStatus;
   /** `compute.type`; undefined when the answer has no readable one. */
-  compute: MicrosandboxComputeType | undefined;
+  compute: ComputeTier | undefined;
   spec: SandboxSpec | null;
   createdAt: number;
 }

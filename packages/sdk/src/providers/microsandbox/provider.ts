@@ -39,6 +39,7 @@ import { bootRepairScript } from "../../shell/process-records.js";
 import {
   allocLabel,
   capturedFrom,
+  isComputeType,
   keyLabel,
   leakPatterns,
   nestedTokens,
@@ -50,6 +51,7 @@ import {
   parseService,
   parseServicePage,
   parseSnapshot,
+  sameComputeType,
   serviceUrl,
   sourceLabel,
   toInfo,
@@ -141,11 +143,13 @@ export interface MicrosandboxOptions {
   /** The API host. Default: MSB_API_URL, else https://api.microsandbox.dev. */
   baseUrl?: string;
   /**
-   * Compute tier of new sandboxes and snapshot restores: `"standard"` (dedicated CPU) or `"shared"`. When
-   * set, a create whose sandbox comes back on another tier is deleted and refused, and `list()` and
-   * `find()` see only sandboxes on this tier. Default: the account's default (standard on paid plans).
+   * Compute tier of new sandboxes and snapshot restores: `"standard"` (dedicated CPU, which
+   * Microsandbox Cloud now calls `"performance"`; both names are accepted and the provider reports
+   * `"standard"`) or `"shared"`. When set, a create whose sandbox comes back on another tier is deleted
+   * and refused, and `list()` and `find()` see only sandboxes on this tier. Default: the account's
+   * default.
    */
-  computeType?: MicrosandboxComputeType;
+  computeType?: MicrosandboxComputeType | "performance";
   /** OCI image of fresh sandboxes. Default: `node:22-bookworm`. */
   image?: string;
   /** Hard lifetime of a sandbox created without `timeoutMs` (`max_duration_secs`). Default: 1 hour. */
@@ -388,7 +392,7 @@ export function createMicrosandboxProvider(
     .replace(/\/+$/, "");
 
   const requestTimeoutMs = options.requestTimeoutMs ?? 60_000;
-  const computeType = options.computeType;
+  const computeType = options.computeType === "performance" ? "standard" : options.computeType;
   let hooks: MicrosandboxHooks = options.hooks ?? {};
 
   /** Sandbox ID to name: names route the guest agent and Services; IDs never change. */
@@ -425,8 +429,8 @@ export function createMicrosandboxProvider(
   /** Tokens seen in answers, for redaction. Kept for the client's life. */
   const tokens = new Set<string>();
 
-  if (computeType !== undefined && computeType !== "standard" && computeType !== "shared")
-    throw fail(`computeType must be "standard" or "shared"`, "invalid_argument");
+  if (computeType !== undefined && !isComputeType(computeType))
+    throw fail(`computeType must be "performance", "standard", or "shared"`, "invalid_argument");
 
   /** The key this adapter resolved first. REST and the guest context it builds once both use it. */
   let pinnedKey: string | undefined;
@@ -643,7 +647,7 @@ export function createMicrosandboxProvider(
   };
 
   const onTier = (sandbox: MicrosandboxSandbox) =>
-    computeType === undefined || sandbox.compute === computeType;
+    computeType === undefined || sameComputeType(sandbox.compute, computeType);
 
   /** Sandboxes whose labels include every one of `labels`, on this adapter's tier, across all pages. */
   async function listSandboxes(
@@ -1163,8 +1167,11 @@ export function createMicrosandboxProvider(
     try {
       await destroy(id);
     } catch {
+      const why =
+        cause instanceof SandboxError ? ` (${cause.message.replace(/^Microsandbox: /, "")})` : "";
+
       throw fail(
-        `the sandbox was created but did not finish setting up, and it could not be confirmed deleted. Delete it before retrying`,
+        `the sandbox was created but did not finish setting up${why}, and it could not be confirmed deleted. Delete it before retrying`,
         "outcome_unknown",
         { sandboxId: id },
       );
@@ -1393,7 +1400,7 @@ export function createMicrosandboxProvider(
       if (input.signal?.aborted) throw fail("creation aborted", "aborted", { sandboxId: id });
 
       // The tier the cloud chose must be the one asked for.
-      if (computeType !== undefined && sandbox.compute !== computeType)
+      if (computeType !== undefined && !sameComputeType(sandbox.compute, computeType))
         throw fail(
           `the sandbox runs on ${sandbox.compute ?? "an unknown"} compute, not ${computeType}`,
           "provider",

@@ -6,7 +6,7 @@
  */
 import { z } from "zod";
 import type { MicrosandboxConfig } from "./connections.js";
-import { microsandboxFetch, readMicrosandboxJson } from "./microsandbox.js";
+import { microsandboxFetch, readMicrosandboxJson, sameMicrosandboxTier } from "./microsandbox.js";
 
 /**
  * `text` without the configured key or anything shaped like a Microsandbox credential (an organization
@@ -93,7 +93,7 @@ async function byName(connection: MicrosandboxConfig, name: string) {
 
 export async function createRawMicrosandbox(input: {
   connection: MicrosandboxConfig;
-  computeType: "standard" | "shared";
+  computeType: "performance" | "standard" | "shared";
   labels: Readonly<Record<string, string>>;
   peer: RawPeer;
   admit: (box: RawMicrosandboxBox) => void;
@@ -101,6 +101,9 @@ export async function createRawMicrosandbox(input: {
   const { connection } = input;
   const owner = crypto.randomUUID();
   const name = `sdk-overhead-${crypto.randomUUID()}`;
+
+  const peerComputeType: "standard" | "shared" =
+    input.computeType === "performance" ? "standard" : input.computeType;
 
   const box = (id: string): RawMicrosandboxBox => ({
     id,
@@ -111,7 +114,7 @@ export async function createRawMicrosandbox(input: {
         const context = new input.peer.RemoteContext({
           url: connection.baseUrl,
           apiKey: connection.apiKey,
-          computeType: input.computeType,
+          computeType: peerComputeType,
         });
 
         code = (await (await context.sandboxes.get(name)).exec("true")).code;
@@ -195,11 +198,19 @@ export async function createRawMicrosandbox(input: {
       }
 
       // This create's sandbox on the other tier would time the wrong machine: it is deleted, never used.
-      if (record.compute?.type !== input.computeType) {
-        await admitted.destroy();
-        throw new Error(
-          `Microsandbox sandbox runs on ${record.compute?.type ?? "an unknown"} compute, not ${input.computeType}; it was deleted`,
-        );
+      if (!sameMicrosandboxTier(record.compute?.type, input.computeType)) {
+        const mismatch = `Microsandbox sandbox runs on ${record.compute?.type ?? "an unknown"} compute, not ${input.computeType}`;
+
+        try {
+          await admitted.destroy();
+        } catch (error) {
+          throw new Error(
+            `${mismatch}; its delete failed: ${error instanceof Error ? error.message : "unknown error"}`,
+            { cause: error },
+          );
+        }
+
+        throw new Error(`${mismatch}; it was deleted`);
       }
 
       if (record.status === "running") return admitted;
