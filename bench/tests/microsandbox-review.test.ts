@@ -1055,6 +1055,67 @@ describe("independent review reproductions", () => {
     ).rejects.toThrow();
   });
 
+  test("allocation settlement and raw overhead accept performance responses for the dedicated tier", async () => {
+    fake.faults.compute = "performance";
+
+    const p = adapter();
+    let seen = { name: "", allocId: "" };
+    p.setAttemptHooks({ create: (a) => void (seen = { name: a.name, allocId: a.allocId }) });
+    const info = await p.create({ labels: labels() });
+
+    expect(
+      await settleAllocationAttempt(
+        { apiKey: key, baseUrl: fake.url },
+        { id: seen.name, allocId: seen.allocId, attemptedAt: new Date().toISOString() },
+        "standard",
+      ),
+    ).toEqual({ kind: "sandbox", id: info.id });
+    expect(
+      await settleAllocationAttempt(
+        { apiKey: key, baseUrl: fake.url },
+        { id: seen.name, allocId: seen.allocId, attemptedAt: new Date().toISOString() },
+        "shared",
+      ),
+    ).toMatchObject({ kind: "pending" });
+    await p.destroy(info.id);
+
+    const peerComputeTypes: string[] = [];
+
+    const peer = {
+      RemoteContext: class {
+        constructor(options: { url: string; apiKey: string; computeType: "standard" | "shared" }) {
+          peerComputeTypes.push(options.computeType);
+        }
+
+        sandboxes = { get: async () => ({ exec: async () => ({ code: 0 }) }) };
+      },
+    };
+
+    const standardBox = await createRawMicrosandbox({
+      connection: { apiKey: key, baseUrl: fake.url },
+      computeType: "standard",
+      labels: labels(),
+      peer,
+      admit: () => {},
+    });
+
+    await standardBox.exec();
+    await standardBox.destroy();
+
+    const performanceBox = await createRawMicrosandbox({
+      connection: { apiKey: key, baseUrl: fake.url },
+      computeType: "performance",
+      labels: labels(),
+      peer,
+      admit: () => {},
+    });
+
+    await performanceBox.exec();
+    await performanceBox.destroy();
+
+    expect(peerComputeTypes).toEqual(["standard", "standard"]);
+  });
+
   test("R15 a journaled sandbox with the wrong tier label is ineligible for deletion", async () => {
     const p = adapter();
     const other = await p.create({ labels: labels("shared") });
