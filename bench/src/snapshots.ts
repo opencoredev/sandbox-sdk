@@ -1276,34 +1276,15 @@ export async function snapshotCleaner(
   }
 
   if (name === "tesser") {
-    // A snapshot is an asleep box: removing it is `POST /boxes/{id}/rm`, and only
-    // `404 box_not_found` confirms it is already gone.
+    // A snapshot is a sleeping box, and tesser records nothing that tells it from a paused sandbox:
+    // only the adapter's marker on the box's disk does. The adapter's deleteSnapshot reads that marker
+    // (waking the box when this process did not make the snapshot), puts back to sleep and refuses
+    // any box that is not this snapshot, and resolves false once the box is gone.
     return async (id, signal) => {
-      const { token, orgId, baseUrl } = connectionOf(provider, "tesser");
+      if (signal?.aborted) throw new Error("tesser snapshot delete aborted");
 
-      const response = await fetch(
-        `${baseUrl}/v1/${encodeURIComponent(orgId)}/boxes/${encodeURIComponent(id)}/rm`,
-        {
-          method: "POST",
-          headers: { Authorization: `Bearer ${token}` },
-          signal,
-          redirect: "error",
-        },
-      );
-
-      if (response.ok) {
-        await response.body?.cancel().catch(() => {});
-
-        return;
-      }
-
-      const body = z
-        .object({ error: z.object({ code: z.string() }) })
-        .safeParse(await response.json().catch(() => null));
-
-      if (response.status === 404 && body.success && body.data.error.code === "box_not_found")
-        return;
-      throw httpError("tesser snapshot delete failed", response.status);
+      if (!provider.deleteSnapshot) throw new Error("tesser snapshot delete unavailable");
+      await provider.deleteSnapshot(id);
     };
   }
 

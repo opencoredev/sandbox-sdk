@@ -33,6 +33,8 @@ export interface Box {
   sshPort: number;
   /** `type base64` lines, to pin. Empty until the box has booted once. */
   hostKeys: string[];
+  /** The membership that owns the box. Only its owner's SSH keys are installed in it. */
+  owner: string | null;
 }
 
 const field = (raw: JsonValue | undefined, key: string): JsonValue | undefined =>
@@ -49,6 +51,7 @@ export function parseBox(raw: JsonValue | undefined): Box {
   const sshPort = field(raw, "sshPort");
   const hostKeys = field(raw, "hostKeys");
   const created = Date.parse(String(field(raw, "createdAt")));
+  const owner = field(field(raw, "owner"), "membershipId");
 
   return {
     id,
@@ -58,6 +61,7 @@ export function parseBox(raw: JsonValue | undefined): Box {
     ip: isString(ip) && ip ? ip : null,
     sshPort: isNumber(sshPort) && Number.isInteger(sshPort) && sshPort > 0 ? sshPort : 22,
     hostKeys: Array.isArray(hostKeys) ? hostKeys.filter(isString) : [],
+    owner: isString(owner) && owner ? owner : null,
   };
 }
 
@@ -71,6 +75,15 @@ export function parseBoxList(raw: JsonValue | undefined): Box[] {
   if (!Array.isArray(boxes)) throw fail("unexpected box list from the API");
 
   return boxes.map(parseBox);
+}
+
+/** `GET /v1/{orgId}/account`: the token's membership in the org. */
+export function parseMembership(raw: JsonValue | undefined): string {
+  const id = field(field(raw, "membership"), "id");
+
+  if (!isString(id) || !id) throw fail("unexpected account answer from the API");
+
+  return id;
 }
 
 /** `POST /v1/{orgId}/boxes/{boxId}/fork`: the copies made. */

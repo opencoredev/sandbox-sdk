@@ -1,4 +1,5 @@
 ---
+"@opencoredev/sandbox-sdk": minor
 ---
 
-tesser provider. Empty changeset: no version bump from this PR.
+Add `@opencoredev/sandbox-sdk/tesser` provider adapter and CLI support.
