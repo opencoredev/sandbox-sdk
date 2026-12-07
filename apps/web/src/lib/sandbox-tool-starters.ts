@@ -67,19 +67,20 @@ export const FRAMEWORKS: readonly [FrameworkSpec, FrameworkSpec, FrameworkSpec] 
     id: "ai-sdk",
     label: "Vercel AI SDK",
     subpath: "@opencoredev/sandbox-sdk/ai",
-    packages: ["ai", "zod"],
+    packages: ["ai@^7.0.143", "zod@^4.6.7"],
     peerNote: "ai ^7.0.143 and zod ^4.6.7",
     builtInNote: "AI SDK experimental_createBashTool wraps one bash tool over a provider adapter",
     bestFor: "AI SDK for streaming tool output to useChat or Next.js routes",
     docsHref: "/docs/integrations/ai-sdk",
     docsLabel: "AI SDK sandboxTools guide",
-    envNote: "AI_GATEWAY_API_KEY (or any AI SDK model provider key)",
+    envNote:
+      "AI_GATEWAY_API_KEY (for Vercel AI Gateway string model IDs; swap model for any AI SDK provider)",
   },
   {
     id: "openai-agents",
     label: "OpenAI Agents SDK",
     subpath: "@opencoredev/sandbox-sdk/openai",
-    packages: ["@openai/agents", "zod"],
+    packages: ["@openai/agents@^0.20.0", "zod@^4.6.7"],
     peerNote: "@openai/agents ^0.20.0 and zod ^4.6.7",
     builtInNote: "OpenAI SandboxAgent uses dedicated sandbox clients such as DockerSandboxClient",
     bestFor: "OpenAI Agents SDK for strict Zod-validated function tools on Agent",
@@ -91,7 +92,7 @@ export const FRAMEWORKS: readonly [FrameworkSpec, FrameworkSpec, FrameworkSpec] 
     id: "mastra",
     label: "Mastra",
     subpath: "@opencoredev/sandbox-sdk/mastra",
-    packages: ["@mastra/core", "zod"],
+    packages: ["@mastra/core@^1.78.0", "zod@^4.6.7"],
     peerNote: "@mastra/core ^1.78.0 and zod ^4.6.7",
     builtInNote: "Mastra Workspace attaches a sandbox on workspace instead of tools",
     bestFor: "Mastra for attaching portable sandbox tools alongside Mastra agents",
@@ -403,7 +404,7 @@ import { sandboxTools } from "@opencoredev/sandbox-sdk/ai";
 ${boxInit}
 
 const { text } = await generateText({
-  model: "anthropic/claude-opus-5-5",
+  model: "anthropic/claude-opus-5.5",
   tools: sandboxTools(box, { root: "/workspace" }),
   stopWhen: stepCountIs(20),
   prompt: "Create hello.js in /workspace, run it with node, and report its output.",
@@ -461,7 +462,7 @@ console.log(result.text);`;
 }
 
 function buildEntry(framework: FrameworkSpec, provider: ProviderSpec): StarterEntry {
-  const filename = provider.id === "memory" ? "sandbox-tools.smoke.ts" : "agent.ts";
+  const filename = provider.id === "memory" ? "sandbox-tools.smoke.mts" : "agent.mts";
 
   return {
     framework: framework.id,

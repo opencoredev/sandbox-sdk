@@ -128,7 +128,7 @@ export default function SandboxToolStartersPage() {
           </div>
           <p className={blogStyles.meta}>
             <time dateTime={STARTER_TOOL_META.published}>December 7, 2026</time>
-            {" · @opencoredev/sandbox-sdk 1.5.0 · No account or API key required"}
+            {" · @opencoredev/sandbox-sdk 1.5.0 · No Sandbox SDK account required"}
           </p>
         </header>
 
@@ -151,9 +151,11 @@ export default function SandboxToolStartersPage() {
                 <code>zod</code> (^4.6.7), and any provider peer package listed by the picker above.
               </li>
               <li>
-                Set your model key (such as <code>AI_GATEWAY_API_KEY</code>) and your provider
-                credential on the server, or pick <code>memory()</code> or <code>local()</code> to
-                run with no cloud keys.
+                Set your model key (such as <code>AI_GATEWAY_API_KEY</code> for Vercel AI Gateway)
+                and your sandbox provider credential on the server. Pick <code>local()</code> to
+                skip cloud sandbox credentials (you still need a model key), or pick{" "}
+                <code>memory()</code> to test <code>sandboxTools</code> with no cloud sandbox
+                account or model key.
               </li>
               <li>
                 Call <code>await using box = await createSandbox(provider)</code> and pass{" "}
@@ -161,8 +163,10 @@ export default function SandboxToolStartersPage() {
                 with <code>stopWhen: stepCountIs(20)</code> to cap model tool turns.
               </li>
               <li>
-                Run the file with <code>npx tsx agent.ts</code> or <code>bun run agent.ts</code> on
-                Node 22, or <code>node agent.ts</code> on Node 24+.
+                Save as an ES module file (<code>agent.mts</code>, or <code>agent.ts</code> with{" "}
+                <code>&quot;type&quot;: &quot;module&quot;</code> in <code>package.json</code>) and
+                run <code>npx tsx agent.mts</code> or <code>bun run agent.mts</code> on Node 22, or{" "}
+                <code>node agent.mts</code> on Node 24+.
               </li>
             </ol>
 

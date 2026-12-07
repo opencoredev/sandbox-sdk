@@ -134,8 +134,10 @@ export function StarterPicker({ starters }: StarterPickerProps) {
         </pre>
         <div className={styles.codeFooter}>
           <span>
-            Run: <code>{starter.runCommand}</code> (or <code>bun run {starter.filename}</code>; Node
-            24 runs <code>await using</code> natively, Node 22 needs <code>tsx</code> or Bun)
+            Run: <code>{starter.runCommand}</code> or <code>bun run {starter.filename}</code> (the{" "}
+            <code>.mts</code> extension enables ESM top-level <code>await using</code> without{" "}
+            <code>&quot;type&quot;: &quot;module&quot;</code>; Node 24 runs <code>.mts</code>{" "}
+            natively, Node 22 needs <code>tsx</code> or Bun)
           </span>
           <span>Import: {framework.subpath}</span>
         </div>

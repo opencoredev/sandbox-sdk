@@ -42,22 +42,13 @@ export default function BlogIndex() {
     description: BLOG_DESCRIPTION,
     url: `${SITE_URL}/blog`,
     publisher: { "@type": "Organization", name: "OpenCore", url: SITE_URL },
-    blogPost: [
-      {
-        "@type": "WebApplication",
-        name: STARTER_TOOL_META.title,
-        url: `${SITE_URL}/blog/${STARTER_TOOL_META.slug}`,
-        datePublished: STARTER_TOOL_META.published,
-        dateModified: STARTER_TOOL_META.updated,
-      },
-      ...posts.map((post) => ({
-        "@type": "BlogPosting",
-        headline: post.title,
-        url: `${SITE_URL}/blog/${post.slug}`,
-        datePublished: post.published,
-        dateModified: post.updated,
-      })),
-    ],
+    blogPost: posts.map((post) => ({
+      "@type": "BlogPosting",
+      headline: post.title,
+      url: `${SITE_URL}/blog/${post.slug}`,
+      datePublished: post.published,
+      dateModified: post.updated,
+    })),
   }).replace(/</g, "\\u003c");
 
   return (
