@@ -22,7 +22,7 @@ const result = await box.run("python3 main.py", { timeoutMs: 30_000 });
 console.log(result.ok ? result.stdout : result.output);
 ```
 
-`await using` destroys the sandbox when the block ends, even if the code throws. A provider that can't enforce `network: "none"` throws `unsupported` instead of creating an open sandbox; the [capability matrix](/reference/capabilities#matrix) lists which can.
+`await using` destroys the sandbox when the block ends, even if the code throws. A provider that can't enforce `network: "none"` throws `unsupported` instead of creating an open sandbox; the [capability matrix](/reference/capabilities#matrix) lists which can, and the [untrusted code sandbox options builder](https://sandbox-sdk.app/blog/sandbox-options-builder) generates a checked `createSandbox` snippet for your required limits.
 
 ## Trust boundaries
 
@@ -91,6 +91,24 @@ A snapshot captures the file system, and on E2B the memory. It doesn't remove se
 ## Your app's job
 
 The SDK doesn't validate user code, block malicious commands, scan files, rotate credentials, enforce quotas, or decide which user owns which sandbox. Derive sandbox keys from the authenticated user, rate-limit sandbox creation, set lifetime limits, and run a [reaper](/guides/cleanup).
+
+## Frequently asked questions
+
+### Why shouldn't I use Node.js `vm` for LLM-generated code?
+
+Node.js documents that `node:vm` is not a security mechanism. Code inside a `vm` context can escape through shared prototypes or constructors and read host files, environment variables, and network sockets. Move execution out of your Node.js process into a cloud microVM provider through `@opencoredev/sandbox-sdk`.
+
+### What happens when a provider cannot enforce `network: "none"` or `size`?
+
+`createSandbox` fails closed by throwing a `SandboxError` with code `unsupported` before any command runs (on E2B, the adapter also reads settings back after creation and destroys the sandbox if they do not match). The SDK never silently creates a looser sandbox.
+
+### Can I run untrusted user or LLM code with `local()` Docker?
+
+Only for your own code and agents in development or CI, not hostile code from strangers on a machine holding secrets. Docker containers share the host Linux kernel; use a cloud microVM provider for multi-tenant untrusted code, or pass `local({ runtime: "runsc" })` if your Docker daemon has gVisor registered.
+
+### How does cleanup work when untrusted code throws or hits a timeout?
+
+Declare the handle with `await using box = await createSandbox(...)` so the runtime destroys the sandbox when the block exits, even on an exception. Pair `await using` with a sandbox `timeoutMs` and a per-command `box.run(..., { timeoutMs })` so infinite loops abort and leaked sandboxes expire if your host crashes.
 
 ## Report a vulnerability
 

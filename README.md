@@ -149,6 +149,7 @@ See the [CLI reference](https://sandbox-sdk.app/docs/reference/cli) for all flag
 
 ## Guides
 
+- [Untrusted code sandbox options builder](https://sandbox-sdk.app/blog/sandbox-options-builder): tick network, timeout, size, and file isolation limits for LLM code in Node.js and see which providers enforce them or throw `unsupported`.
 - [Agent sandbox starter generator](https://sandbox-sdk.app/blog/sandbox-tool-starters): pick Vercel AI SDK, OpenAI Agents SDK, or Mastra and a provider to copy a complete runnable `sandboxTools` starter.
 - [How to add agent sandboxes to your app in TypeScript](https://sandbox-sdk.app/blog/add-agent-sandboxes-to-your-app): a sandbox per user or chat, tools for the model, previews, and switching providers.
 - [Docker sandbox for AI agents in TypeScript](https://sandbox-sdk.app/blog/docker-sandbox-for-ai-agents): run an agent's commands in a container, lock it down, then move to a cloud provider.
