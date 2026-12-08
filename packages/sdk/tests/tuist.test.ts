@@ -306,3 +306,124 @@ describe("list and find", () => {
     expect(calls.filter((call) => /^\/(orb|paused)\//.test(call.path))).toEqual([]);
   });
 });
+
+describe("review fixes", () => {
+  test("`from` fails unsupported before any request", async () => {
+    const { provider, calls } = fake(setupRoutes());
+
+    await expect(createSandbox(provider, { from: "tpl" })).rejects.toMatchObject({
+      code: "unsupported",
+    });
+    expect(calls).toEqual([]);
+  });
+
+  test("a key held by the other platform's sandbox is not found, and connect refuses it", async () => {
+    const markerText = JSON.stringify({ version: 1, key: "k", labels: {}, createdAt: 0 });
+
+    const { provider } = fake(
+      {
+        "GET /": () =>
+          json({
+            sandboxes: [sandbox("lin", { platform: "linux" })],
+            pagination_metadata: { has_next_page: false },
+          }),
+        "GET /lin": () => json(sandbox("lin", { platform: "linux" })),
+        "POST /lin/exec": () => json({ exit_code: 0, stdout: markerText, stderr: "" }),
+      },
+      { platform: "darwin" },
+    );
+
+    expect(await provider.find("k")).toBeUndefined();
+    await expect(provider.connect("lin")).rejects.toMatchObject({ code: "not_found" });
+  });
+
+  test("the guest marker's createdAt never picks which sandbox holds a key", async () => {
+    const markers = new Map([
+      ["old", JSON.stringify({ version: 1, key: "k", labels: {}, createdAt: 99e12 })],
+      ["forged", JSON.stringify({ version: 1, key: "k", labels: {}, createdAt: 0 })],
+    ]);
+
+    const { provider } = fake({
+      "GET /": () =>
+        json({
+          sandboxes: [
+            sandbox("forged", { inserted_at: "2026-12-07T16:00:00Z" }),
+            sandbox("old", { inserted_at: "2026-12-07T15:00:00Z" }),
+          ],
+          pagination_metadata: { has_next_page: false },
+        }),
+      "POST /(old|forged)/exec": (call) =>
+        json({
+          exit_code: 0,
+          stdout: markers.get(call.path.split("/")[1] ?? "") ?? "",
+          stderr: "",
+        }),
+    });
+
+    expect(await provider.find("k")).toMatchObject({ id: "old" });
+  });
+
+  test("a keyed sandbox deleted elsewhere is a cache miss, so a keyed create makes a new one", async () => {
+    const { tuistFake } = await import("./tuist-fake.js");
+    const server = await tuistFake();
+
+    try {
+      const provider = tuist(server.options);
+      const first = await createSandbox(provider, { key: "worker:17" });
+
+      await tuist(server.options).destroy(first.id);
+      const second = await createSandbox(provider, { key: "worker:17" });
+
+      expect(second.id).not.toBe(first.id);
+      await second.destroy();
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("a failed large write keeps the old file; an unreadable file fails the read", async () => {
+    const { tuistFake } = await import("./tuist-fake.js");
+    const server = await tuistFake();
+
+    try {
+      const box = await createSandbox(tuist(server.options));
+      const big = "x".repeat(200 * 1024);
+
+      await box.files.write("data.txt", "old contents", { mode: 0o640 });
+      server.failDownloads = true;
+      await expect(box.files.write("data.txt", big)).rejects.toBeDefined();
+      server.failDownloads = false;
+      expect(await box.files.read("data.txt")).toBe("old contents");
+      expect((await box.run("ls -A /workspace")).stdout.trim()).toBe("data.txt");
+
+      // An existing file's mode survives a large overwrite without `mode`.
+      await box.files.write("data.txt", big);
+      expect(await box.files.read("data.txt")).toBe(big);
+      expect((await box.run("stat -c %a /workspace/data.txt")).stdout.trim()).toBe("640");
+
+      if (process.getuid?.() !== 0) {
+        await box.run("echo secret > /workspace/locked && chmod 000 /workspace/locked");
+        await expect(box.files.read("locked")).rejects.toMatchObject({ code: "provider" });
+      }
+
+      await box.destroy();
+    } finally {
+      await server.close();
+    }
+  });
+
+  test("a failed stdin write cancels the command it started", async () => {
+    const { provider, calls } = fake({
+      ...setupRoutes(),
+      "POST /sbx-1/commands": (call) =>
+        json({ id: text(call.body, "id"), status: "running", stdin: true }, 202),
+      "POST /sbx-1/commands/[^/]+/stdin": () => json({ code: "bad", message: "bad" }, 400),
+      "POST /sbx-1/commands/[^/]+/cancel": () => json({ id: "c", status: "cancelled" }),
+    });
+
+    const box = await createSandbox(provider);
+
+    await expect(box.run("cat", { stdin: "hi" })).rejects.toBeDefined();
+    expect(calls.some((call) => /\/commands\/[^/]+\/cancel$/.test(call.path))).toBe(true);
+  });
+});

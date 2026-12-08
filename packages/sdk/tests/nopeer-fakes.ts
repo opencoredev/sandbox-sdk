@@ -8,6 +8,7 @@
 // - Maritime: tests/maritime-fake.ts (a local HTTP server running real processes).
 // - Styne: tests/styne-fake.ts (a local HTTP server running real processes).
 // - Buddy: tests/buddy-fake.ts (a local HTTP server running real processes).
+// - Tuist: tests/tuist-fake.ts (a local HTTP server running real processes).
 import { isString } from "../src/shared/narrow.js";
 import { afterAll, runAfterAll } from "./vitest-shim.js";
 import { boatMock } from "./boat-mock.js";
@@ -17,6 +18,7 @@ import { cleanupFreestyle, freestyleFetch } from "./freestyle-mock.js";
 import { buddyFake } from "./buddy-fake.js";
 import { maritimeFake } from "./maritime-fake.js";
 import { styneFake } from "./styne-fake.js";
+import { tuistFake } from "./tuist-fake.js";
 import { installSuperserveFake, resetSuperserveFake } from "./superserve-fake.js";
 
 /** Options for each converted provider's factory that point it at its fake. */
@@ -30,6 +32,7 @@ export interface FakeProviders {
   maritime: { apiKey: string; baseUrl: string };
   styne: { apiKey: string; baseUrl: string };
   buddy: { token: string; workspace: string; baseUrl: string };
+  tuist: { token: string; account: string; baseUrl: string };
 }
 
 /** Starts every fake and routes `fetch` to them. `close()` stops them and restores `fetch` and `WebSocket`. */
@@ -41,6 +44,7 @@ export async function startFakes(): Promise<{ options: FakeProviders; close(): P
   const maritime = await maritimeFake();
   const styne = await styneFake();
   const buddy = await buddyFake();
+  const tuist = await tuistFake();
   installSuperserveFake();
   const superserveFetch = globalThis.fetch;
   const e2bFetch = e2b.fetch(original.fetch);
@@ -73,6 +77,7 @@ export async function startFakes(): Promise<{ options: FakeProviders; close(): P
       maritime: { apiKey: "fake-key", baseUrl: maritime.url },
       styne: { apiKey: "fake-key", baseUrl: styne.url },
       buddy: buddy.options,
+      tuist: tuist.options,
     },
     async close() {
       globalThis.fetch = original.fetch;
@@ -81,6 +86,7 @@ export async function startFakes(): Promise<{ options: FakeProviders; close(): P
       await Promise.all([e2b.close(), boat.dispose(), sandboxer.dispose(), maritime.close()]);
       await Promise.all([e2b.close(), boat.dispose(), sandboxer.dispose(), styne.close()]);
       await buddy.close();
+      await tuist.close();
     },
   };
 }

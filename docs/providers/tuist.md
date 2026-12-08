@@ -9,7 +9,8 @@ account:sandboxes:write`) and `TUIST_ACCOUNT` to the account's handle, or pass `
 `tuist({ platform })` picks the platform for every sandbox the provider creates: `linux` (default, a
 Firecracker VM on Ubuntu 24.04 with Node.js 22) or `darwin`, an Apple Silicon macOS VM with Xcode, the
 only macOS sandboxes among the SDK's providers. `xcodeVersion` (such as `"26.1.1"`) and `osVersion`
-(`"macos-26"`) pick the macOS image; `template` (or `createSandbox({ from })`) Tuist's template.
+(`"macos-26"`) pick the macOS image; `template` Tuist's template
+(`createSandbox({ from })` fails `unsupported`, since Tuist has no snapshots).
 `box.native` is a `NativeApi` on the plane `sandboxes`, with `{sandbox_id}` bound; `provider.api` is the
 same plane for account-level calls such as `GET /settings`.
 
@@ -23,8 +24,9 @@ same plane for account-level calls such as `GET /settings`.
 - `timeoutMs` (or the factory's) is the lifetime, 5 minutes to 24 hours, counted again from each resume.
   When it ends Tuist cancels running commands and pauses, then archives the sandbox, keeping its files;
   it does not delete it. Default: Tuist's two hours.
-- `idleTimeoutMs`, a `network` other than `"all"`, and `ports` on Linux fail `unsupported`: Tuist pauses
-  idle sandboxes itself and has no egress policy.
+- `idleTimeoutMs` and a `network` other than `"all"` fail `unsupported`: Tuist pauses idle sandboxes
+  itself and has no egress policy. `ports` are exposed at create on macOS; Linux sandboxes accept and
+  ignore them, as the SDK's providers without listed ports do, and `preview()` fails `unsupported` there.
 - Tuist answers `503 fleet_busy` when no host had room within 25 seconds; nothing was created. The
   adapter asks again every 30 seconds for up to `capacityWaitMs` (3 minutes). A create is never sent
   again after any other failure: Tuist has no idempotency key for creates.
@@ -43,7 +45,12 @@ which every command sources. A variable there applies only when the command's ow
   account's sandboxes, skip integrations' (Amp Orbs, Claude sessions, agent environments), and read the
   marker of each running one, eight at a time. A paused or archived sandbox is not read, because the exec
   would resume it, so `find` misses a paused keyed sandbox and creates another one. Keys this client
-  created or found are checked first.
+  created or found are checked first. Each provider sees only sandboxes of its own platform, and
+  `connect` answers `not_found` for the other platform's.
+- When several running sandboxes carry a key, `find` takes the one Tuist created first; the marker's own
+  `createdAt` is never trusted. Code running in any of the account's sandboxes can still write another
+  key into its own marker and be found under it while the real one is paused, so bind keys to users in
+  your app and give untrusted code its own account or token.
 - A sandbox without the marker is not the SDK's: `list` and `reapSandboxes` never return it.
 
 ## Commands

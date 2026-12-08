@@ -80,7 +80,7 @@ export interface TuistOptions {
   baseUrl?: string;
   /** `linux` (default) or `darwin`, a macOS VM with Xcode. One provider instance creates one platform. */
   platform?: TuistPlatform;
-  /** Tuist's sandbox template. `createSandbox({ from })` takes precedence. Default: the server's. */
+  /** Tuist's sandbox template. Default: the server's. */
   template?: string;
   /** macOS only: the exact Xcode version, such as `"26.1.1"`. Default: the server's default Xcode. */
   xcodeVersion?: string;
@@ -352,15 +352,16 @@ export function createTuistProvider(options: TuistOptions = {}): TuistProvider {
 
     if (!marker) return { info, marked: false };
 
+    // Code in the guest can rewrite the marker, so its time never decides which sandbox holds a key:
+    // the creation time is always Tuist's.
     info.labels = marker.labels;
-    info.createdAt = marker.createdAt ?? info.createdAt;
 
     if (isString(marker.key)) info.key = marker.key;
 
     return { info, marked: true };
   }
 
-  /** Every running sandbox of the account the SDK created, with its key and labels. */
+  /** Every running sandbox of this provider's platform the SDK created, with its key and labels. */
   async function sdkSandboxes(): Promise<SandboxInfo[]> {
     const candidates: TuistSandbox[] = [];
 
@@ -370,8 +371,12 @@ export function createTuistProvider(options: TuistOptions = {}): TuistProvider {
       );
 
       // Integrations' sandboxes (Amp Orbs, Claude sessions) are never the SDK's, and their guests are
-      // admin-only.
-      candidates.push(...sandboxes.filter((box) => !box.integration && box.state === "running"));
+      // admin-only. Both platforms share the account's list; a provider sees only its own platform.
+      candidates.push(
+        ...sandboxes.filter(
+          (box) => !box.integration && box.state === "running" && box.platform === platform,
+        ),
+      );
 
       if (!next) break;
     }
@@ -466,7 +471,9 @@ export function createTuistProvider(options: TuistOptions = {}): TuistProvider {
 
     for (;;) {
       try {
-        return await http.json({ method: "POST", path: "/", body, signal });
+        // Not abortable: Tuist may allocate the VM before it answers, and only its answer's ID lets the
+        // caller's abort delete it. The waits between refusals are abortable.
+        return await http.json({ method: "POST", path: "/", body });
       } catch (error) {
         const status = httpStatus(error);
         // A create over the account's rate (10 a minute) is refused before anything ran too, with its
@@ -501,9 +508,8 @@ export function createTuistProvider(options: TuistOptions = {}): TuistProvider {
     if (lifetime !== undefined) body.lifetime_seconds = lifetimeSeconds(lifetime);
 
     if (input.size !== undefined) Object.assign(body, sizeFields(platform, input.size));
-    const template = input.from ?? options.template;
 
-    if (template !== undefined) body.template = template;
+    if (options.template !== undefined) body.template = options.template;
 
     if (platform === "darwin") {
       if (options.xcodeVersion !== undefined) body.xcode_version = options.xcodeVersion;
@@ -516,6 +522,12 @@ export function createTuistProvider(options: TuistOptions = {}): TuistProvider {
     const sandbox = parseSandbox(await createWithCapacityWait(body, input.signal));
 
     try {
+      if (input.signal?.aborted)
+        throw new SandboxError("Sandbox creation aborted.", {
+          code: "aborted",
+          provider: name,
+          sandboxId: sandbox.id,
+        });
       await setup(sandbox.id, input);
 
       // macOS serves ports; on Linux `preview()` fails `unsupported` instead.
@@ -560,6 +572,8 @@ export function createTuistProvider(options: TuistOptions = {}): TuistProvider {
     detach(): void;
     /** Sends SIGTERM to the command's process group, then SIGKILL after five seconds, and waits for its end. */
     cancel(): Promise<TuistCommand>;
+    /** Stops reading and asks Tuist to cancel the command, without waiting for its end or failing. */
+    abandon(): Promise<void>;
   }
 
   async function startCommand(
@@ -570,45 +584,67 @@ export function createTuistProvider(options: TuistOptions = {}): TuistProvider {
     const stdin = input.stdin;
     const script = input.pid ? `printf '${pidMarker}%s\\n' "$PPID" >&2\n` : "";
 
-    // The client-chosen `id` makes the start idempotent: a replay answers the command the first one started.
-    await http.json({
-      method: "POST",
-      ...at(id, "/commands"),
-      body: {
-        id: commandId,
-        command: script + prelude + input.command,
-        env: input.env,
-        cwd: input.cwd,
-        stdin: stdin !== undefined,
-        timeout_ms: Math.min(maxCommandMs, Math.max(1, input.timeoutMs)),
-      },
-      idempotencyKey: commandId,
-      signal: input.signal,
-    });
-
     const commandPath = (route = "") => ({
       path: `/{sandbox_id}/commands/{command_id}${route}`,
       params: { sandbox_id: id, command_id: commandId },
       sandboxId: id,
     });
 
-    if (stdin !== undefined) {
-      const bytes = new TextEncoder().encode(stdin);
-      let offset = 0;
-
-      do {
-        const chunk = bytes.subarray(offset, offset + stdinChunk);
-        const last = offset + chunk.length >= bytes.length;
-
-        // `offset` makes a replayed write append once.
+    const cancelRequest = async () =>
+      parseCommand(
         await http.json({
           method: "POST",
-          ...commandPath("/stdin"),
-          body: { data: base64(chunk), close: last, offset },
-          idempotencyKey: `${commandId}:${offset}`,
-        });
-        offset += chunk.length;
-      } while (offset < bytes.length);
+          ...commandPath("/cancel"),
+          idempotencyKey: `${commandId}:cancel`,
+          timeoutMs: 60_000,
+        }),
+        id,
+      );
+
+    /** After a failure once the command may have started: the caller never gets its handle, so cancel it. */
+    const abandon = async () => {
+      await cancelRequest().catch(() => {});
+    };
+
+    // The client-chosen `id` makes the start idempotent: a replay answers the command the first one started.
+    // A start that timed out or was answered with a 5xx may have launched it, so a failure cancels it.
+    try {
+      await http.json({
+        method: "POST",
+        ...at(id, "/commands"),
+        body: {
+          id: commandId,
+          command: script + prelude + input.command,
+          env: input.env,
+          cwd: input.cwd,
+          stdin: stdin !== undefined,
+          timeout_ms: Math.min(maxCommandMs, Math.max(1, input.timeoutMs)),
+        },
+        idempotencyKey: commandId,
+        signal: input.signal,
+      });
+
+      if (stdin !== undefined) {
+        const bytes = new TextEncoder().encode(stdin);
+        let offset = 0;
+
+        do {
+          const chunk = bytes.subarray(offset, offset + stdinChunk);
+          const last = offset + chunk.length >= bytes.length;
+
+          // `offset` makes a replayed write append once.
+          await http.json({
+            method: "POST",
+            ...commandPath("/stdin"),
+            body: { data: base64(chunk), close: last, offset },
+            idempotencyKey: `${commandId}:${offset}`,
+          });
+          offset += chunk.length;
+        } while (offset < bytes.length);
+      }
+    } catch (error) {
+      await abandon();
+      throw error;
     }
 
     const reader = new AbortController();
@@ -717,18 +753,13 @@ export function createTuistProvider(options: TuistOptions = {}): TuistProvider {
       detach: () => reader.abort(),
       async cancel() {
         reader.abort();
-
-        const command = parseCommand(
-          await http.json({
-            method: "POST",
-            ...commandPath("/cancel"),
-            idempotencyKey: `${commandId}:cancel`,
-            timeoutMs: 60_000,
-          }),
-          id,
-        );
+        const command = await cancelRequest();
 
         return command.status === "running" ? settle() : command;
+      },
+      async abandon() {
+        reader.abort();
+        await abandon();
       },
     };
   }
@@ -776,7 +807,16 @@ export function createTuistProvider(options: TuistOptions = {}): TuistProvider {
     if (input.signal?.aborted) stop();
 
     try {
-      const first = await Promise.race([started.done, stopped]);
+      let first: TuistCommand | "stop";
+
+      try {
+        first = await Promise.race([started.done, stopped]);
+      } catch (error) {
+        // The log stream failed for good: the command may still run, and `run` rejecting leaves the
+        // caller nothing to stop it with.
+        await started.abandon();
+        throw error;
+      }
 
       if (first !== "stop") return resultOf(first, id, false);
       killed = true;
@@ -869,7 +909,20 @@ export function createTuistProvider(options: TuistOptions = {}): TuistProvider {
           auth: false,
           headers: { "content-type": "application/octet-stream" },
         });
-        await raw(id, `${parents} && curl -fsS -o ${file} ${quote(urls.download)}${chmod}`);
+        // Downloaded beside the destination and renamed over it only once complete, so a failed download
+        // (a full disk) leaves the old file whole. Without `mode`, an existing file keeps its own.
+        const keepMode = `{ [ ! -e ${file} ] || chmod "$(stat -c %a ${file} 2>/dev/null || stat -f %Lp ${file})" "$t"; }`;
+
+        const setMode = mode === undefined ? keepMode : `chmod ${mode.toString(8)} "$t"`;
+
+        await raw(
+          id,
+          [
+            `${parents}`,
+            `t="$(dirname ${file})/.sandbox-sdk-upload.$$"`,
+            `curl -fsS -o "$t" ${quote(urls.download)} && ${setMode} && mv -f "$t" ${file} || { rm -f "$t"; exit 1; }`,
+          ].join(" && "),
+        );
       },
       async read(path, range) {
         const file = quote(path);
@@ -887,6 +940,8 @@ export function createTuistProvider(options: TuistOptions = {}): TuistProvider {
           [
             `[ -e ${file} ] || { echo SDK_FILE_NOT_FOUND; exit 0; }`,
             `[ -d ${file} ] && { echo SDK_IS_DIRECTORY; exit 0; }`,
+            // Otherwise the size reads as 0 and the pipeline below base64-encodes nothing: an empty file.
+            `[ -r ${file} ] || { echo SDK_UNREADABLE; exit 0; }`,
             `s=$(wc -c < ${file} | tr -d ' ')`,
             `if [ ${size} -le ${inlineRead} ]; then echo SDK_INLINE; ${slice} | base64; else echo SDK_LARGE; fi`,
           ].join("\n"),
@@ -899,6 +954,11 @@ export function createTuistProvider(options: TuistOptions = {}): TuistProvider {
 
         if (head === "SDK_IS_DIRECTORY")
           throw fail("the path is a directory", "invalid_argument", { sandboxId: id });
+
+        if (head === "SDK_UNREADABLE")
+          throw fail("the sandbox's user may not read the file (permission denied)", "provider", {
+            sandboxId: id,
+          });
 
         if (head === "SDK_INLINE") return new Uint8Array(Buffer.from(rest.join(""), "base64"));
 
@@ -937,7 +997,16 @@ export function createTuistProvider(options: TuistOptions = {}): TuistProvider {
       const cached = known.get(key);
 
       if (cached !== undefined) {
-        const found = await infoOf(await read(cached)).catch(() => undefined);
+        let found: Awaited<ReturnType<typeof infoOf>>;
+
+        try {
+          const sandbox = await read(cached);
+
+          if (sandbox.platform === platform) found = await infoOf(sandbox).catch(() => undefined);
+        } catch (error) {
+          // Deleted elsewhere: a cache miss. Any other failure is the caller's to see.
+          if (!(error instanceof SandboxError && error.code === "not_found")) throw error;
+        }
 
         if (found?.info.key === key) return found.info;
         known.delete(key);
@@ -952,7 +1021,14 @@ export function createTuistProvider(options: TuistOptions = {}): TuistProvider {
       return found;
     },
     async connect(id) {
-      const found = await infoOf(await read(id));
+      const sandbox = await read(id);
+
+      // A Linux handle cannot drive a Mac, nor the reverse; to this provider the sandbox is not there.
+      if (sandbox.platform !== platform)
+        throw fail(`the sandbox is a ${sandbox.platform} sandbox, not ${platform}`, "not_found", {
+          sandboxId: id,
+        });
+      const found = await infoOf(sandbox);
 
       if (!found) throw fail("the sandbox is not available", "not_found", { sandboxId: id });
 

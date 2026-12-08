@@ -67,7 +67,7 @@ console.log(result.stdout);
 | Preview URLs                   | macOS only  | Members-only: a browser signs in to Tuist                              |
 | Pause and resume               | Yes         | Memory kept; a command resumes a paused sandbox                        |
 | Snapshots                      | No          |                                                                        |
-| Templates                      | No          | Pass a Tuist template name with `template` or `from`                   |
+| Templates                      | No          | Pass a Tuist template name with `tuist({ template })`                  |
 | Machine size                   | Yes         | Three shapes per platform, 1 to 100 GiB of workspace                   |
 | Network policy                 | No          |                                                                        |
 | Hard lifetime (`timeoutMs`)    | Yes         | 5 minutes to 24 hours, from create or the last resume; then paused     |
@@ -139,7 +139,7 @@ An exact `size` must be one of these shapes; `diskGb` sets the workspace disk, f
 
 ## Limitations
 
-- Keys are best-effort and found only on running sandboxes: Tuist has no sandbox names or labels, so the adapter keeps them in a file in the guest and reads it with a command, which would resume a paused sandbox. A keyed `createSandbox` whose sandbox is paused creates a new one.
+- Keys are best-effort and found only on running sandboxes: Tuist has no sandbox names or labels, so the adapter keeps them in a file in the guest and reads it with a command, which would resume a paused sandbox. A keyed `createSandbox` whose sandbox is paused creates a new one. Code inside a sandbox can rewrite its marker, so don't share an account between users who must not reach each other's sandboxes by key.
 - Listing reads that file in every running sandbox of the account, eight at a time, so it is slow on busy accounts.
 - No snapshots, template builds, terminal or network policy.
 - Linux sandboxes expose no ports, and macOS ports open only for signed-in Tuist members.
