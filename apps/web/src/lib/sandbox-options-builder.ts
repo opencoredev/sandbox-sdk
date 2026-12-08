@@ -887,6 +887,31 @@ try {
 }`;
   }
 
+  if (provider.id === "agentos") {
+    const fileWrite =
+      selection.fileMode === "workspace-secrets"
+        ? `const code = "console.log('sum=', [0,1,2,3,4,5,6,7,8,9].reduce((a, b) => a + b, 0), 'secret=', process.env.DEMO_TOKEN ?? '');";`
+        : `const code = "console.log([0,1,2,3,4,5,6,7,8,9].reduce((a, b) => a + b, 0));"; // code to run in agentOS`;
+
+    return `import { createSandbox, SandboxError } from "@opencoredev/sandbox-sdk";
+import { agentos } from "@opencoredev/sandbox-sdk/agentos";
+
+${fileWrite}
+
+try {
+  await using box = await createSandbox(${createArg});
+  await box.files.write("main.cjs", code);
+  const result = await box.run("node main.cjs"${runOptions});
+  console.log(result.ok ? result.stdout : result.output);
+} catch (error) {
+  if (error instanceof SandboxError && error.code === "unsupported") {
+    console.error("Provider rejected an option:", error.message);
+  } else {
+    throw error;
+  }
+}`;
+  }
+
   const fileWrite =
     selection.fileMode === "workspace-secrets"
       ? `const code = "import os; print('sum=', sum(range(10)), 'secret=', os.environ.get('DEMO_TOKEN', ''))";`
