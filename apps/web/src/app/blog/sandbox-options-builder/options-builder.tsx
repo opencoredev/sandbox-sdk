@@ -36,8 +36,8 @@ const SIZE_OPTIONS: readonly { readonly id: SizeMode; readonly label: string }[]
 ];
 
 const FILE_OPTIONS: readonly { readonly id: FileMode; readonly label: string }[] = [
-  { id: "workspace", label: "Isolated files in /workspace" },
-  { id: "workspace-secrets", label: "Isolated files + redacted secrets" },
+  { id: "workspace", label: "Write example script in /workspace" },
+  { id: "workspace-secrets", label: "Add demo secret redaction (secrets)" },
 ];
 
 function statusBadgeClass(level: SupportLevel): string {
@@ -56,7 +56,15 @@ function statusBadgeClass(level: SupportLevel): string {
   }
 }
 
-function statusBadgeText(level: SupportLevel): string {
+function statusBadgeText(level: SupportLevel, isolationKind: string, hasChecks: boolean): string {
+  if (isolationKind === "in-process") {
+    return level === "unsupported" ? "Throws unsupported" : "Test fake only";
+  }
+
+  if (!hasChecks) {
+    return "Defaults only";
+  }
+
   switch (level) {
     case "yes":
       return "Enforced";
@@ -87,13 +95,24 @@ export function OptionsBuilder() {
 
   const activeEval = evaluations.find((item) => item.provider.id === provider.id) ?? evaluations[0];
 
-  const compatibleCloud = useMemo(
+  const isCloudIsolation = (kind: string): boolean =>
+    kind === "cloud-vm" ||
+    kind === "cloud-sandbox" ||
+    kind === "cloud-gvisor" ||
+    kind === "cloud-container";
+
+  const fullCloudMatches = useMemo(
     () =>
       evaluations.filter(
-        (item) =>
-          item.overall !== "unsupported" &&
-          (item.provider.isolationKind === "cloud-vm" ||
-            item.provider.isolationKind === "cloud-container"),
+        (item) => item.overall === "yes" && isCloudIsolation(item.provider.isolationKind),
+      ),
+    [evaluations],
+  );
+
+  const partialCloudMatches = useMemo(
+    () =>
+      evaluations.filter(
+        (item) => item.overall === "partial" && isCloudIsolation(item.provider.isolationKind),
       ),
     [evaluations],
   );
@@ -229,7 +248,7 @@ export function OptionsBuilder() {
 
         <div className={styles.group}>
           <span className={styles.groupLabel} id="builder-files-label">
-            5. File access and secrets
+            5. Workspace example and secret redaction
           </span>
           <div className={styles.pills} role="group" aria-labelledby="builder-files-label">
             {FILE_OPTIONS.map((item) => (
@@ -266,10 +285,10 @@ export function OptionsBuilder() {
               </li>
             ))}
           </ul>
-          {compatibleCloud.length > 0 && (
+          {fullCloudMatches.length > 0 && (
             <div className={styles.switchRow}>
-              <span>Switch to a cloud provider that supports every ticked option:</span>
-              {compatibleCloud.map((item) => (
+              <span>Cloud providers enforcing every checked createSandbox option:</span>
+              {fullCloudMatches.map((item) => (
                 <button
                   key={item.provider.id}
                   type="button"
@@ -281,11 +300,38 @@ export function OptionsBuilder() {
               ))}
             </div>
           )}
+          {partialCloudMatches.length > 0 && (
+            <div className={styles.switchRow}>
+              <span>Cloud providers with partial support (check caveats):</span>
+              {partialCloudMatches.map((item) => (
+                <button
+                  key={item.provider.id}
+                  type="button"
+                  className={styles.switchButton}
+                  onClick={() => setProviderId(item.provider.id)}
+                >
+                  {item.provider.label} (partial)
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      ) : provider.isolationKind === "in-process" ? (
+        <div className={`${styles.banner} ${styles.bannerWarn}`} role="status">
+          <span className={styles.bannerTitle}>
+            In-process test fake only: checked createSandbox options are accepted by{" "}
+            {provider.label}
+          </span>
+          <p>
+            {activeEval.checks.length > 0
+              ? activeEval.checks.map((item) => `${item.option}: ${item.detail}`).join(" ")
+              : "No createSandbox limits checked. Use memory() only for offline unit tests."}
+          </p>
         </div>
       ) : activeEval.overall === "partial" ? (
         <div className={`${styles.banner} ${styles.bannerWarn}`} role="status">
           <span className={styles.bannerTitle}>
-            Supported on {provider.label} with provider caveats
+            Checked createSandbox options supported on {provider.label} with caveats
           </span>
           <ul>
             {activeEval.caveats.map((item) => (
@@ -295,16 +341,24 @@ export function OptionsBuilder() {
             ))}
           </ul>
         </div>
+      ) : activeEval.checks.length === 0 ? (
+        <div className={`${styles.banner} ${styles.bannerWarn}`} role="status">
+          <span className={styles.bannerTitle}>
+            No createSandbox network, size, or lifetime limits checked on {provider.label}
+          </span>
+          <p>
+            Isolation boundary: {provider.isolationLabel}. Provider defaults apply (outbound network
+            is open unless you pick network: &quot;none&quot; or an allow list).
+          </p>
+        </div>
       ) : (
         <div className={`${styles.banner} ${styles.bannerOk}`} role="status">
           <span className={styles.bannerTitle}>
-            Every ticked option is enforced on {provider.label}
+            Every checked createSandbox option is enforced on {provider.label}
           </span>
           <p>
             Isolation boundary: {provider.isolationLabel}.{" "}
-            {activeEval.checks.length > 0
-              ? activeEval.checks.map((item) => `${item.option}: ${item.detail}`).join(" ")
-              : "Using provider defaults with per-command execution inside the sandbox."}
+            {activeEval.checks.map((item) => `${item.option}: ${item.detail}`).join(" ")}
           </p>
         </div>
       )}
@@ -336,7 +390,12 @@ export function OptionsBuilder() {
           <span className={styles.codeTitle}>
             <span>run-untrusted.mts</span>
             <span className={styles.codeBadge}>
-              {provider.label} · {statusBadgeText(activeEval.overall)}
+              {provider.label} ·{" "}
+              {statusBadgeText(
+                activeEval.overall,
+                provider.isolationKind,
+                activeEval.checks.length > 0,
+              )}
             </span>
           </span>
           <button
@@ -381,11 +440,11 @@ export function OptionsBuilder() {
         </div>
 
         <div className={styles.metaCard}>
-          <span className={styles.groupLabel}>File access and secret redaction</span>
+          <span className={styles.groupLabel}>Filesystem boundary and secret redaction</span>
           <p>
             {selection.fileMode === "workspace-secrets"
-              ? 'Values passed in secrets become sandbox env vars and are redacted from command results, logs, tool outputs, and errors. Raw box.files.read is not redacted; pair secrets with network: "none" or an allow list.'
-              : "Files written through box.files.write live inside the sandbox under /workspace, separate from your Node.js host filesystem. Use await using so the sandbox is destroyed even if a run throws."}
+              ? "Values passed in secrets become sandbox env vars. Code inside the sandbox can still read its own environment and send values to any host the network policy allows, and raw box.files.read is not redacted. The SDK redacts verbatim and common encoded forms from command results, logs, agent tool outputs, and errors."
+              : "The provider supplies the filesystem isolation boundary; /workspace is the default working directory inside the sandbox. For unkeyed sandboxes, await using calls destroy() on block exit even when a command throws."}
           </p>
         </div>
       </div>
@@ -399,7 +458,7 @@ export function OptionsBuilder() {
           <thead>
             <tr>
               <th>Provider</th>
-              <th>Your ticks</th>
+              <th>Checked options</th>
               <th>Isolation</th>
               <th>Network none / allow</th>
               <th>Size</th>
@@ -413,8 +472,18 @@ export function OptionsBuilder() {
                   <Link href={item.provider.docsHref}>{item.provider.label}</Link>
                 </td>
                 <td>
-                  <span className={statusBadgeClass(item.overall)}>
-                    {statusBadgeText(item.overall)}
+                  <span
+                    className={statusBadgeClass(
+                      item.provider.isolationKind === "in-process" && item.overall !== "unsupported"
+                        ? "partial"
+                        : item.overall,
+                    )}
+                  >
+                    {statusBadgeText(
+                      item.overall,
+                      item.provider.isolationKind,
+                      item.checks.length > 0,
+                    )}
                   </span>
                 </td>
                 <td>{item.provider.isolationLabel}</td>

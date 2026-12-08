@@ -91,15 +91,15 @@ export default function SandboxOptionsBuilderPage() {
             <p className={landing.eyebrow}>
               <Link href="/blog">Blog</Link> / Interactive Tool
             </p>
-            <span className={styles.toolBadge}>Free tool · No signup · npm 1.5.0</span>
+            <span className={styles.toolBadge}>Free tool · No signup · Checked on npm 1.5.0</span>
             <h1 className={landing.title}>{OPTIONS_BUILDER_META.title}</h1>
             <div className={styles.summary}>
               <p>
-                To run untrusted LLM code safely from Node.js, keep it out of your process with a
-                cloud microVM provider via OpenCore&apos;s <code>@opencoredev/sandbox-sdk</code>{" "}
-                instead of <code>node:vm</code>. Tick your required network, timeout, CPU/memory,
-                and file limits below to generate the exact <code>createSandbox</code> call and see
-                which providers enforce them or throw <code>unsupported</code>.
+                To run untrusted LLM code safely from Node.js, keep it out of your process with an
+                isolated cloud provider via OpenCore&apos;s <code>@opencoredev/sandbox-sdk</code>{" "}
+                instead of <code>node:vm</code>. Tick your required network, timeout, and CPU/memory
+                limits below to generate the exact <code>createSandbox</code> call and see which
+                providers enforce them or throw <code>unsupported</code>.
               </p>
               <ul>
                 <li>
@@ -111,9 +111,11 @@ export default function SandboxOptionsBuilderPage() {
                   ).
                 </li>
                 <li>
-                  <strong>Exact isolation boundaries:</strong> cloud microVMs isolate kernels,{" "}
-                  <Link href="/docs/providers/local">local Docker containers</Link> share the host
-                  kernel, and <Link href="/docs/providers/memory">memory()</Link> is a test fake
+                  <strong>Exact isolation boundaries:</strong> E2B, Vercel Sandbox, and Microsandbox
+                  run microVMs, Modal defaults to gVisor (with <code>runtime: &quot;vm&quot;</code>{" "}
+                  optional), Upstash Box and Beam run cloud containers,{" "}
+                  <Link href="/docs/providers/local">local Docker</Link> shares your host kernel,
+                  and <Link href="/docs/providers/memory">memory()</Link> is an in-process test fake
                   with no isolation.
                 </li>
                 <li>
@@ -156,8 +158,8 @@ export default function SandboxOptionsBuilderPage() {
               </li>
               <li>
                 Handle <code>SandboxError</code> with code <code>unsupported</code> when swapping
-                providers, and let <code>await using</code> destroy the sandbox even if the command
-                throws.
+                providers, and let <code>await using</code> destroy unkeyed sandboxes when the block
+                exits (keyed sandboxes call <code>close()</code> instead).
               </li>
             </ol>
 
@@ -181,9 +183,10 @@ export default function SandboxOptionsBuilderPage() {
               <table className={styles.specTable}>
                 <caption>
                   Untrusted code isolation support: E2B and Vercel Sandbox for cloud microVMs with
-                  strict network blocking, Daytona and Microsandbox for full network + size +
-                  timeout enforcement, Modal for non-burst CPU/RAM caps, and Local Docker for
-                  offline development only.
+                  network blocking, Microsandbox for microVMs with full network + size + timeout
+                  enforcement, Daytona for cloud sandboxes with exact disk sizing, Modal for gVisor
+                  (or optional VM) with non-burst CPU/RAM caps, and Local Docker for offline
+                  development only.
                 </caption>
                 <thead>
                   <tr>

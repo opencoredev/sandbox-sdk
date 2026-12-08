@@ -11,7 +11,7 @@ export const OPTIONS_BUILDER_META = {
   slug: "sandbox-options-builder",
   title: "Untrusted code sandbox options builder for Node.js",
   description:
-    "Tick network, timeout, CPU/memory, and file isolation limits for LLM-generated code in Node.js to get createSandbox options and see which providers enforce them or throw unsupported.",
+    "Tick network, timeout, and CPU/memory limits for LLM-generated code in Node.js to get createSandbox options and see which providers enforce them or throw unsupported.",
   published: "2026-12-08",
   updated: "2026-12-08",
 } as const;
@@ -40,6 +40,8 @@ export type SupportLevel = "yes" | "partial" | "unsupported";
 
 export type IsolationKind =
   | "cloud-vm"
+  | "cloud-sandbox"
+  | "cloud-gvisor"
   | "cloud-container"
   | "local-container"
   | "local-wasm"
@@ -184,7 +186,8 @@ export const OPTION_PROVIDERS: readonly [
     importPath: "@opencoredev/sandbox-sdk/vercel",
     extraPackage: "@vercel/sandbox@^3.8.0",
     peerNote: "Requires @vercel/sandbox@^3.8.0 (keep the 3.x range)",
-    envVars: "Vercel OIDC, or VERCEL_TOKEN, VERCEL_TEAM_ID, and VERCEL_PROJECT_ID",
+    envVars:
+      "Vercel OIDC (or VERCEL_OIDC_TOKEN locally via vercel env pull), or VERCEL_TOKEN, VERCEL_TEAM_ID, and VERCEL_PROJECT_ID",
     isolationKind: "cloud-vm",
     isolationLabel: "Cloud microVM (Vercel)",
     isolationWarning: null,
@@ -237,7 +240,7 @@ export const OPTION_PROVIDERS: readonly [
     extraPackage: null,
     peerNote: "No extra npm package (calls Daytona HTTP API directly)",
     envVars: "DAYTONA_API_KEY (with a default region set in your Daytona organization)",
-    isolationKind: "cloud-vm",
+    isolationKind: "cloud-sandbox",
     isolationLabel: "Cloud sandbox (Daytona)",
     isolationWarning: null,
     bestFor: "Daytona for exact CPU, memory, and disk limits plus both hard and idle timeouts",
@@ -290,8 +293,8 @@ export const OPTION_PROVIDERS: readonly [
     extraPackage: "modal@^0.11.1",
     peerNote: "Requires modal@^0.11.1",
     envVars: "MODAL_TOKEN_ID and MODAL_TOKEN_SECRET",
-    isolationKind: "cloud-vm",
-    isolationLabel: "Cloud sandbox (Modal)",
+    isolationKind: "cloud-gvisor",
+    isolationLabel: 'gVisor sandbox by default (VM via runtime: "vm")',
     isolationWarning: null,
     bestFor:
       "Modal for per-second timeouts, strict non-burst CPU/memory caps, and CIDR/wildcard allow lists",
@@ -396,8 +399,8 @@ export const OPTION_PROVIDERS: readonly [
     extraPackage: "@upstash/box@^0.7.9",
     peerNote: "Requires @upstash/box@^0.7.9",
     envVars: "UPSTASH_BOX_API_KEY",
-    isolationKind: "cloud-vm",
-    isolationLabel: "Cloud sandbox (Upstash Box)",
+    isolationKind: "cloud-container",
+    isolationLabel: "Cloud container (Upstash Box)",
     isolationWarning: null,
     bestFor: "Upstash Box for preset sizes and network policies with durable filesystem state",
     docsHref: "/docs/providers/upstash",
@@ -449,7 +452,7 @@ export const OPTION_PROVIDERS: readonly [
     peerNote: "Requires @beamcloud/beam-js@^1.1.6 (loaded for fresh creates)",
     envVars: "BEAM_TOKEN and BEAM_WORKSPACE_ID",
     isolationKind: "cloud-container",
-    isolationLabel: "Cloud sandbox (Beam)",
+    isolationLabel: "Cloud container (Beam)",
     isolationWarning: null,
     bestFor:
       "Beam for whole-vCPU and MiB sizing with memory snapshots when open egress is acceptable",
@@ -615,7 +618,7 @@ export const OPTION_PROVIDERS: readonly [
     isolationLabel: "In-process fake (no isolation)",
     isolationWarning:
       "Memory is not a sandbox. Command handlers run inside your own Node.js or Bun process with your process privileges. Never run untrusted code with memory(); use it only to unit-test your sandbox orchestration.",
-    bestFor: "Memory for fast offline unit tests of timeout, cleanup, and secret-redaction logic",
+    bestFor: "Memory for offline unit tests of timeout, cleanup, and secret-redaction logic",
     docsHref: "/docs/providers/memory",
     docsLabel: "Memory test provider docs",
     networkNone: {
@@ -661,7 +664,7 @@ export const OPTIONS_BUILDER_FAQS = [
   {
     question: "Why is Node.js vm not safe for running untrusted LLM code?",
     answer:
-      "Node.js documents that node:vm is not a security mechanism, because code inside a vm context can escape through host prototypes or constructors and access process, files, and environment variables. Untrusted code from users or models needs an OS or microVM boundary outside your Node.js process, such as E2B, Vercel Sandbox, Daytona, Modal, or Microsandbox via @opencoredev/sandbox-sdk.",
+      "Node.js documents that node:vm is not a security mechanism, because code inside a vm context can escape through host prototypes or constructors and access process, files, and environment variables. Untrusted code from users or models needs an isolation boundary outside your Node.js process, such as an E2B, Vercel Sandbox, or Microsandbox microVM, or a cloud sandbox via @opencoredev/sandbox-sdk.",
   },
   {
     question: 'What happens if a sandbox provider cannot enforce network: "none" or size?',
@@ -676,7 +679,7 @@ export const OPTIONS_BUILDER_FAQS = [
   {
     question: "How do I prevent secrets from leaking out of an LLM code sandbox?",
     answer:
-      'Avoid passing host secrets into the sandbox whenever possible, and pair any required secrets with network: "none" or a tight network: { allow: [...] } host list so code cannot exfiltrate them over HTTP. Passing values through createSandbox secrets also redacts them from command results, background logs, tool results, and error messages returned by the SDK.',
+      'Avoid passing host secrets into untrusted sandboxes whenever possible. Code inside a sandbox can read its own environment and send secrets to any host the network policy allows, and raw box.files.read is not redacted. Passing values through createSandbox secrets redacts verbatim and common encoded forms from command results, background logs, agent tool outputs, and SDK errors; pair secrets with network: "none" when outbound network access is not needed.',
   },
 ] as const;
 
@@ -836,7 +839,10 @@ export function buildCreateOptionsLines(selection: BuilderSelection): readonly s
   }
 
   if (selection.fileMode === "workspace-secrets") {
-    lines.push('  secrets: { API_TOKEN: process.env.API_TOKEN ?? "demo-secret-1234" },');
+    lines.push(
+      "  // Demo token only; never pass host master credentials into untrusted guest code.",
+    );
+    lines.push('  secrets: { DEMO_TOKEN: "demo-secret-token-1234" },');
   }
 
   return lines;
@@ -860,7 +866,7 @@ export function buildOptionsSnippet(
   if (provider.id === "memory") {
     const command =
       selection.fileMode === "workspace-secrets"
-        ? 'cat main.txt && echo "token=$API_TOKEN"'
+        ? 'cat main.txt && echo "token=$DEMO_TOKEN"'
         : "cat main.txt";
 
     return `import { createSandbox, SandboxError } from "@opencoredev/sandbox-sdk";
@@ -883,7 +889,7 @@ try {
 
   const fileWrite =
     selection.fileMode === "workspace-secrets"
-      ? `const code = "import os; print('sum=', sum(range(10)), 'secret=', os.environ.get('API_TOKEN', ''))";`
+      ? `const code = "import os; print('sum=', sum(range(10)), 'secret=', os.environ.get('DEMO_TOKEN', ''))";`
       : `const code = "print(sum(range(10)))"; // untrusted code from your model`;
 
   return `import { createSandbox, SandboxError } from "@opencoredev/sandbox-sdk";

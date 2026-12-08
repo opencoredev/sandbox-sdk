@@ -108,7 +108,7 @@ Only for your own code and agents in development or CI, not hostile code from st
 
 ### How does cleanup work when untrusted code throws or hits a timeout?
 
-Declare the handle with `await using box = await createSandbox(...)` so the runtime destroys the sandbox when the block exits, even on an exception. Pair `await using` with a sandbox `timeoutMs` and a per-command `box.run(..., { timeoutMs })` so infinite loops abort and leaked sandboxes expire if your host crashes.
+For unkeyed sandboxes, declaring `await using box = await createSandbox(...)` calls `destroy()` when the block exits, even if a command throws. Keyed sandboxes (`{ key }`) call `close()` on disposal so the sandbox stays alive for reuse until you call `box.destroy()`. Pair disposal with a per-command `box.run(..., { timeoutMs })` to abort stuck commands, and set sandbox `timeoutMs` where the provider enforces hard lifetimes on its side (for `local()` Docker, deadlines are checked only on reconnect or when you run `reapSandboxes()`).
 
 ## Report a vulnerability
 
