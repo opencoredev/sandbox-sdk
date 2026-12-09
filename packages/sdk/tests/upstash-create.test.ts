@@ -286,3 +286,25 @@ test("a durable box that stays creating past the 300 s deadline deletes it and r
     clock.mockRestore();
   }
 }, 10_000);
+
+test("snapshot restore polls GET /v2/box/{id} until creating clears even if /status reports running early", async () => {
+  const source = await createSandbox(upstash({ apiKey: "mock-key" }));
+  const snap = await source.snapshot();
+  await source.destroy();
+
+  // Simulate Upstash standard Box: /status reports "running" as soon as the container starts,
+  // while GET /v2/box/{id} still reports "creating" until snapshot files finish restoring.
+  state.boot = { polls: 0, outcome: "running" };
+  state.boxBoot = { polls: 3, outcome: "running" };
+  state.statusReads = 0;
+  state.boxReads = 0;
+
+  const restored = await createSandbox(upstash({ apiKey: "mock-key" }), { from: snap.id });
+
+  try {
+    expect(state.boxReads).toBe(4);
+    expect(state.statusReads).toBe(0);
+  } finally {
+    await restored.destroy();
+  }
+});

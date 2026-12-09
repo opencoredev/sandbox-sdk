@@ -538,6 +538,28 @@ export function createUpstashProvider<B extends UpstashBox, E extends UpstashEph
         }
       }
 
+      const readBootStatus = async (): Promise<string> => {
+        if (from === undefined) return (await value.getStatus()).status;
+
+        // Box.fromSnapshot polls GET /v2/box/{id} until restore finishes; /status can report
+        // running as soon as the container boots, before snapshot files are in place.
+        const timeout = Math.min(config.timeout ?? 600_000, Math.max(1, end - Date.now()));
+
+        const pollSignal = signal
+          ? AbortSignal.any([AbortSignal.timeout(timeout), signal])
+          : AbortSignal.timeout(timeout);
+
+        const poll = await fetch(`${baseUrl}/v2/box/${encodeURIComponent(created.id)}`, {
+          headers,
+          signal: pollSignal,
+        });
+
+        if (!poll.ok) throw await httpError(poll);
+        const body: unknown = await poll.json();
+
+        return isCreatedBox(body) ? body.status : status;
+      };
+
       let status = created.status;
 
       while (status === "creating") {
@@ -554,8 +576,10 @@ export function createUpstashProvider<B extends UpstashBox, E extends UpstashEph
 
         // Like the native poll, ride out a failed status read, unless it can never succeed.
         try {
-          status = (await value.getStatus()).status;
+          status = await readBootStatus();
         } catch (error) {
+          if (signal?.aborted) throw aborted();
+
           if (["auth", "not_found"].includes(upstashError(error, created.id).code)) throw error;
         }
       }
