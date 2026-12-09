@@ -399,7 +399,18 @@ describe("review fixes", () => {
       // An existing file's mode survives a large overwrite without `mode`.
       await box.files.write("data.txt", big);
       expect(await box.files.read("data.txt")).toBe(big);
-      expect((await box.run("stat -c %a /workspace/data.txt")).stdout.trim()).toBe("640");
+      expect(
+        (
+          await box.run(
+            "stat -c %a /workspace/data.txt 2>/dev/null || stat -f %Lp /workspace/data.txt",
+          )
+        ).stdout.trim(),
+      ).toBe("640");
+
+      // A large write to a directory fails and leaves nothing inside it.
+      await box.run("mkdir -p /workspace/dir");
+      await expect(box.files.write("dir", big)).rejects.toBeDefined();
+      expect((await box.run("ls -A /workspace/dir")).stdout.trim()).toBe("");
 
       if (process.getuid?.() !== 0) {
         await box.run("echo secret > /workspace/locked && chmod 000 /workspace/locked");

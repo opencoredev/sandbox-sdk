@@ -328,8 +328,9 @@ export async function tuistFake(): Promise<TuistFake> {
 
     if (commandRoute === "cancel") {
       if (command.status === "running") {
-        command.status = "cancelled";
+        // `stop` kills only a running command, so it goes first.
         stop(command);
+        command.status = "cancelled";
       }
 
       return json(response, 200, commandInfo(command));

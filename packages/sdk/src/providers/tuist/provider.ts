@@ -919,6 +919,8 @@ export function createTuistProvider(options: TuistOptions = {}): TuistProvider {
           id,
           [
             `${parents}`,
+            // `mv` would move the file into a directory instead of failing, as the inline write does.
+            `[ ! -d ${file} ]`,
             `t="$(dirname ${file})/.sandbox-sdk-upload.$$"`,
             `curl -fsS -o "$t" ${quote(urls.download)} && ${setMode} && mv -f "$t" ${file} || { rm -f "$t"; exit 1; }`,
           ].join(" && "),
