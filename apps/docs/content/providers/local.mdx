@@ -51,7 +51,7 @@ const result = await box.run("cat /etc/os-release");
 console.log(result.stdout);
 ```
 
-The first run pulls `node:22-bookworm`. `await using` removes the container when the block ends.
+The first run pulls `node:22-bookworm`. `await using` removes the container when the block ends. The [Quickstart](/getting-started/quickstart) goes from memory to Docker to a cloud provider, changing only the provider.
 
 ## What it supports
 

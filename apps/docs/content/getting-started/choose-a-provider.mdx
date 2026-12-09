@@ -1,9 +1,24 @@
 ---
 title: Choose a provider
-description: Decide where your sandboxes run. Start with Local or Memory while you build, then pick E2B, Vercel Sandbox, or Daytona based on what your app needs.
+description: Decide where your sandboxes run. Build on Local (Docker) or Memory, then run the same code on E2B, Vercel Sandbox, or Daytona based on what your app needs.
 ---
 
 A provider is the company or tool that actually runs your sandboxes. Your code doesn't depend on the choice: every provider takes the same calls, so you can start with one and switch later by changing an import.
+
+That includes running an AI coding agent in Docker on your machine and in the cloud with the same code. [Local](/providers/local) runs each sandbox as a container through your own Docker Engine, and a cloud provider such as [E2B](/providers/e2b), [Daytona](/providers/daytona) or [Vercel Sandbox](/providers/vercel) runs the same `createSandbox`, `box.run` and `box.files` calls on hosted machines. The [Quickstart](/getting-started/quickstart) goes from memory to Docker to a cloud provider, changing only the provider. Local uses plain Docker containers, not Docker's own Sandboxes product, and a container is not a VM, so read [Local's limitations](/providers/local#limitations) before you run untrusted code with it.
+
+```ts
+import { createSandbox } from "@opencoredev/sandbox-sdk";
+import { e2b } from "@opencoredev/sandbox-sdk/e2b";
+import { local } from "@opencoredev/sandbox-sdk/local";
+
+// Docker on your laptop, E2B in production. The agent code below doesn't change.
+const provider = process.env.NODE_ENV === "production" ? e2b() : local();
+
+await using box = await createSandbox(provider);
+const result = await box.run("node --version");
+console.log(result.stdout);
+```
 
 Start with [Local](/providers/local) while you build and [Memory](/providers/memory) in unit tests. Neither needs an account. Pick a cloud provider when you deploy.
 
