@@ -37,6 +37,8 @@ const ephemeralCreates: EphemeralBoxConfig[] = [];
 const envWrites: EnvWrite[] = [];
 const deletes: string[] = [];
 
+const emptyBoot = (): { polls: number; outcome: string } | undefined => undefined;
+
 export const state = {
   boxes: new Map<string, MockBox>(),
   creates,
@@ -47,7 +49,10 @@ export const state = {
   envWrites,
   /** How the next durable create boots: status reads that report "creating", then its outcome. */
   boot: { polls: 0, outcome: "running" },
+  /** Optional GET /v2/box/{id} boot progression (when set, overrides `boot` for box-record polls). */
+  boxBoot: emptyBoot(),
   statusReads: 0,
+  boxReads: 0,
   deletes,
   /** Whether the next create request never answers, as if the response were lost after sending. */
   hangCreate: false,
@@ -392,6 +397,8 @@ export class MockBox {
   };
   /** Status reads left that still report "creating", then the outcome a boot reaches. */
   booting = { polls: 0, outcome: "running" };
+  /** Box-record reads left that still report "creating" on GET /v2/box/{id}. */
+  boxBooting: { polls: number; outcome: string } | undefined;
   async getStatus() {
     state.statusReads++;
 
@@ -578,6 +585,7 @@ globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: Request
     }
 
     box.booting = { ...state.boot };
+    box.boxBooting = state.boxBoot ? { ...state.boxBoot } : undefined;
 
     if (state.createReply === "reset")
       throw new TypeError("fetch failed", {
@@ -598,13 +606,34 @@ globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: Request
         { headers: { "Content-Type": "application/json" } },
       );
 
+    const initialBoot = box.boxBooting ?? box.booting;
+
     return Response.json({
       ...box.data,
-      status: box.booting.polls > 0 ? "creating" : box.booting.outcome,
+      status: initialBoot.polls > 0 ? "creating" : initialBoot.outcome,
     });
   }
 
   const id = /^https:\/\/us-east-1\.box\.upstash\.com\/v2\/box\/([^/]+)$/.exec(url)?.[1];
+
+  if (id === "snapshots" && method === "GET")
+    return Response.json({ snapshots: [...state.snapshotMetadata.values()] });
+
+  if (id !== undefined && method === "GET") {
+    state.boxReads++;
+    const box = state.boxes.get(decodeURIComponent(id));
+
+    if (!box) return Response.json({ error: "not found" }, { status: 404 });
+    const progress = box.boxBooting ?? box.booting;
+    let status: string;
+
+    if (progress.polls > 0) {
+      progress.polls--;
+      status = "creating";
+    } else status = progress.outcome;
+
+    return Response.json({ ...box.data, status });
+  }
 
   if (id !== undefined && method === "DELETE") {
     state.deletes.push(decodeURIComponent(id));
@@ -637,7 +666,9 @@ export async function cleanup() {
   state.delayMs = 0;
   state.envWrites.length = 0;
   state.boot = { polls: 0, outcome: "running" };
+  state.boxBoot = undefined;
   state.statusReads = 0;
+  state.boxReads = 0;
   state.hangCreate = false;
   state.deleteFailures = 0;
   state.deletes.length = 0;
