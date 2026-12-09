@@ -254,3 +254,35 @@ test("cancelling while Box.get stalls deletes the box and reports aborted", asyn
   await vi.waitFor(() => expect(state.boxes.size).toBe(0));
   expect(state.deletes).toHaveLength(1);
 }, 10_000);
+
+test("a durable box that stays creating past the 300 s deadline deletes it and reports timeout with its box ID", async () => {
+  state.boot = { polls: 100, outcome: "running" };
+  const now = Date.now.bind(Date);
+  let skew = 0;
+
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => {
+    if (state.statusReads >= 1) skew = 300_001;
+
+    return now() + skew;
+  });
+
+  try {
+    const error: unknown = await createSandbox(upstash({ apiKey: "mock-key" })).catch(
+      (cause: Error) => cause,
+    );
+
+    expect(state.deletes).toHaveLength(1);
+    expect(state.boxes.size).toBe(0);
+    expect(error).toMatchObject({
+      code: "timeout",
+      provider: "upstash",
+      sandboxId: state.deletes[0],
+      message: expect.stringContaining("Box creation timed out"),
+    });
+    expect(error).toMatchObject({
+      message: expect.stringContaining(state.deletes[0] ?? ""),
+    });
+  } finally {
+    clock.mockRestore();
+  }
+}, 10_000);
