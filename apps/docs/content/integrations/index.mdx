@@ -1,9 +1,11 @@
 ---
 title: Integrations
-description: Use Sandbox SDK with agent frameworks (AI SDK, Mastra, OpenAI Agents SDK, MCP) and web frameworks (Next.js, Hono). Each page shows the wiring and where keys stay.
+seo:
+  title: "TypeScript Sandbox API for AI Agents: Integrations"
+description: "Connect @opencoredev/sandbox-sdk to AI SDK, Mastra, OpenAI Agents, MCP, Next.js, and Hono. One TypeScript sandbox API across 21 cloud providers and Docker."
 ---
 
-Sandbox SDK is a server-side TypeScript library with no framework dependency. These pages show how it fits into the tools you already use: which subpath to import, where the sandbox is created, and where keys stay.
+`@opencoredev/sandbox-sdk` is a server-side TypeScript sandbox API with no framework dependency. Install `@opencoredev/sandbox-sdk`, create a sandbox with `createSandbox(provider)`, and pass `sandboxTools(box)` from `/ai`, `/mastra`, or `/openai`, or run the zero-dependency `/mcp` server. Follow the [Quickstart guide](/getting-started/quickstart) or copy a runnable file from the [agent sandbox starter generator](https://sandbox-sdk.app/blog/sandbox-tool-starters).
 
 Every integration follows the same rules. Provider keys stay on the server. A sandbox that should outlive one request gets a `key`. A sandbox you're done with is destroyed, or reaped later.
 
@@ -43,7 +45,7 @@ Using another framework? `@opencoredev/sandbox-sdk/tools` exports `createSandbox
 
 ## Providers
 
-The provider is a separate choice from the framework. Every integration works with every provider.
+The provider is a separate choice from the framework. Every integration wires up the same way on any provider; tools that call an unsupported feature (such as `start_process` or `preview` on `agentos()`) fail with `unsupported`. Browse all [supported provider adapters](/providers) or [community-maintained adapters](/providers/community).
 
 <CardGroup cols={3}>
   <Card title="Local" href="/providers/local" icon="/integrations/docker.svg">
@@ -62,3 +64,17 @@ The provider is a separate choice from the framework. Every integration works wi
     For unit tests.
   </Card>
 </CardGroup>
+
+## FAQ
+
+### How do I give an AI agent a sandbox API in TypeScript?
+
+Install `@opencoredev/sandbox-sdk` alongside your framework peer and `zod`, create a sandbox with `createSandbox(provider)` on Node 22+ or Bun 1.3+, and pass `sandboxTools(box)` from `@opencoredev/sandbox-sdk/ai`, `/mastra`, or `/openai` to your agent. The tools expose shell commands, file reads and edits, and background processes with Zod-validated inputs, capped output, and automatic secret redaction.
+
+### Does every framework integration work with every sandbox provider?
+
+Yes for wiring: the framework adapter and provider factory are independent, so swapping `local()` for `e2b()`, `daytona()`, or `vercel()` keeps the same agent definition (adding provider-specific options such as `ports` when needed). When a provider lacks a feature (for example, `agentos()` has no SDK background processes or preview URLs), calling that tool fails with `unsupported`; check [Capabilities](/reference/capabilities) before switching.
+
+### How do I integrate Sandbox SDK with another agent framework or MCP client?
+
+Import `createSandboxTools` and `toolSchemas` from `@opencoredev/sandbox-sdk/tools` and convert the Zod schemas with `z.toJSONSchema` for any custom framework. For MCP clients such as Claude Code or Cursor, run `sandbox-sdk mcp` or import `createSandboxMcpServer` from `@opencoredev/sandbox-sdk/mcp`, which has zero extra peer dependencies.
