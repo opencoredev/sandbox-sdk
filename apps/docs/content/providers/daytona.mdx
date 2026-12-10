@@ -1,6 +1,8 @@
 ---
 title: Daytona
-description: Run sandboxes on Daytona, or move E2B code to it by changing one line. Exact sizes, idle auto-stop, lifetimes, allow lists, snapshots, volumes, and previews.
+seo:
+  title: "Daytona in TypeScript: switch from E2B, snapshots and volumes"
+description: "Use Daytona from TypeScript with daytona(), or switch from E2B in one line. No extra package: exact sizes, idle auto-stop, snapshots, volumes, and previews."
 ---
 
 `daytona()` runs each sandbox on [Daytona](https://daytona.io). It calls Daytona's HTTP API directly, so it needs no other package.
@@ -311,6 +313,24 @@ In earlier betas, `box.native` was the SDK's `Sandbox` object. Replace `box.nati
 - Daytona's auto-pause is turned off, so an idle sandbox always stops.
 - File reads and writes use the toolbox's multipart `bulk-download` and `bulk-upload` endpoints. Command output streams over plain HTTP from the session log endpoint.
 - `DAYTONA_TARGET` picks a target. It doesn't set the organization's default region.
+
+## FAQ
+
+### Can I switch from E2B to Daytona without rewriting my code?
+
+Yes. With `@opencoredev/sandbox-sdk`, replace `createSandbox(e2b())` with `createSandbox(daytona())`; `box.run`, `box.files`, background processes, snapshots, and previews keep the same calls. Check two provider differences first: Daytona has no `pause()` or `resume()`, and private previews require sending `preview.headers` (`X-Daytona-Preview-Token`) unless you pass `daytona({ public: true })`.
+
+### Does `daytona()` require installing `@daytonaio/sdk` or `@daytona/sdk`?
+
+No. `@opencoredev/sandbox-sdk/daytona` calls Daytona's REST and toolbox HTTP APIs directly, so you only need `@opencoredev/sandbox-sdk` and `DAYTONA_API_KEY`. Install `@daytonaio/sdk` (or `@daytona/sdk`) only if you want to call `box.native.sdk(...)`.
+
+### How do I mount a Daytona volume or set sandbox size in TypeScript?
+
+Pass `volumes: [{ volumeId, mountPath, subpath? }]` to `daytona()` once the volume state is `ready`; the adapter mounts existing volumes rather than creating them. Pass `size: "small" | "medium" | "large"` or exact `{ cpu, memoryMb, diskGb }` (whole CPUs, memory in whole GiB, and whole GiB of disk) to `createSandbox()`; from a snapshot, the adapter resizes after creation and disk size cannot shrink.
+
+### Does Daytona support pause and resume or public preview URLs?
+
+The Daytona adapter does not implement `pause()` or `resume()`. Use `idleTimeoutMs` to stop idle sandboxes while keeping their disk until Daytona archives them, or `box.snapshot()` to capture the file system (`expiresInMs` fails with `unsupported` unless set to `0`). Previews are private by default and require `preview.headers`, or pass `daytona({ public: true })` for public preview URLs.
 
 ## Next steps
 
