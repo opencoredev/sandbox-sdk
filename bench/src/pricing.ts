@@ -80,6 +80,23 @@ export const pricing: PriceTable = {
     notes:
       "Published usage rates: $0.004/vCPU-hour and $0.00225/GiB-hour of memory, per second while running (not while starting, paused or stopped). Paid plans include disk (Builder 1 TiB across machines), beyond that $0.08/GiB-month; each machine's 20 GiB /data is counted as included. Plan fee and monthly credits ($20 Pro, $100 Builder) and egress ($0.02/GiB beyond the plan's) excluded. Default agent-browser template is 4 vCPU / 8 GiB.",
   },
+  bead: {
+    ...base,
+    cpuSecond: 0.0045 / 3600,
+    memoryGiBSecond: 0.0035 / 3600,
+    diskGiBSecond: 0,
+    retrieved: "2026-12-10",
+    source: "https://api.bead.run/pricing",
+    offeredSizes: [
+      { cpu: 1, memoryGiB: 2 },
+      { cpu: 2, memoryGiB: 4 },
+      { cpu: 4, memoryGiB: 8 },
+      { cpu: 8, memoryGiB: 16 },
+      { cpu: 16, memoryGiB: 32 },
+    ],
+    notes:
+      "Tariff competitive-2026-11-14: $0.0045 per busy vCPU-hour (idle CPU is free, so allocated CPU is an upper bound) and $0.0035 per configured GiB-hour of memory. Disk is a limit, not a charge; kept bytes (snapshots, paused machines) are $0.06/GiB-month and excluded here.",
+  },
   maritime: {
     ...base,
     cpuSecond: 0.0055 / 3600,
@@ -412,6 +429,7 @@ export const defaultCompute: ComputeTable = {
   instabox: { cpu: 4, memoryGiB: 8 },
   // Maritime's default size, small.
   maritime: { cpu: 2, memoryGiB: 4 },
+  bead: { cpu: 2, memoryGiB: 4 },
   // Styne's base template: the default size, 4 vCPU / 8 GiB.
   styne: { cpu: 4, memoryGiB: 8 },
   // Buddy's default tier, 2x4: 2 vCPU and 4 decimal GB.

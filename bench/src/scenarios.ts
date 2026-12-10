@@ -147,6 +147,8 @@ const defaultAccountCaps = new Map([
   ["instabox", 25],
   // Archil's Developer plan cap (Free 5, Team 250): docs.archil.com/administration/billing.md
   ["archil", 20],
+  // bead has no per-organization machine cap; admission decides. 25 at once is the largest burst measured.
+  ["bead", 25],
   // Maritime's Growth plan: 25 machines awake at once.
   ["maritime", 25],
   // Buddy's Pro plan has no published sandbox cap; the bench keeps bursts modest.

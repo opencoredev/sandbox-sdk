@@ -10,6 +10,7 @@ import {
   resolveConfig as basetenConfig,
   type BasetenConfig,
 } from "@opencoredev/sandbox-sdk/baseten";
+import { resolveConfig as beadConfig } from "@opencoredev/sandbox-sdk/bead";
 import { resolveConfig as beamConfig, type BeamConfig } from "@opencoredev/sandbox-sdk/beam";
 import { resolveConfig as boatConfig, type BoatConfig } from "@opencoredev/sandbox-sdk/boat";
 import { resolveConfig as boxdConfig, type BoxdConfig } from "@opencoredev/sandbox-sdk/boxd";
@@ -50,6 +51,7 @@ export interface Connections {
   agent37: Agent37Config;
   archil: ArchilConfig;
   baseten: BasetenConfig;
+  bead: E2BConfig;
   beam: BeamConfig;
   boat: BoatConfig;
   boxd: BoxdConfig;
@@ -338,6 +340,8 @@ function resolve(name: string, options: ConnectionOptions): Connection {
       return { name, config: daytonaConfig(options) };
     case "e2b":
       return { name, config: e2bConfig(options) };
+    case "bead":
+      return { name, config: beadConfig(options) };
     case "freestyle":
       return { name, config: freestyleConfig(options) };
     case "instabox":
@@ -406,6 +410,8 @@ function byName(connection: Connection): Partial<Connections> {
       return { daytona: connection.config };
     case "e2b":
       return { e2b: connection.config };
+    case "bead":
+      return { bead: connection.config };
     case "freestyle":
       return { freestyle: connection.config };
     case "instabox":

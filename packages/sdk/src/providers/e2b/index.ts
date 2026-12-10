@@ -386,6 +386,18 @@ export function resolveConfig(options: E2BConnection = {}): E2BConfig {
  * Talks to E2B's control plane and to envd directly over HTTP; the `e2b` package is not needed.
  */
 export function e2b(options: E2BOptions = {}): E2BProvider {
+  return e2bCompatible(options);
+}
+
+/**
+ * @internal The E2B adapter for an E2B-compatible API that sets CPU and memory per sandbox rather than per
+ * template (bead). `allocate` maps `CreateInput.size` to the create body's sizing fields; without it, a size is
+ * refused as on E2B.
+ */
+export function e2bCompatible(
+  options: E2BOptions,
+  allocate?: (size: CreateInput["size"]) => { cpuCount: number } | undefined,
+): E2BProvider {
   const domain = () => domainOf(options);
   const apiKey = () => apiKeyOf(options);
 
@@ -1078,7 +1090,8 @@ export function e2b(options: E2BOptions = {}): E2BProvider {
     api: createNativeApi<E2BPlane, E2BClientSdk>({ http, placeholder: "sandboxId", sdk: binding }),
     create: (input) =>
       call(undefined, async () => {
-        validate(input, options);
+        const allocation = allocate?.(input.size);
+        validate(allocate ? { ...input, size: undefined } : input, options);
         const createdAt = Date.now();
 
         // An auto-paused sandbox outlives its timeout, so no hard deadline is recorded.
@@ -1105,6 +1118,7 @@ export function e2b(options: E2BOptions = {}): E2BProvider {
             path: "/v2/sandboxes",
             body: {
               templateID: input.from ?? options.template ?? "base",
+              ...allocation,
               // validate() keeps the reserved tags out of the labels.
               metadata: {
                 ...input.labels,

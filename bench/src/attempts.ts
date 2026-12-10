@@ -18,6 +18,7 @@ export const cloudProviders = [
   "baseten",
   "instabox",
   "maritime",
+  "bead",
   "buddy",
   "agent37",
   "beam",

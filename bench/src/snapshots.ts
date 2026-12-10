@@ -201,6 +201,60 @@ async function isSuperserveInUse(response: Response) {
 }
 
 /**
+ * bead's control plane through the adapter instance's connection. Snapshot calls never need the source
+ * to be running. Never follows a redirect, for the same reasons as {@link maritimeFetch}.
+ */
+function beadFetch(provider: Provider, path: string, init: RequestInit = {}) {
+  const { apiKey, apiUrl } = connectionOf(provider, "bead");
+  const headers = new Headers(init.headers);
+
+  headers.set("X-API-Key", apiKey);
+
+  return fetch(`${apiUrl.replace(/\/+$/, "")}${path}`, { ...init, headers, redirect: "error" });
+}
+
+/** bead's snapshot details: only its own `sourceSandboxId` names the source. */
+const beadSnapshot = z.object({ snapshotId: z.string(), sourceSandboxId: z.string().nullish() });
+
+/** Only bead's own `snapshot <id> not found` is absence; a route-level 404 names the route instead. */
+async function isBeadSnapshotNotFound(response: Response, id: string): Promise<boolean> {
+  const body = z.object({ message: z.string() }).safeParse(await response.json().catch(() => null));
+
+  return body.success && body.data.message === `snapshot ${id} not found`;
+}
+
+async function snapshotsFromBeadSandbox(provider: Provider, sourceSandboxId: string) {
+  // Captures are matched by ID; a bead name is the tenant's own label, not the run's.
+  const found: { id: string; name?: string }[] = [];
+  let after: string | undefined;
+
+  // GET /snapshots pages at 100 with limit + afterID.
+  for (let page = 0; page < 100; page++) {
+    const query = new URLSearchParams({ limit: "100" });
+
+    if (after !== undefined) query.set("afterID", after);
+
+    const response = await beadFetch(provider, `/snapshots?${query}`);
+
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw httpError("bead snapshot listing failed", response.status);
+    }
+
+    const listing = z.array(beadSnapshot).parse(await response.json());
+
+    for (const snapshot of listing)
+      if (snapshot.sourceSandboxId === sourceSandboxId) found.push({ id: snapshot.snapshotId });
+
+    if (listing.length < 100) return found;
+
+    after = listing[listing.length - 1]!.snapshotId;
+  }
+
+  throw new Error("Snapshot recovery exceeded pagination bound");
+}
+
+/**
  * Maritime's control plane through the adapter instance's connection. Snapshot calls never need the
  * source to be running.
  */
@@ -1038,6 +1092,22 @@ export async function snapshotCleaner(
     };
   }
 
+  if (name === "bead")
+    // A fresh request: cleanup can run after the source machine is gone.
+    return async (id, signal) => {
+      const response = await beadFetch(provider, `/snapshots/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+        headers: { "Idempotency-Key": crypto.randomUUID() },
+        signal,
+      });
+
+      if (response.status === 404 && (await isBeadSnapshotNotFound(response, id))) return;
+
+      await response.body?.cancel().catch(() => {});
+
+      if (!response.ok) throw httpError("bead snapshot delete failed", response.status);
+    };
+
   if (name === "superserve") {
     return async (id, signal) => {
       const response = await superserveFetch(provider, `/snapshots/${encodeURIComponent(id)}`, {
@@ -1528,6 +1598,8 @@ export async function snapshotsFromSource(
 
   if (name === "maritime") return snapshotsFromMaritimeSandbox(provider, sourceSandboxId, ids);
 
+  if (name === "bead") return snapshotsFromBeadSandbox(provider, sourceSandboxId);
+
   if (microsandboxTier(name) !== undefined)
     return microsandboxSnapshotsFromSource(
       connectionOf(provider, "microsandbox"),
@@ -1835,6 +1907,30 @@ export async function inspectSnapshot(
           throw new Error("Snapshot source metadata unavailable; no deletion attempted");
 
         return { exists: true, sourceId: source.data };
+      }
+
+      case "bead": {
+        const response = await beadFetch(provider, `/snapshots/${encodeURIComponent(id)}`, {
+          signal,
+        });
+
+        if (response.status === 404) {
+          if (await isBeadSnapshotNotFound(response, id)) return { exists: false };
+          throw httpError("Snapshot metadata unavailable", response.status);
+        }
+
+        if (!response.ok) {
+          await response.body?.cancel();
+          throw httpError("Snapshot metadata unavailable", response.status);
+        }
+
+        const snapshot = beadSnapshot.parse(await response.json());
+
+        if (snapshot.snapshotId !== id) throw new Error("Snapshot metadata ID mismatch");
+
+        if (!snapshot.sourceSandboxId) throw new Error("Snapshot source metadata unavailable");
+
+        return { exists: true, sourceId: snapshot.sourceSandboxId };
       }
 
       case "maritime": {

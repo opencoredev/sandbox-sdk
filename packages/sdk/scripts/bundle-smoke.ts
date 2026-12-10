@@ -50,6 +50,7 @@ const fakes = {
   instabox: `{ apiKey: "ibk_smoke", requestTimeoutMs: 5000 }`,
   archil: `{ apiKey: "smoke-key", region: "aws-us-east-1" }`,
   maritime: `{ apiKey: "mk_smoke", requestTimeoutMs: 5000 }`,
+  bead: `{ apiKey: "smoke-key", requestTimeoutMs: 5000 }`,
   microsandbox: `{ apiKey: "msb_smoke_key", requestTimeoutMs: 5000 }`,
   styne: `{ apiKey: "smoke-key", requestTimeoutMs: 5000 }`,
   buddy: `{ token: "smoke-token", workspace: "smoke-ws", requestTimeoutMs: 5000 }`,

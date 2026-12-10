@@ -85,6 +85,8 @@ const defaults: DefaultAllocations = {
   // Archil's default, 1 vCPU and 2048 MiB. The root disk (about 1 TB, not configurable) bills
   // stored data as storage, not a provisioned size, so none is counted.
   archil: { cpu: 1, memoryGiB: 2, diskGiB: 0 },
+  // bead's default size, small: 2 vCPU / 4 GiB with a 40 GiB disk limit (GET /pricing, 2026-12-10).
+  bead: { cpu: 2, memoryGiB: 4, diskGiB: 40 },
   // Maritime's default size, small: 2 vCPU / 4 GiB with a 12 GiB root disk (nproc, df, 2026-11-23).
   maritime: { cpu: 2, memoryGiB: 4, diskGiB: 12 },
   // Microsandbox Cloud's create defaults (CloudSandboxComputeResources, openapi.json 2026-11-24):

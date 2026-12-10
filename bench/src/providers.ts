@@ -7,6 +7,7 @@ import { bindConnection } from "./connections.js";
 
 const templateKeys = new Map([
   ["e2b", "template"],
+  ["bead", "template"],
   ["superserve", "template"],
   ["instabox", "template"],
   ["maritime", "template"],
@@ -80,6 +81,7 @@ const credentials = new Map([
   ["buddy", ["BUDDY_TOKEN", "BUDDY_WORKSPACE"]],
   ["agent37", ["AGENT37_API_KEY"]],
   ["e2b", ["E2B_API_KEY"]],
+  ["bead", ["BEAD_API_KEY"]],
   ["railway", ["RAILWAY_API_TOKEN", "RAILWAY_ENVIRONMENT_ID"]],
   ["vercel", ["VERCEL_TOKEN", "VERCEL_TEAM_ID", "VERCEL_PROJECT_ID"]],
   ["daytona", ["DAYTONA_API_KEY"]],
