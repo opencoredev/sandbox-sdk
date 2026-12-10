@@ -378,7 +378,48 @@ test("Upstash listing skips corrupt or vanished metadata and preserves auth fail
   read.mockRejectedValue(Object.assign(new Error("gone"), { statusCode: 404 }));
   expect(await factory().list({})).toEqual([]);
   read.mockRejectedValue(Object.assign(new Error("denied"), { statusCode: 401 }));
-  await expect(factory().list({})).rejects.toMatchObject({ code: "auth" });
+  await expect(factory().list({})).rejects.toMatchObject({ code: "auth", sandboxId: box.id });
+});
+
+test("Upstash listing skips creating and errored boxes without running metadata execs", async () => {
+  const ready = await createSandbox(factory(), { labels: { role: "ready" } });
+  const creating = await createSandbox(factory(), { labels: { role: "creating" } });
+  const errored = await createSandbox(factory(), { labels: { role: "errored" } });
+  const creatingBox = state.boxes.get(creating.id);
+  const erroredBox = state.boxes.get(errored.id);
+
+  if (!creatingBox || !erroredBox) throw new Error("Missing mock boxes");
+  creatingBox.data.status = "creating";
+  erroredBox.data.status = "error";
+
+  const creatingExec = vi
+    .spyOn(creatingBox.exec, "command")
+    .mockRejectedValue(Object.assign(new Error("box is still creating"), { statusCode: 500 }));
+
+  const erroredExec = vi
+    .spyOn(erroredBox.exec, "command")
+    .mockRejectedValue(Object.assign(new Error("box failed"), { statusCode: 500 }));
+
+  const listed = await factory().list({});
+  expect(listed.map((item) => item.id)).toEqual([ready.id]);
+  expect(creatingExec).not.toHaveBeenCalled();
+  expect(erroredExec).not.toHaveBeenCalled();
+});
+
+test("Upstash listing preserves sandboxId when a live box metadata read fails", async () => {
+  const box = await createSandbox(factory());
+  const native = state.boxes.get(box.id);
+
+  if (!native) throw new Error("Missing mock box");
+  vi.spyOn(native.exec, "command").mockRejectedValue(
+    Object.assign(new Error("internal server error"), { statusCode: 500 }),
+  );
+
+  await expect(factory().list({})).rejects.toMatchObject({
+    code: "unavailable",
+    provider: "upstash",
+    sandboxId: box.id,
+  });
 });
 
 test("create carries shell-safe discovery metadata without a post-create call", async () => {

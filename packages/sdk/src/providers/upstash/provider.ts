@@ -180,6 +180,13 @@ function info(data: Pick<BoxData, "id" | "status" | "created_at">, meta: Metadat
   };
 }
 
+/** Box statuses that cannot answer metadata execs yet or are already gone. */
+const unlistableStatuses: ReadonlySet<BoxData["status"]> = new Set([
+  "creating",
+  "error",
+  "deleted",
+]);
+
 /** Upstash flags ephemeral boxes in list and get records; the 0.7.9 types omit it. */
 const isEphemeral = (data: BoxData) => "ephemeral" in data && data.ephemeral === true;
 
@@ -531,28 +538,58 @@ export function createUpstashProvider<B extends UpstashBox, E extends UpstashEph
         }
       }
 
+      const readBootStatus = async (): Promise<string> => {
+        if (from === undefined) return (await value.getStatus()).status;
+
+        // Box.fromSnapshot polls GET /v2/box/{id} until restore finishes; /status can report
+        // running as soon as the container boots, before snapshot files are in place.
+        const timeout = Math.min(config.timeout ?? 600_000, Math.max(1, end - Date.now()));
+
+        const pollSignal = signal
+          ? AbortSignal.any([AbortSignal.timeout(timeout), signal])
+          : AbortSignal.timeout(timeout);
+
+        const poll = await fetch(`${baseUrl}/v2/box/${encodeURIComponent(created.id)}`, {
+          headers,
+          signal: pollSignal,
+        });
+
+        if (!poll.ok) throw await httpError(poll);
+        const body: unknown = await poll.json();
+
+        return isCreatedBox(body) ? body.status : status;
+      };
+
       let status = created.status;
 
       while (status === "creating") {
         if (signal?.aborted) throw aborted();
 
         if (Date.now() >= end)
-          throw new Error(
-            from === undefined ? "Box creation timed out" : "Box creation from snapshot timed out",
+          throw new SandboxError(
+            from === undefined
+              ? `Upstash box ${created.id}: Box creation timed out. Retry when ready.`
+              : `Upstash box ${created.id}: Box creation from snapshot timed out. Retry when ready.`,
+            { code: "timeout", provider: "upstash", sandboxId: created.id, retryable: true },
           );
         await new Promise((resolve) => setTimeout(resolve, 200));
 
         // Like the native poll, ride out a failed status read, unless it can never succeed.
         try {
-          status = (await value.getStatus()).status;
+          status = await readBootStatus();
         } catch (error) {
+          if (signal?.aborted) throw aborted();
+
           if (["auth", "not_found"].includes(upstashError(error, created.id).code)) throw error;
         }
       }
 
       if (status === "error")
-        throw new Error(
-          from === undefined ? "Box creation failed" : "Box creation from snapshot failed",
+        throw new SandboxError(
+          from === undefined
+            ? `Upstash box ${created.id}: Box creation failed.`
+            : `Upstash box ${created.id}: Box creation from snapshot failed.`,
+          { code: "provider", provider: "upstash", sandboxId: created.id },
         );
 
       return value;
@@ -831,9 +868,10 @@ export function createUpstashProvider<B extends UpstashBox, E extends UpstashEph
 
           for (const data of await Box.list({ ...config, label: marker })) {
             // Each mode owns only its own product, so find() never crosses products.
+            // Boxes still creating or failed cannot run metadata execs yet and return HTTP 500.
             if (
               !data.labels?.includes(marker) ||
-              data.status === "deleted" ||
+              unlistableStatuses.has(data.status) ||
               isEphemeral(data) !== (ttl !== undefined)
             )
               continue;
@@ -844,7 +882,11 @@ export function createUpstashProvider<B extends UpstashBox, E extends UpstashEph
               if (Object.entries(labels).every(([key, value]) => meta.labels[key] === value))
                 result.push(info(data, meta));
             } catch (error) {
-              if (upstashError(error).code !== "not_found") throw error;
+              const mapped = upstashError(error, data.id, false, "list", (text) =>
+                redactor.text(text),
+              );
+
+              if (mapped.code !== "not_found") throw mapped;
             }
           }
 

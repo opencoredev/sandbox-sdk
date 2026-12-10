@@ -254,3 +254,57 @@ test("cancelling while Box.get stalls deletes the box and reports aborted", asyn
   await vi.waitFor(() => expect(state.boxes.size).toBe(0));
   expect(state.deletes).toHaveLength(1);
 }, 10_000);
+
+test("a durable box that stays creating past the 300 s deadline deletes it and reports timeout with its box ID", async () => {
+  state.boot = { polls: 100, outcome: "running" };
+  const now = Date.now.bind(Date);
+  let skew = 0;
+
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => {
+    if (state.statusReads >= 1) skew = 300_001;
+
+    return now() + skew;
+  });
+
+  try {
+    const error: unknown = await createSandbox(upstash({ apiKey: "mock-key" })).catch(
+      (cause: Error) => cause,
+    );
+
+    expect(state.deletes).toHaveLength(1);
+    expect(state.boxes.size).toBe(0);
+    expect(error).toMatchObject({
+      code: "timeout",
+      provider: "upstash",
+      sandboxId: state.deletes[0],
+      message: expect.stringContaining("Box creation timed out"),
+    });
+    expect(error).toMatchObject({
+      message: expect.stringContaining(state.deletes[0] ?? ""),
+    });
+  } finally {
+    clock.mockRestore();
+  }
+}, 10_000);
+
+test("snapshot restore polls GET /v2/box/{id} until creating clears even if /status reports running early", async () => {
+  const source = await createSandbox(upstash({ apiKey: "mock-key" }));
+  const snap = await source.snapshot();
+  await source.destroy();
+
+  // Simulate Upstash standard Box: /status reports "running" as soon as the container starts,
+  // while GET /v2/box/{id} still reports "creating" until snapshot files finish restoring.
+  state.boot = { polls: 0, outcome: "running" };
+  state.boxBoot = { polls: 3, outcome: "running" };
+  state.statusReads = 0;
+  state.boxReads = 0;
+
+  const restored = await createSandbox(upstash({ apiKey: "mock-key" }), { from: snap.id });
+
+  try {
+    expect(state.boxReads).toBe(4);
+    expect(state.statusReads).toBe(0);
+  } finally {
+    await restored.destroy();
+  }
+});
