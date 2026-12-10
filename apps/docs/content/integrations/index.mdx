@@ -5,7 +5,7 @@ seo:
 description: "Connect @opencoredev/sandbox-sdk to AI SDK, Mastra, OpenAI Agents, MCP, Next.js, and Hono. One TypeScript sandbox API across 21 cloud providers and Docker."
 ---
 
-`@opencoredev/sandbox-sdk` is a server-side TypeScript sandbox API with no framework dependency. Install `@opencoredev/sandbox-sdk`, create a sandbox with `createSandbox(provider)`, and pass `sandboxTools(box)` from `/ai`, `/mastra`, or `/openai`, or run the zero-dependency `/mcp` server. Follow the [Quickstart guide](/getting-started/quickstart) or copy a runnable file from the [agent sandbox starter generator](https://sandbox-sdk.app/blog/sandbox-tool-starters).
+`@opencoredev/sandbox-sdk` is a server-side TypeScript sandbox API with no framework dependency. Install `@opencoredev/sandbox-sdk` (plus your framework peer and `zod` for `/ai`, `/mastra`, or `/openai`; `/mcp` has zero extra peers), create a sandbox with `createSandbox(provider)`, and pass `sandboxTools(box)` or wrap the handle with `/mcp`. Follow the [Quickstart guide](/getting-started/quickstart) or copy a runnable file from the [agent sandbox starter generator](https://sandbox-sdk.app/blog/sandbox-tool-starters).
 
 Every integration follows the same rules. Provider keys stay on the server. A sandbox that should outlive one request gets a `key`. A sandbox you're done with is destroyed, or reaped later.
 
@@ -45,7 +45,7 @@ Using another framework? `@opencoredev/sandbox-sdk/tools` exports `createSandbox
 
 ## Providers
 
-The provider is a separate choice from the framework. Every integration wires up the same way on any provider; tools that call an unsupported feature (such as `start_process` or `preview` on `agentos()`) fail with `unsupported`. Browse all [supported provider adapters](/providers) or [community-maintained adapters](/providers/community).
+The provider is a separate choice from the framework. Every programmatic integration wires up the same way on any provider, including [community-maintained adapters](/providers/community) (the `sandbox-sdk mcp` CLI accepts built-in providers); tools that call an unsupported feature (such as `start_process` or `preview` on `agentos()`) fail with `unsupported`. Browse all [supported provider adapters](/providers).
 
 <CardGroup cols={3}>
   <Card title="Local" href="/providers/local" icon="/integrations/docker.svg">
@@ -77,4 +77,4 @@ Yes for wiring: the framework adapter and provider factory are independent, so s
 
 ### How do I integrate Sandbox SDK with another agent framework or MCP client?
 
-Import `createSandboxTools` and `toolSchemas` from `@opencoredev/sandbox-sdk/tools` and convert the Zod schemas with `z.toJSONSchema` for any custom framework. For MCP clients such as Claude Code or Cursor, run `sandbox-sdk mcp` or import `createSandboxMcpServer` from `@opencoredev/sandbox-sdk/mcp`, which has zero extra peer dependencies.
+Import `createSandboxTools` and `toolSchemas` from `@opencoredev/sandbox-sdk/tools` and convert the Zod schemas with `z.toJSONSchema` for any custom framework. For MCP clients such as Claude Code or Cursor, run `sandbox-sdk mcp --provider <name>` (or set `SANDBOX_PROVIDER`) for built-in providers, or import `createSandboxMcpServer` and `serveMcpStdio` from `@opencoredev/sandbox-sdk/mcp` for any provider (including community adapters) with zero extra peer dependencies.
