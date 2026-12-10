@@ -23,7 +23,7 @@ import {
   type TemplateSpec,
   type Terminal,
 } from "../../provider.js";
-import { e2bError, mapE2BError } from "./errors.js";
+import { e2bBrand, e2bError, mapE2BError, type E2BBrand } from "./errors.js";
 import { isBoolean, isNumber, isObject, isRecord, isString } from "./narrow.js";
 import {
   createEnvd,
@@ -336,20 +336,20 @@ export interface E2BConfig {
   readonly sandboxUrl?: string;
 }
 
-function domainOf(options: E2BConnection): string {
-  return options.domain ?? (process.env.E2B_DOMAIN || "e2b.app");
+function domainOf(options: E2BConnection, env = e2bBrand.env): string {
+  return options.domain ?? (env.E2B_DOMAIN || "e2b.app");
 }
 
-function apiUrlOf(options: E2BConnection): string {
-  return options.apiUrl || process.env.E2B_API_URL || `https://api.${domainOf(options)}`;
+function apiUrlOf(options: E2BConnection, env = e2bBrand.env): string {
+  return options.apiUrl || env.E2B_API_URL || `https://api.${domainOf(options, env)}`;
 }
 
-function sandboxUrlOf(options: E2BConnection): string | undefined {
-  return options.sandboxUrl || process.env.E2B_SANDBOX_URL || undefined;
+function sandboxUrlOf(options: E2BConnection, env = e2bBrand.env): string | undefined {
+  return options.sandboxUrl || env.E2B_SANDBOX_URL || undefined;
 }
 
-function apiKeyOf(options: E2BConnection): string {
-  const key = options.apiKey ?? process.env.E2B_API_KEY;
+function apiKeyOf(options: E2BConnection, env = e2bBrand.env): string {
+  const key = options.apiKey ?? env.E2B_API_KEY;
 
   if (!key?.trim())
     throw new SandboxError(
@@ -392,14 +392,15 @@ export function e2b(options: E2BOptions = {}): E2BProvider {
 /**
  * @internal The E2B adapter for an E2B-compatible API that sets CPU and memory per sandbox rather than per
  * template (bead). `allocate` maps `CreateInput.size` to the create body's sizing fields; without it, a size is
- * refused as on E2B.
+ * refused as on E2B. `brand` names the service and key variable in request errors.
  */
 export function e2bCompatible(
   options: E2BOptions,
   allocate?: (size: CreateInput["size"]) => { cpuCount: number } | undefined,
+  brand: E2BBrand = e2bBrand,
 ): E2BProvider {
-  const domain = () => domainOf(options);
-  const apiKey = () => apiKeyOf(options);
+  const domain = () => domainOf(options, brand.env);
+  const apiKey = () => apiKeyOf(options, brand.env);
 
   const requestTimeoutMs = options.requestTimeoutMs ?? 60_000;
   const connections = new Map<string, Connection>();
@@ -418,15 +419,15 @@ export function e2bCompatible(
   }
 
   const http = createHttpClient<E2BPlane>({
-    provider: "e2b",
-    label: "E2B",
+    provider: brand.provider,
+    label: brand.label,
     defaultPlane: "api",
     timeoutMs: requestTimeoutMs,
     mapError: mapE2BError,
-    authHint: "Check E2B_API_KEY and the E2B domain.",
+    authHint: `Check ${brand.keyVariable} and the ${brand.label} domain.`,
     secrets: () => [
       options.apiKey,
-      process.env.E2B_API_KEY,
+      process.env[brand.keyVariable],
       ...[...connections.values()].flatMap((item) => [
         item.envdAccessToken,
         item.trafficAccessToken,
@@ -434,7 +435,7 @@ export function e2bCompatible(
     ],
     planes: {
       api: {
-        baseUrl: () => apiUrlOf(options),
+        baseUrl: () => apiUrlOf(options, brand.env),
         auth: () => ({ "x-api-key": apiKey() }),
       },
       envd: {
@@ -449,7 +450,7 @@ export function e2bCompatible(
           const { domain: host } = connection(sandboxId);
 
           return (
-            sandboxUrlOf(options) ||
+            sandboxUrlOf(options, brand.env) ||
             (sharedRouting.has(host)
               ? `https://sandbox.${host}`
               : `https://${envdPort}-${sandboxId}.${host}`)
@@ -614,7 +615,7 @@ export function e2bCompatible(
     try {
       return await action();
     } catch (cause) {
-      throw e2bError(cause, id);
+      throw e2bError(cause, id, brand);
     }
   }
 
@@ -1522,7 +1523,7 @@ export function e2bCompatible(
 
         if (options.previewUrl === "routing-headers") {
           const base =
-            sandboxUrlOf(options) ??
+            sandboxUrlOf(options, brand.env) ??
             (sharedRouting.has(host) ? `https://sandbox.${host}` : undefined);
 
           if (!base)

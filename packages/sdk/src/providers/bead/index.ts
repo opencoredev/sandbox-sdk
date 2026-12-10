@@ -2,7 +2,6 @@ import { isString } from "../../shared/narrow.js";
 import { SandboxError, type CreateInput, type Provider } from "../../provider.js";
 import {
   e2bCompatible,
-  resolveConfig as resolveE2BConfig,
   type E2BConfig,
   type E2BNative,
   type E2BOptions,
@@ -15,7 +14,7 @@ export type BeadCapability = "pause" | "size" | "snapshot" | "snapshot-delete";
 
 export type BeadProvider = Provider<E2BNative, BeadCapability> &
   Pick<E2BProvider, "api"> &
-  Required<Pick<Provider, "deleteSnapshot">>;
+  Required<Pick<Provider, "snapshot" | "deleteSnapshot">>;
 
 /** bead's public sizes; a create picks one by vCPU count (`cpuCount`). Without a size, a machine is small. */
 const sizes = {
@@ -28,10 +27,11 @@ const sizes = {
 
 function fail(
   message: string,
-  code: "auth" | "unsupported" | "invalid_argument" | "provider",
+  code: "auth" | "unsupported" | "provider" | "outcome_unknown",
   sandboxId?: string,
+  cause?: unknown,
 ): never {
-  throw new SandboxError(message, { code, provider: "bead", sandboxId });
+  throw new SandboxError(message, { code, provider: "bead", sandboxId, cause });
 }
 
 function allocate(size: CreateInput["size"]) {
@@ -66,7 +66,7 @@ export function resolveConfig(options: Pick<BeadOptions, "apiKey" | "domain"> = 
 
   const domain = options.domain ?? "bead.run";
 
-  return resolveE2BConfig({ apiKey, domain, apiUrl: `https://api.${domain}` });
+  return { apiKey, domain, apiUrl: `https://api.${domain}` };
 }
 
 interface BeadSnapshot {
@@ -80,17 +80,13 @@ interface BeadSnapshot {
  * E2B adapter; machine sizes, preview URLs and snapshots use bead's own API.
  */
 export function bead(options: BeadOptions = {}): BeadProvider {
-  if (process.env.E2B_SANDBOX_URL)
-    fail(
-      "E2B_SANDBOX_URL would route bead's sandbox traffic elsewhere. Unset it to use bead.",
-      "invalid_argument",
-    );
-
   const config = resolveConfig(options);
 
   const upstream = e2bCompatible(
     { ...options, apiKey: config.apiKey, domain: config.domain, apiUrl: config.apiUrl },
     allocate,
+    // No E2B_* variable is read: every connection setting is bead's own.
+    { provider: "bead", label: "bead", keyVariable: "BEAD_API_KEY", env: {} },
   );
 
   const {
@@ -148,32 +144,51 @@ export function bead(options: BeadOptions = {}): BeadProvider {
       const snapshotId = snapshot.snapshotId;
       const deadline = Date.now() + 600_000;
 
-      while (snapshot.localUsable !== true && snapshot.status !== "ready") {
-        if (!["capturing", "publishing"].includes(snapshot.status ?? ""))
-          fail(`bead snapshot ${snapshotId} is ${snapshot.status}.`, "provider", id);
+      try {
+        while (snapshot.localUsable !== true && snapshot.status !== "ready") {
+          if (!["capturing", "publishing"].includes(snapshot.status ?? ""))
+            fail(`bead snapshot ${snapshotId} is ${snapshot.status}.`, "provider", id);
 
-        if (Date.now() > deadline)
-          fail(`bead snapshot ${snapshotId} was not usable within 600 seconds.`, "provider", id);
-        await new Promise((resolve) => setTimeout(resolve, 500));
-        snapshot = await upstream.api.request<BeadSnapshot>(
-          "GET",
-          `/snapshots/${encodeURIComponent(snapshotId)}`,
-        );
+          if (Date.now() > deadline)
+            fail(`bead snapshot ${snapshotId} was not usable within 600 seconds.`, "provider", id);
+          await new Promise((resolve) => setTimeout(resolve, 500));
+          snapshot = await upstream.api.request<BeadSnapshot>(
+            "GET",
+            `/snapshots/${encodeURIComponent(snapshotId)}`,
+          );
+        }
+      } catch (error) {
+        // A retry captures again under a new Idempotency-Key, so a capture this call can't confirm is
+        // deleted first; if that fails too, the error is not retryable and names the snapshot.
+        try {
+          await deleteSnapshot(snapshotId);
+        } catch (cleanup) {
+          fail(
+            `bead snapshot ${snapshotId} could not be confirmed or deleted. Delete it before retrying.`,
+            "outcome_unknown",
+            id,
+            cleanup,
+          );
+        }
+
+        throw error;
       }
 
       return { id: snapshotId };
     },
-    async deleteSnapshot(snapshotId) {
-      try {
-        await upstream.api.request("DELETE", `/snapshots/${encodeURIComponent(snapshotId)}`, {
-          headers: { "Idempotency-Key": crypto.randomUUID() },
-        });
-
-        return true;
-      } catch (cause) {
-        if (cause instanceof SandboxError && cause.code === "not_found") return false;
-        throw cause;
-      }
-    },
+    deleteSnapshot,
   };
+
+  async function deleteSnapshot(snapshotId: string) {
+    try {
+      await upstream.api.request("DELETE", `/snapshots/${encodeURIComponent(snapshotId)}`, {
+        headers: { "Idempotency-Key": crypto.randomUUID() },
+      });
+
+      return true;
+    } catch (cause) {
+      if (cause instanceof SandboxError && cause.code === "not_found") return false;
+      throw cause;
+    }
+  }
 }

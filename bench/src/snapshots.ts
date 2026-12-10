@@ -223,7 +223,11 @@ async function isBeadSnapshotNotFound(response: Response, id: string): Promise<b
   return body.success && body.data.message === `snapshot ${id} not found`;
 }
 
-async function snapshotsFromBeadSandbox(provider: Provider, sourceSandboxId: string) {
+async function snapshotsFromBeadSandbox(
+  provider: Provider,
+  sourceSandboxId: string,
+  signal?: AbortSignal,
+) {
   // Captures are matched by ID; a bead name is the tenant's own label, not the run's.
   const found: { id: string; name?: string }[] = [];
   let after: string | undefined;
@@ -234,7 +238,7 @@ async function snapshotsFromBeadSandbox(provider: Provider, sourceSandboxId: str
 
     if (after !== undefined) query.set("afterID", after);
 
-    const response = await beadFetch(provider, `/snapshots?${query}`);
+    const response = await beadFetch(provider, `/snapshots?${query}`, { signal });
 
     if (!response.ok) {
       await response.body?.cancel();
@@ -1598,7 +1602,7 @@ export async function snapshotsFromSource(
 
   if (name === "maritime") return snapshotsFromMaritimeSandbox(provider, sourceSandboxId, ids);
 
-  if (name === "bead") return snapshotsFromBeadSandbox(provider, sourceSandboxId);
+  if (name === "bead") return snapshotsFromBeadSandbox(provider, sourceSandboxId, signal);
 
   if (microsandboxTier(name) !== undefined)
     return microsandboxSnapshotsFromSource(
@@ -2068,6 +2072,7 @@ export async function inspectSnapshot(
       name !== "maritime" &&
       name !== "styne" &&
       name !== "buddy" &&
+      name !== "bead" &&
       lookupError(error, name, `${name}:snapshot-exact-get`).result === "not-found"
     )
       return { exists: false };

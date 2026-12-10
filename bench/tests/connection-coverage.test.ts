@@ -327,6 +327,7 @@ describe("no provider the bench builds skips the fingerprint check", () => {
       "AGENT37_API_KEY",
       "ARCHIL_API_KEY",
       "BASETEN_API_KEY",
+      "BEAD_API_KEY",
       "BEAM_TOKEN",
       "BEAM_WORKSPACE_ID",
       "BOAT_API_KEY",
