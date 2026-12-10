@@ -431,6 +431,12 @@ Buddy has no usage or billing API, so every Buddy cost is an estimate: the nativ
 
 Snapshots are named by the run (`bench-<run>-<8 hex>`) and journaled with their source before `POST /sandboxes/{id}/snapshots`, under that name, since the ID comes only with the answer. The answer's ID replaces the pending name in the journal in one write, before the wait for `CREATED` and before any delete. A save whose answer was lost is settled by its exact name in the source's and the workspace's snapshot lists; a miss never drops it while the source exists and the save could still land (ten minutes), so an unsettled save keeps the entry, and its source, for `bench reap`. A delete checks the exact ID, the journaled name and the source in the snapshot's URL.
 
+### tesser
+
+tesser (`TESSER_TOKEN` and `TESSER_ORG`, an org API token from `tesser member token create` and the org id) needs nothing else on the bench host. Commands run for at most 5 minutes, so tesser is left out of tracks with longer commands. The default track is tesser's default size, standard, 2 vCPU / 8 GiB; there is no 4/8, so the same-machine track asks for large, `--size tesser=4:16384`, and its fingerprints are not equal-spec. Every size has a 40 GB disk, so a `diskGb` is refused before the run. Boxes have no hard lifetime and no per-box idle timeout; an idle box sleeps after the org's sleep-after.
+
+Rates (https://tesser.sh/pricing, 2026-12-04): $0.045/hour small, $0.08 standard, $0.15 large, $0.29 xlarge, per second while awake; asleep boxes, and so the adapter's snapshots (forks of the disk kept asleep), cost nothing. The public API has no per-box usage read, so every tesser cost is an estimate. Bursts are capped at 50, the Max plan's box limit.
+
 ### Agent 37
 
 Agent 37 (`AGENT37_API_KEY`, `~/.config/sandbox-bench/AGENT37_API_KEY`; optional `AGENT37_API_URL` and `AGENT37_EXEC_URL`) runs `default` instances: shared-CPU containers at the 1x rate, never the `vm` (2.5x) or `performance` (4x) types. The default track is Agent 37's default and smallest size, 2 vCPU / 4 GB with a 4 GB disk on `agent37-base` (Debian 12 with Node.js, Python 3 and git); the same-spec track asks for `--size agent37=medium` (4 vCPU / 8 GB, 6 GB disk). The adapter's presets are small 2/4, medium 4/8 and large 4/16, and exact sizes are those three plus 4/32, each with an optional `diskGb` within its range. A 4 GB disk may be too small for the realistic profiles; `--size agent37=2:4096:12` gives the default size its largest disk.

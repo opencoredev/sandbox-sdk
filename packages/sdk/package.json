@@ -170,6 +170,10 @@
       "types": "./dist/providers/agent37/index.d.ts",
       "default": "./dist/providers/agent37/index.js"
     },
+    "./tesser": {
+      "types": "./dist/providers/tesser/index.d.ts",
+      "default": "./dist/providers/tesser/index.js"
+    },
     "./package.json": "./package.json"
   },
   "publishConfig": {

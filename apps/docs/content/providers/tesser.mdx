@@ -1,0 +1,172 @@
+---
+title: tesser
+seo:
+  title: tesser Sandbox SDK in TypeScript
+description: Use tesser boxes from TypeScript through tesser's API and one portable API. Sleep and wake with memory, disk forks as snapshots, four sizes, and public preview links, with no extra package.
+---
+
+`tesser()` runs each sandbox as a [tesser](https://tesser.sh) box, a microVM in your org. It calls tesser's API with `fetch` for everything: boxes, commands (`POST /box/{boxId}/exec`) and files. There is no other package to install and no system dependency.
+
+With `@opencoredev/sandbox-sdk` you call `createSandbox(tesser())` and then `box.run`, `box.files`, `box.preview`, `box.pause` and `box.snapshot`, and the same code runs on E2B or Daytona when you swap the factory. tesser has no network policy, no hard lifetime and no terminal through this API. The [capability matrix](/reference/capabilities) lists what differs per provider, and [`box.native`](/reference/native) calls any other tesser route with your token.
+
+## Install
+
+<Tabs hash={false}>
+  <Tab title="npm">
+
+```bash
+npm install @opencoredev/sandbox-sdk
+```
+
+  </Tab>
+  <Tab title="pnpm">
+
+```bash
+pnpm add @opencoredev/sandbox-sdk
+```
+
+  </Tab>
+  <Tab title="yarn">
+
+```bash
+yarn add @opencoredev/sandbox-sdk
+```
+
+  </Tab>
+  <Tab title="bun">
+
+```bash
+bun add @opencoredev/sandbox-sdk
+```
+
+  </Tab>
+</Tabs>
+
+Make a service account with `tesser member add service:sandbox-sdk`, mint it a token with `tesser member token create <membership_id>`, and set `TESSER_TOKEN` to the token and `TESSER_ORG` to your org id (`tesser org` prints it), or pass `tesser({ token, orgId })`.
+
+## Quickstart
+
+```ts
+import { createSandbox } from "@opencoredev/sandbox-sdk";
+import { tesser } from "@opencoredev/sandbox-sdk/tesser";
+
+await using box = await createSandbox(tesser());
+const result = await box.run("cat /etc/os-release");
+console.log(result.stdout);
+```
+
+`await using` removes the box when the block ends. A box you forget falls asleep after the org's sleep-after and costs nothing while asleep, but keeps its disk until it is removed.
+
+## What it supports
+
+| Feature                        | Support     | Notes                                                                                                |
+| ------------------------------ | ----------- | ---------------------------------------------------------------------------------------------------- |
+| Commands and streaming         | Partial     | Up to 5 minutes; output arrives when the command ends, 256 KiB per stream                            |
+| Files                          | Yes         | `/workspace` on the box's 40 GB disk                                                                 |
+| Background processes           | Yes         |                                                                                                      |
+| Preview URLs                   | Yes         | Public links, `https://<box>-<secret>.tesser.website/`                                               |
+| Pause and resume               | Yes         | Sleep keeps memory and disk; resume wakes it                                                         |
+| Snapshots                      | Partial     | A fork of the disk, kept asleep; no memory                                                           |
+| Templates                      | No          |                                                                                                      |
+| Machine size                   | Partial     | Four fixed sizes, 1/4 to 8/32 vCPU/GiB                                                               |
+| Network policy                 | No          |                                                                                                      |
+| Hard lifetime (`timeoutMs`)    | No          |                                                                                                      |
+| Idle timeout (`idleTimeoutMs`) | No          | An idle box sleeps after the org's sleep-after                                                       |
+| Keys                           | Best-effort | Stored in a signed marker file in the box; finding a paused one wakes boxes; concurrent creates race |
+| Terminal                       | No          |                                                                                                      |
+
+## Run commands
+
+Await `box.run` for the result. Iterating it works too, but tesser answers a command when it exits, so the output arrives in one piece at the end.
+
+```ts
+import { createSandbox } from "@opencoredev/sandbox-sdk";
+import { tesser } from "@opencoredev/sandbox-sdk/tesser";
+
+await using box = await createSandbox(tesser());
+const result = await box.run("ls -la", {
+  cwd: "/workspace",
+  timeoutMs: 30_000,
+});
+console.log(result.exitCode, result.stdout);
+
+for await (const chunk of box.run("for i in 1 2 3; do echo $i; sleep 1; done")) {
+  process.stdout.write(chunk.text);
+}
+```
+
+Boxes run Ubuntu with git, Python 3 and Docker, and commands run under `bash -lc` as `ubuntu`, which has passwordless `sudo`. Its environment (secrets included) and stdin travel in the request body, not in the command line. `timeoutMs` is at most 5 minutes; a longer one fails with `unsupported`, so start longer work with `box.start` and wait on it. Each of stdout and stderr is capped at 256 KiB, and a cut stream adds a line to stderr saying so. One deadline covers waking the box and the command. A timeout or an abort kills the command's whole process group, children started with `sudo` included, before `run()` returns; a command that times out before it is sent never runs. If the kill can't be confirmed, `run()` throws `outcome_unknown`, and so does a connection that drops while the command runs: it may have run, so it is never retried.
+
+## Background processes and previews
+
+`box.preview(port)` returns a public link to the port: anyone with the URL can open it, with no sign-in. Nothing needs to be declared at creation, and asking again for the same port returns the same link.
+
+```ts
+import { createSandbox } from "@opencoredev/sandbox-sdk";
+import { tesser } from "@opencoredev/sandbox-sdk/tesser";
+
+await using box = await createSandbox(tesser());
+await box.start("python3 -m http.server 8000", {
+  name: "web",
+  ready: { port: 8000 },
+});
+const preview = await box.preview(8000);
+console.log(preview.url, preview.expiresAt);
+```
+
+A link lasts 7 days and opening it wakes an asleep box. Public links need a plan that has them; otherwise `preview()` fails with `quota`.
+
+## Pause, resume, and snapshots
+
+`box.pause()` puts the box to sleep with its memory and disk, and it stops billing. `box.resume()` wakes it where it left off, so running processes carry on. An idle box also falls asleep by itself after the org's sleep-after, and the next command wakes it.
+
+`box.snapshot()` forks the box's disk into a new box, writes a marker into it and puts it to sleep, and returns that box's ID. Pass it as `from` to start a new sandbox from a copy of that disk; processes and memory are not kept. `connectSandbox` on a snapshot ID never wakes it, and running a command on it fails with `invalid_argument`. The new sandbox keeps the snapshot's size, so `size` fails with `unsupported`. Snapshots cost nothing while asleep and are kept until you delete them with `deleteSnapshot(provider, id)`, so `expiresInMs` fails with `unsupported`.
+
+tesser has no snapshot type, so a snapshot is a sleeping box that only its marker tells apart from a paused sandbox. `deleteSnapshot` removes a snapshot the same process made right away. For any other ID it wakes the box for a few seconds to read the marker, removes it only when the marker says it is that snapshot, and otherwise puts it back to sleep and fails with `invalid_argument`, so it never deletes a paused sandbox.
+
+## Size and lifetime
+
+| Preset   | tesser size | vCPUs | Memory    | Disk  |
+| -------- | ----------- | ----- | --------- | ----- |
+| `small`  | `small`     | 1     | 4096 MiB  | 40 GB |
+| `medium` | `standard`  | 2     | 8192 MiB  | 40 GB |
+| `large`  | `large`     | 4     | 16384 MiB | 40 GB |
+
+`{ cpu: 8, memoryMb: 32768 }` asks for `xlarge`. Any other exact size fails with `unsupported`, and so does any `diskGb`. Without `size`, a box is `standard`.
+
+There is no hard lifetime and no per-box idle timeout, so `timeoutMs` and `idleTimeoutMs` fail with `unsupported`; the org's sleep-after (`tesser sleep-after`) decides when an idle box sleeps. `network` other than `"all"` fails with `unsupported`. The region is your org's.
+
+## Configuration
+
+| Option             | Type     | Default                 | Env var        |
+| ------------------ | -------- | ----------------------- | -------------- |
+| `token`            | `string` |                         | `TESSER_TOKEN` |
+| `orgId`            | `string` |                         | `TESSER_ORG`   |
+| `baseUrl`          | `string` | `https://api.tesser.sh` |                |
+| `markerSecret`     | `string` | the token               |                |
+| `requestTimeoutMs` | `number` | 60 seconds              |                |
+
+## Limitations
+
+- No network policy, hard lifetime, idle timeout, terminal or template builds.
+- A command runs for at most 5 minutes, and its output arrives when it ends, at most 256 KiB per stream.
+- Own-AWS orgs can't run commands over tesser's API: `run()` fails with `unsupported`.
+- Four sizes only, each with a 40 GB disk.
+- Keys are best-effort: two clients creating with one key at once can make two sandboxes. An asleep box is left out of `listSandboxes()` and `reapSandboxes()`, because its marker can't be read until it wakes.
+- Finding a paused keyed sandbox wakes it to read its key. Without a `locator` or an earlier lookup in the same process, `createSandbox(tesser(), { key })` may wake each of the token's asleep boxes, four at a time, and puts back to sleep every one that isn't the key's. Pass a `locator` to keep that to one wake.
+- Each box's key and labels are signed with `markerSecret`, the token unless you set it. Rotating the token without a fixed `markerSecret` leaves earlier sandboxes out of `find`, `listSandboxes` and `connectSandbox`.
+
+## How it works
+
+- The adapter calls `https://api.tesser.sh/v1/{orgId}` with your token as `Authorization: Bearer`, only on the endpoints in tesser's public API (`docs/openapi.yaml` in the tesser repo).
+- It creates boxes with `POST /boxes?wait=60` and wakes them with `POST /box/{boxId}/touch?wait=60`, which answer once the box is awake. A create carries an `idempotency-key`, so a retried or re-sent create returns the box the first one made.
+- Each command is one `POST /box/{boxId}/exec`, which answers when the command exits. A sleeping box answers `409` before running anything; the adapter wakes it and sends the command again. Files move as base64 through the same call, 180 KiB at a time, a few calls at once.
+- At create, the adapter makes `/workspace`, writes your `env` to a file every command reads, and last writes a marker with the box's own ID, key and labels, signed with an HMAC under `markerSecret`. Code in the box can rewrite the file but not the signature, so a sandbox can't claim another's key or labels. A fork copies the disk, so a copy's marker names another box and is never taken for it. If setup fails, the adapter removes the box before it throws.
+- `connectSandbox` reads the box with a `GET` and never wakes an asleep one. `listSandboxes` reads the marker of each awake box the token's membership owns. The first command on a box the process didn't create checks its marker, and puts back to sleep and refuses one that is not a sandbox.
+- Errors keep tesser's HTTP status and error code, never its message. A create or fork answered with a `5xx` tesser does not name as a refusal is `outcome_unknown`.
+- `box.native` is a [`NativeApi`](/reference/native) on tesser's API with `{boxId}` bound to the box: `box.native.request("GET", "/boxes/{boxId}")`. `tesser().api` has no box bound, for calls such as `api.request("GET", "/boxes")`.
+
+## Next steps
+
+- [Machine size and network](/guides/machine-size-and-network)
+- [Dev servers and previews](/guides/dev-servers-and-previews)

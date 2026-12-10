@@ -25,7 +25,7 @@ const cost = z.discriminatedUnion("kind", [
 function unsizedDiskGiB(provider: string) {
   if (provider === "tenki") return 5;
 
-  return ["baseten", "beam", "archil", "styne", "buddy"].includes(provider) ? 0 : 32;
+  return ["baseten", "beam", "archil", "styne", "buddy", "tesser"].includes(provider) ? 0 : 32;
 }
 
 export const costBillingSchema = z.object({
@@ -73,8 +73,11 @@ const median = (values: number[]) => {
 export function costPerTask(report: PublicationReport, provider: string): TaskCost {
   const rows = report.samples.filter((s) => s.provider === provider && s.suite === "cost");
   const lifetimes = rows.filter((s) => s.scenario === "sandbox-lifetime");
+
   // Buddy has no usage or billing API: its cost is the published tier rate, an estimate.
-  const estimate = ["tenki", "freestyle", "baseten", "beam", "styne", "buddy"].includes(provider);
+  const estimate = ["tenki", "freestyle", "baseten", "beam", "styne", "buddy", "tesser"].includes(
+    provider,
+  );
 
   const empty: TaskCost = {
     usd: null,

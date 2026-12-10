@@ -99,6 +99,10 @@ const registry = {
     env: [["AGENT37_API_KEY"]],
     load: async () => (await import("../src/providers/agent37/index.js")).agent37(),
   },
+  tesser: {
+    env: [["TESSER_TOKEN"], ["TESSER_ORG"]],
+    load: async () => (await import("../src/providers/tesser/index.js")).tesser(),
+  },
   boxd: {
     env: [["BOXD_API_KEY"]],
     load: async () => (await import("../src/providers/boxd/index.js")).boxd(),

@@ -1275,6 +1275,19 @@ export async function snapshotCleaner(
     };
   }
 
+  if (name === "tesser") {
+    // A snapshot is a sleeping box, and tesser records nothing that tells it from a paused sandbox:
+    // only the adapter's marker on the box's disk does. The adapter's deleteSnapshot reads that marker
+    // (waking the box when this process did not make the snapshot), puts back to sleep and refuses
+    // any box that is not this snapshot, and resolves false once the box is gone.
+    return async (id, signal) => {
+      if (signal?.aborted) throw new Error("tesser snapshot delete aborted");
+
+      if (!provider.deleteSnapshot) throw new Error("tesser snapshot delete unavailable");
+      await provider.deleteSnapshot(id);
+    };
+  }
+
   if (name === "modal")
     // A snapshot is a Modal Image. Its delete also succeeds for a missing image; inspect runs first.
     return (id) => withModal(provider, (client) => client.images.delete(id));
@@ -1913,6 +1926,40 @@ export async function inspectSnapshot(
         });
 
         return { exists: found };
+      }
+
+      case "tesser": {
+        // A snapshot is an asleep box whose source tesser does not record (the adapter's marker is
+        // inside the disk, readable only by waking it), so no parent is compared, as for Vercel.
+        // Only `404 box_not_found` or a removed box proves it gone.
+        const { token, orgId, baseUrl } = connectionOf(provider, "tesser");
+
+        const response = await fetch(
+          `${baseUrl}/v1/${encodeURIComponent(orgId)}/boxes/${encodeURIComponent(id)}`,
+          { headers: { Authorization: `Bearer ${token}` }, signal, redirect: "error" },
+        );
+
+        if (response.status === 404) {
+          const body = z
+            .object({ error: z.object({ code: z.string() }) })
+            .safeParse(await response.json().catch(() => null));
+
+          if (body.success && body.data.error.code === "box_not_found") return { exists: false };
+          throw httpError("Snapshot metadata unavailable", response.status);
+        }
+
+        if (!response.ok) {
+          await response.body?.cancel();
+          throw httpError("Snapshot metadata unavailable", response.status);
+        }
+
+        const { box } = z
+          .object({ box: z.object({ boxId: z.string(), power: z.string() }) })
+          .parse(await response.json());
+
+        if (box.boxId !== id) throw new Error("Snapshot metadata ID mismatch");
+
+        return { exists: box.power !== "gone" && box.power !== "removing" };
       }
 
       case "vercel": {
