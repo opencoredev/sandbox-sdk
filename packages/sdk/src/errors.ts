@@ -421,7 +421,8 @@ export class Redactor {
     const right = new Set<string>();
     const around: [string, string][] = [];
 
-    for (const secret of outside) {
+    // Only registered values hold back for marker overlap, so a derived form never widens holdback.
+    for (const secret of outside.filter((value) => this.registered.has(value))) {
       // Include full-marker overlap (overlap === redactedMarker.length) when the secret
       // starts or ends with `[REDACTED]` plus additional text.
       const limit = Math.min(secret.length - 1, redactedMarker.length);
@@ -928,21 +929,48 @@ export class Redactor {
 
     return this.rightStreamSuffixes;
   }
+  /** {@link text} that also redacts credential values, so a secret's form covering a credential's key can't hide the value from the credential scrub. */
+  private errorText(value: string): string {
+    const ranges = credentialValueRanges(value);
+
+    if (ranges.length === 0) return this.text(value);
+    let out = "";
+
+    for (const segment of this.redactSegments(value).segments) {
+      if (segment.redacted) {
+        out += segment.text;
+        continue;
+      }
+
+      let at = segment.start;
+
+      for (const [start, end] of ranges) {
+        if (end <= at || start >= segment.end) continue;
+        out += value.slice(at, start) + redactedMarker;
+        at = Math.min(end, segment.end);
+      }
+
+      out += value.slice(at, segment.end);
+    }
+
+    return out;
+  }
   /** Map any thrown value to a scrubbed SandboxError. */
   error(cause: unknown, provider: string, sandboxId?: string): SandboxError {
     if (cause instanceof SandboxError && withheldErrors.has(cause)) return cause;
-    const safeProvider = scrubCredentials(this.text(provider));
+    const redact = (text: string) => this.errorText(text);
+    const safeProvider = scrubCredentials(redact(provider));
 
     const scrubId = (id: string | undefined) =>
-      id === undefined ? undefined : scrubCredentials(this.text(id));
+      id === undefined ? undefined : scrubCredentials(redact(id));
 
     if (cause instanceof SandboxError) {
       // Adapters build these from native text, so scrub them too. Messages keep their lines and length: log tails live there.
-      const mapped = new SandboxError(scrubCredentials(this.text(cause.message)), {
+      const mapped = new SandboxError(scrubCredentials(redact(cause.message)), {
         code: cause.code,
         retryable: cause.retryable,
         retryAfterMs: cause.retryAfterMs,
-        hint: scrubCredentials(this.text(cause.hint)),
+        hint: scrubCredentials(redact(cause.hint)),
         provider: safeProvider,
         // Create paths know no ID yet; keep the one an adapter named, such as a box it could not delete.
         sandboxId: scrubId(sandboxId ?? cause.sandboxId),
@@ -951,10 +979,7 @@ export class Redactor {
         cause:
           cause.cause === undefined
             ? undefined
-            : scrubCause(
-                causeText(cause.cause, (text) => this.text(text)),
-                (text) => this.text(text),
-              ),
+            : scrubCause(causeText(cause.cause, redact), redact),
       });
 
       if (waitDeadlineErrors.has(cause)) waitDeadlineErrors.add(mapped);
@@ -964,7 +989,7 @@ export class Redactor {
 
     // A raw failure reached the core, usually an SDK or adapter bug. Its scrubbed text is the only clue, so keep it in both places.
     const message = scrub(
-      this.text(
+      redact(
         cause instanceof Error ? cause.message : isString(cause) ? cause : "Non-Error value thrown",
       ),
     );
@@ -976,7 +1001,7 @@ export class Redactor {
         hint: hints.provider,
         provider: safeProvider,
         sandboxId: scrubId(sandboxId),
-        cause: nativeDetail(cause, (text) => this.text(text)),
+        cause: nativeDetail(cause, redact),
       },
     );
   }
@@ -991,7 +1016,7 @@ const credentialPatterns: [RegExp, string][] = [
   ],
   [
     // Token68 has no quotes or backslashes, so optional (escaped) quotes around it keep this linear.
-    /\bBearer\s+\\*["']?[^\s"'\\,;]+(?:\\*["'])?/gi,
+    /(\bBearer\s+)\\*["']?[^\s"'\\,;]+(?:\\*["'])?/gi,
     "Bearer [REDACTED]",
   ],
   [
@@ -999,6 +1024,28 @@ const credentialPatterns: [RegExp, string][] = [
     "$1[REDACTED]",
   ],
 ];
+
+/** The merged `[start, end)` ranges of credential values whose key the patterns capture, in order. */
+function credentialValueRanges(text: string): [number, number][] {
+  const ranges: [number, number][] = [];
+
+  for (const [pattern] of credentialPatterns)
+    for (const match of text.matchAll(pattern))
+      if (match[1] !== undefined && match[0].length > match[1].length)
+        ranges.push([match.index + match[1].length, match.index + match[0].length]);
+
+  ranges.sort((a, b) => a[0] - b[0]);
+  const merged: [number, number][] = [];
+
+  for (const [start, end] of ranges) {
+    const last = merged.at(-1);
+
+    if (last && start <= last[1]) last[1] = Math.max(last[1], end);
+    else merged.push([start, end]);
+  }
+
+  return merged;
+}
 
 export function scrubCredentials(text: string): string {
   for (const [pattern, replacement] of credentialPatterns)

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 import { createSandbox } from "../src/index.js";
-import { Redactor } from "../src/errors.js";
+import { Redactor, SandboxError } from "../src/errors.js";
 import { memory } from "../src/memory.js";
 import { chunkRedactor } from "../src/chunk-redactor.js";
 import { shellProvider } from "./shell-provider.js";
@@ -199,5 +199,58 @@ describe("Redactor derived printed forms", () => {
     expect(all).not.toContain(hex.slice(-12));
     expect(all).toContain("hdr_");
     expect(all).toContain("_end");
+  });
+});
+
+describe("derived forms keep the verbatim guarantees", () => {
+  test("a derived form never hides a credential key from the error scrub", () => {
+    const redactor = new Redactor();
+    redactor.add([" password "]);
+
+    const error = redactor.error(
+      new SandboxError("login failed: password=hunter2-unregistered", {
+        code: "provider",
+        retryable: false,
+      }),
+      "stub",
+    );
+
+    expect(error.message).not.toContain("hunter2-unregistered");
+  });
+
+  test("error text keeps a derived form whole when it holds credential text or another secret", () => {
+    const key = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC-fake-body";
+
+    const file =
+      JSON.stringify({
+        client_secret: "cs-123",
+        private_key: key,
+        token_uri: "https://oauth2.googleapis.com/token",
+      }) + "\n";
+
+    const nested = "acct-7731:Zq8vN3pLw7Xk-extra-secret-tail";
+    const redactor = new Redactor();
+    redactor.add([file, "acct-7731", nested]);
+
+    for (const message of [
+      "bad credentials file: " + file.trim(),
+      "request failed q=" + encodeURIComponent(nested),
+    ]) {
+      for (const cause of [new Error(message), new SandboxError(message, { code: "provider" })]) {
+        const error = redactor.error(cause, "stub");
+
+        expect(error.message + String(error.cause)).not.toMatch(/fake-body|Zq8vN3pLw7Xk/);
+      }
+    }
+  });
+
+  test("derived forms never add marker-overlap holdback", () => {
+    const redactor = new Redactor();
+    redactor.add([" qwerty-uiop[ ", "]asdf-ghjkl", "X[REDACTED]Y-padding "]);
+
+    expect(redactor.secrets).toContain("qwerty-uiop[");
+    expect(redactor.overlapLeft).toEqual([]);
+    expect(redactor.streamChainLeft).toEqual(["X"]);
+    expect(redactor.streamRightSuffixes).toEqual(["asdf-ghjkl", "Y-padding "]);
   });
 });
