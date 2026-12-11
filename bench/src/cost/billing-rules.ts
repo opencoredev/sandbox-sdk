@@ -115,6 +115,7 @@ const docs = {
   archilUsage:
     "GET /api/sandboxes/{id}/usage on Archil's control plane (docs.archil.com/administration/billing.md)",
   maritime: "https://maritime.sh/docs/billing",
+  bead: "https://api.bead.run/pricing",
   agent37: "https://www.agent37.com/docs/agents-api/billing",
   agent37Usage:
     "https://api.agent37.com/v1/usage?from={day}&to={day} (instances[].compute_micros) and GET /v1/instances/{id}",
@@ -452,6 +453,32 @@ export const billingRules: readonly BillingRule[] = [
       "The usage API is a meter (running seconds at published rates), not an invoice; the account ledger is rated hourly and is not split per machine.",
       "Plan fee, monthly credits and egress within the plan's allowance excluded.",
     ],
+  },
+  {
+    provider: "bead",
+    product: null,
+    pricingKey: "bead",
+    tariff: known(
+      { kind: "per-unit", charges: "active-cpu" },
+      `${docs.bead} (busy vCPU time measured, configured memory, kept bytes)`,
+    ),
+    billingStarts: unknown("Not stated"),
+    billingStops: unknown("Not stated"),
+    incrementSeconds: unknown("Not stated"),
+    minimumSeconds: unknown("Not stated"),
+    perStartFeeUSD: unknown("No creation fee listed; absence is not confirmation"),
+    keepsCharging: known(
+      ["disk"],
+      `${docs.bead} (a paused machine and a kept snapshot pay storage only, $0.06 per GiB-month of unique kept bytes)`,
+    ),
+    countsFileCacheAsMemory: allocationCache,
+    storage: unknown("Kept bytes are billed separately; the bench does not read them"),
+    settledChargeSource: unknown("No per-sandbox charge the bench reads"),
+    reportedKind: "estimate",
+    attribution: "none",
+    settlementMs: null,
+    confirmation: unconfirmed,
+    notes: ["src/pricing.ts prices allocated CPU, an upper bound: idle CPU is free."],
   },
   {
     provider: "maritime",

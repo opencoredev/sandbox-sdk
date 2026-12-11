@@ -2602,7 +2602,7 @@ export async function runV2(
               };
 
               if (
-                ["daytona", "superserve", "maritime", "styne", "buddy", "agent37"].includes(
+                ["daytona", "superserve", "maritime", "styne", "buddy", "agent37", "bead"].includes(
                   p.name,
                 ) ||
                 microsandboxTier(p.name) !== undefined

@@ -79,6 +79,10 @@ const registry = {
     env: [["INSTABOX_API_KEY"]],
     load: async () => (await import("../src/providers/instabox/index.js")).instabox(),
   },
+  bead: {
+    env: [["BEAD_API_KEY"]],
+    load: async () => (await import("../src/providers/bead/index.js")).bead(),
+  },
   maritime: {
     env: [["MARITIME_API_KEY"]],
     load: async () => (await import("../src/providers/maritime/index.js")).maritime(),

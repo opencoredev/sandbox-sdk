@@ -147,6 +147,9 @@ const defaultAccountCaps = new Map([
   ["instabox", 25],
   // Archil's Developer plan cap (Free 5, Team 250): docs.archil.com/administration/billing.md
   ["archil", 20],
+  // bead has no per-organization machine cap. The bench runs bead at 25 at once for now and raises it
+  // after bead's own 100-at-once measurement; `--account-limits bead=N` overrides it.
+  ["bead", 25],
   // Maritime's Growth plan: 25 machines awake at once.
   ["maritime", 25],
   // Buddy's Pro plan has no published sandbox cap; the bench keeps bursts modest.

@@ -2,6 +2,7 @@
 // this file with `vitest` aliased to ./vitest-shim.ts, so it runs in a plain Node or Bun app outside the workspace.
 // Each fake is the one the adapter's own test suite uses:
 // - E2B: tests/e2b-fake.ts (control plane and envd, real processes), behind a fetch router.
+// - bead: the same E2B fake, which also claims bead's api.* host (bead's adapter is the E2B adapter).
 // - Daytona: tests/daytona-mock.ts (a local HTTP server, reached through DAYTONA_API_URL).
 // - Freestyle: tests/freestyle-mock.ts and Superserve: tests/superserve-fake.ts, behind the same fetch router.
 // - Boat and Sandboxer: tests/boat-mock.ts (local HTTP servers).
@@ -22,6 +23,7 @@ import { installSuperserveFake, resetSuperserveFake } from "./superserve-fake.js
 /** Options for each converted provider's factory that point it at its fake. */
 export interface FakeProviders {
   e2b: { apiKey: string };
+  bead: { apiKey: string };
   daytona: { apiKey: string; apiUrl: string };
   freestyle: { apiKey: string };
   superserve: { apiKey: string };
@@ -65,6 +67,7 @@ export async function startFakes(): Promise<{ options: FakeProviders; close(): P
   return {
     options: {
       e2b: { apiKey: "mock" },
+      bead: { apiKey: "mock" },
       daytona: { apiKey: "offline-test-key", apiUrl: daytonaApiUrl },
       freestyle: { apiKey: "mock-key" },
       superserve: { apiKey: "mock" },

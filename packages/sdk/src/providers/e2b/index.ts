@@ -23,7 +23,7 @@ import {
   type TemplateSpec,
   type Terminal,
 } from "../../provider.js";
-import { e2bError, mapE2BError } from "./errors.js";
+import { e2bBrand, e2bError, mapE2BError, type E2BBrand } from "./errors.js";
 import { isBoolean, isNumber, isObject, isRecord, isString } from "./narrow.js";
 import {
   createEnvd,
@@ -85,13 +85,15 @@ export interface E2BSandboxInit {
    * set via `options.sandboxUrl`; otherwise omitted so the package reads E2B_SANDBOX_URL or the domain.
    */
   sandboxUrl?: string;
+  /** Passed as `false` for an E2B-compatible service other than E2B, so the package ignores E2B_DEBUG. */
+  debug?: boolean;
   requestTimeoutMs?: number;
 }
 
 /** The connection options `provider.api.sdk(load)` passes to the `E2B` client. */
 export type E2BClientInit = Pick<
   E2BSandboxInit,
-  "apiKey" | "domain" | "apiUrl" | "sandboxUrl" | "requestTimeoutMs"
+  "apiKey" | "domain" | "apiUrl" | "sandboxUrl" | "debug" | "requestTimeoutMs"
 >;
 
 /** `box.native.sdk`: pass `() => import("e2b")` and get that module's `Sandbox` for this sandbox. */
@@ -336,20 +338,20 @@ export interface E2BConfig {
   readonly sandboxUrl?: string;
 }
 
-function domainOf(options: E2BConnection): string {
-  return options.domain ?? (process.env.E2B_DOMAIN || "e2b.app");
+function domainOf(options: E2BConnection, env = e2bBrand.env): string {
+  return options.domain ?? (env.E2B_DOMAIN || "e2b.app");
 }
 
-function apiUrlOf(options: E2BConnection): string {
-  return options.apiUrl || process.env.E2B_API_URL || `https://api.${domainOf(options)}`;
+function apiUrlOf(options: E2BConnection, env = e2bBrand.env): string {
+  return options.apiUrl || env.E2B_API_URL || `https://api.${domainOf(options, env)}`;
 }
 
-function sandboxUrlOf(options: E2BConnection): string | undefined {
-  return options.sandboxUrl || process.env.E2B_SANDBOX_URL || undefined;
+function sandboxUrlOf(options: E2BConnection, env = e2bBrand.env): string | undefined {
+  return options.sandboxUrl || env.E2B_SANDBOX_URL || undefined;
 }
 
-function apiKeyOf(options: E2BConnection): string {
-  const key = options.apiKey ?? process.env.E2B_API_KEY;
+function apiKeyOf(options: E2BConnection, env = e2bBrand.env): string {
+  const key = options.apiKey ?? env.E2B_API_KEY;
 
   if (!key?.trim())
     throw new SandboxError(
@@ -386,8 +388,21 @@ export function resolveConfig(options: E2BConnection = {}): E2BConfig {
  * Talks to E2B's control plane and to envd directly over HTTP; the `e2b` package is not needed.
  */
 export function e2b(options: E2BOptions = {}): E2BProvider {
-  const domain = () => domainOf(options);
-  const apiKey = () => apiKeyOf(options);
+  return e2bCompatible(options);
+}
+
+/**
+ * @internal The E2B adapter for an E2B-compatible API that sets CPU and memory per sandbox rather than per
+ * template (bead). `allocate` maps `CreateInput.size` to the create body's sizing fields; without it, a size is
+ * refused as on E2B. `brand` names the service and key variable in request errors.
+ */
+export function e2bCompatible(
+  options: E2BOptions,
+  allocate?: (size: CreateInput["size"]) => { cpuCount: number } | undefined,
+  brand: E2BBrand = e2bBrand,
+): E2BProvider {
+  const domain = () => domainOf(options, brand.env);
+  const apiKey = () => apiKeyOf(options, brand.env);
 
   const requestTimeoutMs = options.requestTimeoutMs ?? 60_000;
   const connections = new Map<string, Connection>();
@@ -406,15 +421,15 @@ export function e2b(options: E2BOptions = {}): E2BProvider {
   }
 
   const http = createHttpClient<E2BPlane>({
-    provider: "e2b",
-    label: "E2B",
+    provider: brand.provider,
+    label: brand.label,
     defaultPlane: "api",
     timeoutMs: requestTimeoutMs,
     mapError: mapE2BError,
-    authHint: "Check E2B_API_KEY and the E2B domain.",
+    authHint: `Check ${brand.keyVariable} and the ${brand.label} domain.`,
     secrets: () => [
       options.apiKey,
-      process.env.E2B_API_KEY,
+      process.env[brand.keyVariable],
       ...[...connections.values()].flatMap((item) => [
         item.envdAccessToken,
         item.trafficAccessToken,
@@ -422,7 +437,7 @@ export function e2b(options: E2BOptions = {}): E2BProvider {
     ],
     planes: {
       api: {
-        baseUrl: () => apiUrlOf(options),
+        baseUrl: () => apiUrlOf(options, brand.env),
         auth: () => ({ "x-api-key": apiKey() }),
       },
       envd: {
@@ -437,7 +452,7 @@ export function e2b(options: E2BOptions = {}): E2BProvider {
           const { domain: host } = connection(sandboxId);
 
           return (
-            sandboxUrlOf(options) ||
+            sandboxUrlOf(options, brand.env) ||
             (sharedRouting.has(host)
               ? `https://sandbox.${host}`
               : `https://${envdPort}-${sandboxId}.${host}`)
@@ -602,7 +617,7 @@ export function e2b(options: E2BOptions = {}): E2BProvider {
     try {
       return await action();
     } catch (cause) {
-      throw e2bError(cause, id);
+      throw e2bError(cause, id, brand);
     }
   }
 
@@ -1035,6 +1050,17 @@ export function e2b(options: E2BOptions = {}): E2BProvider {
 
       if (options.sandboxUrl) credentials.sandboxUrl = options.sandboxUrl;
 
+      // The package fills unset options from E2B_* variables. For another service (bead), debug is pinned off,
+      // and a set E2B_SANDBOX_URL is refused: the package would send that service's tokens and traffic there.
+      if (brand !== e2bBrand) {
+        if (!options.sandboxUrl && process.env.E2B_SANDBOX_URL)
+          throw new SandboxError(
+            `E2B_SANDBOX_URL is set, and the e2b package would send ${brand.label} sandbox traffic there. Unset it to use the e2b package with ${brand.label}.`,
+            { code: "invalid_argument", provider: brand.provider, sandboxId },
+          );
+        credentials.debug = false;
+      }
+
       if (sandboxId === undefined) return sdkConstruct(module, "E2B", [credentials], "e2b");
 
       const {
@@ -1078,7 +1104,8 @@ export function e2b(options: E2BOptions = {}): E2BProvider {
     api: createNativeApi<E2BPlane, E2BClientSdk>({ http, placeholder: "sandboxId", sdk: binding }),
     create: (input) =>
       call(undefined, async () => {
-        validate(input, options);
+        const allocation = allocate?.(input.size);
+        validate(allocate ? { ...input, size: undefined } : input, options);
         const createdAt = Date.now();
 
         // An auto-paused sandbox outlives its timeout, so no hard deadline is recorded.
@@ -1105,6 +1132,7 @@ export function e2b(options: E2BOptions = {}): E2BProvider {
             path: "/v2/sandboxes",
             body: {
               templateID: input.from ?? options.template ?? "base",
+              ...allocation,
               // validate() keeps the reserved tags out of the labels.
               metadata: {
                 ...input.labels,
@@ -1508,7 +1536,7 @@ export function e2b(options: E2BOptions = {}): E2BProvider {
 
         if (options.previewUrl === "routing-headers") {
           const base =
-            sandboxUrlOf(options) ??
+            sandboxUrlOf(options, brand.env) ??
             (sharedRouting.has(host) ? `https://sandbox.${host}` : undefined);
 
           if (!base)

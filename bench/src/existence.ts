@@ -679,6 +679,12 @@ const nativeInfo = z.object({
 
 const memoryNotFound = z.object({ code: z.literal("not_found") });
 
+/** bead's error body: `{ code, message }`; a missing sandbox reads `sandbox not found`. */
+const beadErrorBody = z.object({ message: z.string() });
+
+/** bead's sandbox details, E2B's shape. */
+const beadSandbox = z.object({ sandboxID: z.string(), state: z.string() });
+
 /** Maritime's error body: `{ code }`, such as `sandbox_not_found`. */
 const maritimeErrorBody = z.object({ code: z.string() });
 
@@ -893,6 +899,33 @@ export async function lookupSandbox(
           const instance = agent37Instance.parse(await response.json());
 
           return { id: instance.id, status: instance.status };
+        }
+
+        case "bead": {
+          // GET only, on this adapter instance's control plane: it never resumes a paused sandbox.
+          const { apiKey, apiUrl } = connectionOf(provider, "bead");
+
+          const response = await fetch(`${endpoint(apiUrl)}/sandboxes/${encodeURIComponent(id)}`, {
+            headers: { "X-API-Key": apiKey },
+            redirect: "error",
+            signal,
+          });
+
+          // Only bead's own answer decides: a route-level 404 names the route instead.
+          if (response.status === 404) {
+            const answer = beadErrorBody.safeParse(await response.json().catch(() => null));
+
+            if (answer.success && answer.data.message === "sandbox not found")
+              throw Object.assign(new Error("Native sandbox not found"), { status: 404 });
+
+            throw new Error("bead lookup answered a route or unknown error");
+          }
+
+          if (!response.ok)
+            throw Object.assign(new Error("Native lookup failed"), { status: response.status });
+          const sandbox = beadSandbox.parse(await response.json());
+
+          return { id: sandbox.sandboxID, state: sandbox.state };
         }
 
         case "maritime": {

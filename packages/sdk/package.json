@@ -150,6 +150,10 @@
       "types": "./dist/providers/instabox/index.d.ts",
       "default": "./dist/providers/instabox/index.js"
     },
+    "./bead": {
+      "types": "./dist/providers/bead/index.d.ts",
+      "default": "./dist/providers/bead/index.js"
+    },
     "./maritime": {
       "types": "./dist/providers/maritime/index.d.ts",
       "default": "./dist/providers/maritime/index.js"
