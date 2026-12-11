@@ -110,6 +110,8 @@ await box.files.write("secrets/token", "abc123", { mode: 0o600 });
 
 `{ mode }` is set when the file is written, by Luxor's streaming file API under `/home/tenki` (where `/workspace` lives) and by the guest helper elsewhere, so the file never has a looser mode.
 
+With `@tenkicloud/sandbox` 1.12.0, a single native write over 32 MiB can use parallel streams when the server supports them. Pass the whole file to `box.files.write` without `mode` to use that path. Smaller writes don't combine across calls.
+
 ## Background processes and previews
 
 No ports to declare. The preview URL is public, so keep authentication in the app you expose.
@@ -173,7 +175,7 @@ await using box = await createSandbox(tenki(), {
 });
 ```
 
-- Exact sizes take 1 to 128 CPUs, an even `memoryMb` from 128 to 524288, and 5 to 100 GiB of disk. Workspace quotas can be lower.
+- Exact sizes take 1 to 128 CPUs, an even `memoryMb` up to 524288, and 5 to 100 GiB of disk. The minimum is 256 MiB with `@tenkicloud/sandbox` 1.12.0. Older versions such as 1.7.0 accept 128 MiB. The adapter returns `unsupported` rather than rounding up. Workspace quotas can be lower.
 - Without `size`, the base image gets 2 CPUs, 4096 MB, and 5 GiB.
 - An empty allow list blocks outbound traffic. The adapter checks the returned policy and fails if it doesn't match.
 - `timeoutMs` sets Luxor's `maxDurationMs`. `idleTimeoutMs` fails with `unsupported`.

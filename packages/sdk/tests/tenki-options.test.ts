@@ -16,6 +16,7 @@ test("exact memory honors the installed Luxor SDK's minimum without rounding up"
     TenkiSandbox: MockTenki,
     validateCreateResources,
   }));
+
   const size = { cpu: 1, memoryMb: 254 };
 
   await expect(createSandbox(provider, { size })).rejects.toMatchObject({
