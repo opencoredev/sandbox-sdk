@@ -104,7 +104,7 @@
         "@daytonaio/sdk": "^0.225.0",
         "@insforge/instabox-sdk": "0.9.0",
         "@superserve/sdk": "0.11.4",
-        "@tenkicloud/sandbox": "^1.7.0",
+        "@tenkicloud/sandbox": "^1.12.0",
         "@upstash/box": "^0.7.9",
         "@vercel/sandbox": "3.8.0",
         "disk": "1.12.1",
@@ -193,7 +193,7 @@
         "@openai/agents": "^0.20.0",
         "@rivet-dev/agentos-core": "0.4.1",
         "@superserve/sdk": "0.11.4",
-        "@tenkicloud/sandbox": "^1.7.0",
+        "@tenkicloud/sandbox": "^1.12.0",
         "@upstash/box": "^0.7.9",
         "@vercel/sandbox": "3.8.0",
         "ai": "^7.0.143",
@@ -1293,7 +1293,7 @@
 
     "@takumi-rs/wasm": ["@takumi-rs/wasm@2.17.1", "", { "dependencies": { "@takumi-rs/helpers": "2.17.1" }, "peerDependencies": { "csstype": "*" }, "optionalPeers": ["csstype"] }, "sha512-f9gWUUO4afRBhvSRJVpRaqu4WthGYODtareygjgJJjzp6SCJnHLhFXx7AjuHh+kMjNfQyzCjCqpMeGXzIMJLjg=="],
 
-    "@tenkicloud/sandbox": ["@tenkicloud/sandbox@1.7.0", "", { "dependencies": { "@bufbuild/protobuf": "2.12.1", "@connectrpc/connect": "2.1.2", "@connectrpc/connect-node": "2.1.2", "ws": "8.21.3" } }, "sha512-jbb/5+OCeqNLcdgMJ6zxaCA991MAziDugi1n0F4U7Z3UXEEg2g0htVTcsepE/S2x+IHkTGqc0+2MApe9IyKfwQ=="],
+    "@tenkicloud/sandbox": ["@tenkicloud/sandbox@1.12.0", "", { "dependencies": { "@bufbuild/protobuf": "2.12.1", "@connectrpc/connect": "2.1.2", "@connectrpc/connect-node": "2.1.2", "ws": "8.23.1" } }, "sha512-OTQs24bd9ze7qDNUtqyFFAwFrtcublw2wrUwwJxna6gsPaIc1v6A1JfMgCZjM51tDVDGtOWJrG9LsRcgpA74Lw=="],
 
     "@turbo/darwin-64": ["@turbo/darwin-64@2.10.5", "", { "os": "darwin", "cpu": "x64" }, "sha512-ENvPwy3x5yS7MwNYHeWjqOBXkwIMp39Pd+/zXC6PoiNzF8EIvvLZOZZ+ny6L9x4WgS5vxUii2LM5gM+zjPdnWw=="],
 
@@ -3049,7 +3049,7 @@
 
     "@tenkicloud/sandbox/@bufbuild/protobuf": ["@bufbuild/protobuf@2.12.1", "", {}, "sha512-BvAMfS6LrgZiryOAZ4pBYucu4wG/Ei/9o9DZ9akbREnMLbPJiom2i8b9C8IsKErQoiKqVhrerzt3kOT/RrzLHg=="],
 
-    "@tenkicloud/sandbox/ws": ["ws@8.21.3", "", { "peerDependencies": { "bufferutil": "^4.0.1", "utf-8-validate": ">=5.0.2" }, "optionalPeers": ["bufferutil", "utf-8-validate"] }, "sha512-201TZ/kPWxoPr/OKWjquZR1SWKXcvxdH+e1xrx89b3YbmzLMFCLfnaG1HFIgWzJOEWZ7MvpK++odZufgYR50Rw=="],
+    "@tenkicloud/sandbox/ws": ["ws@8.23.1", "", { "peerDependencies": { "bufferutil": "^4.0.1", "utf-8-validate": ">=5.0.2" }, "optionalPeers": ["bufferutil", "utf-8-validate"] }, "sha512-1rzWDSN0NOi3tpwgHsQExjWRoKUGtjCkJ2gZRaaRtzhYLboMytOI9pj9PU7yCgY37auqdd4OyLofZDbkeuZmPA=="],
 
     "@types/ws/@types/node": ["@types/node@26.1.1", "", { "dependencies": { "undici-types": "~8.3.0" } }, "sha512-nxAkRSVkN1Y0JC1W8ky/fTfkGsMmcrRsbx+3XoZE+rMOX71kLYTV7fLXpqud1GpbpP5TuffXFqfX7fH2GgZREw=="],
 
