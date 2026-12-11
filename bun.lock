@@ -109,6 +109,7 @@
         "@vercel/sandbox": "3.8.0",
         "disk": "1.12.1",
         "e2b": "2.56.0",
+        "floo-sandbox": "0.4.0",
         "freestyle": "0.2.20",
         "microsandbox": "0.8.1",
         "vitest": "^4.1.12",
@@ -219,6 +220,7 @@
         "@vercel/sandbox": "^3.8.0",
         "ai": "^7.0.143",
         "disk": "^1.12.1",
+        "floo-sandbox": "^0.4.0",
         "microsandbox": "^0.8.1",
         "modal": "^0.11.1",
         "railway": "^3.16.0",
@@ -237,6 +239,7 @@
         "@vercel/sandbox",
         "ai",
         "disk",
+        "floo-sandbox",
         "microsandbox",
         "modal",
         "railway",
@@ -1952,6 +1955,8 @@
     "forwarded": ["forwarded@0.2.0", "", {}, "sha512-buRG0fpBtRHSTCOASe6hD258tEubFoRLb4ZNA6NxMVHNw2gOcwHo9wyablzMzOA5z9xA9L1KNjk/Nt6MT9aYow=="],
 
     "forwarded-parse": ["forwarded-parse@2.1.2", "", {}, "sha512-alTFZZQDKMporBH77856pXgzhEzaUVmLCDk+egLgIgHst3Tpndzz8MnKe+GzRJRfvVdn69HhpW7cmXzvtLvJAw=="],
+
+    "floo-sandbox": ["floo-sandbox@0.4.0", "", {}, "sha512-c8H4lGS4w7MvUrHJFivyu7AgQD0x7qHp8dCPRFQf5IN+jQLyUxZFEszpy3h9uzGJ+ftVxZW540ZYBWF29X4L9Q=="],
 
     "freestyle": ["freestyle@0.2.20", "", { "dependencies": { "dotenv": "^17.4.2", "ws": "^8.18.0", "yargs": "^17.7.2" }, "optionalDependencies": { "undici": "^7.16.0 || ^8.0.0" }, "bin": { "freestyle": "dist/cli/index.js" } }, "sha512-IElfZHSGQO93RUUd9rqluWF69xyp5Kp0GII3JvrlZJpkZ/2nInFoDkfObOT6e2yyt+2hOdPR75BV9HqNwLCvkA=="],
 

@@ -124,6 +124,7 @@ See the [CLI reference](https://sandbox-sdk.app/docs/reference/cli) for all flag
 | [Daytona](https://sandbox-sdk.app/docs/providers/daytona)              | `@opencoredev/sandbox-sdk/daytona`      | nothing                       |
 | [Vercel Sandbox](https://sandbox-sdk.app/docs/providers/vercel)        | `@opencoredev/sandbox-sdk/vercel`       | `@vercel/sandbox`             |
 | [Modal](https://sandbox-sdk.app/docs/providers/modal)                  | `@opencoredev/sandbox-sdk/modal`        | `modal`                       |
+| [Floo](https://sandbox-sdk.app/docs/providers/floo)                    | `@opencoredev/sandbox-sdk/floo`         | `floo-sandbox`                |
 | [Baseten](https://sandbox-sdk.app/docs/providers/baseten)              | `@opencoredev/sandbox-sdk/baseten`      | `@basetenlabs/sandbox`        |
 | [Instabox](https://sandbox-sdk.app/docs/providers/instabox)            | `@opencoredev/sandbox-sdk/instabox`     | nothing                       |
 | [Archil](https://sandbox-sdk.app/docs/providers/archil)                | `@opencoredev/sandbox-sdk/archil`       | `disk`                        |
