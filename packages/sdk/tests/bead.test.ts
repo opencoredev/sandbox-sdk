@@ -1,6 +1,7 @@
 import { afterAll, beforeEach, expect, test, vi } from "vitest";
 import { createSandbox } from "../src/index.js";
 import { bead } from "../src/providers/bead/index.js";
+import type { E2BClientInit, E2BSandboxInit } from "../src/providers/e2b/index.js";
 import { isString } from "../src/shared/narrow.js";
 import { fakeE2B } from "./e2b-fake.js";
 
@@ -149,4 +150,47 @@ test("a rejected key names bead and BEAD_API_KEY", async () => {
     provider: "bead",
     hint: expect.stringContaining("BEAD_API_KEY"),
   });
+});
+
+test("the e2b package gets bead's settings with debug off, and is refused while E2B_SANDBOX_URL is set", async () => {
+  const inits: (E2BSandboxInit | E2BClientInit)[] = [];
+
+  class Sandbox {
+    constructor(init: E2BSandboxInit) {
+      inits.push(init);
+    }
+  }
+
+  class E2B {
+    constructor(init: E2BClientInit) {
+      inits.push(init);
+    }
+  }
+
+  const provider = bead({ apiKey: "mock" });
+  const box = await createSandbox(provider);
+
+  try {
+    await box.native.sdk(async () => ({ Sandbox }));
+    await provider.api.sdk(async () => ({ E2B }));
+    expect(inits).toMatchObject([
+      { apiUrl: "https://api.bead.run", domain: "bead.run", debug: false, sandboxId: box.id },
+      { apiUrl: "https://api.bead.run", domain: "bead.run", debug: false },
+    ]);
+    expect(inits[0]).not.toHaveProperty("sandboxUrl");
+
+    vi.stubEnv("E2B_SANDBOX_URL", "https://e2b-elsewhere.invalid");
+    await expect(box.native.sdk(async () => ({ Sandbox }))).rejects.toMatchObject({
+      code: "invalid_argument",
+      provider: "bead",
+    });
+    await expect(provider.api.sdk(async () => ({ E2B }))).rejects.toMatchObject({
+      code: "invalid_argument",
+      provider: "bead",
+    });
+    expect(inits.length).toBe(2);
+  } finally {
+    vi.unstubAllEnvs();
+    await box.destroy();
+  }
 });

@@ -10,7 +10,7 @@ await using box = await createSandbox(bead(), { size: "medium" });
 console.log((await box.run("echo hello")).stdout);
 ```
 
-`bead({ apiKey?, domain?, template?, requestTimeoutMs? })` always sends its control-plane requests to `https://api.<domain>` (`domain` defaults to `bead.run`) and envd requests to the `domain` each create or connect answer names. Its key comes only from `apiKey` or `BEAD_API_KEY`, checked when the factory is constructed; no `E2B_*` variable is read. `box.native` is the E2B adapter's `NativeApi`.
+`bead({ apiKey?, domain?, template?, requestTimeoutMs? })` always sends its control-plane requests to `https://api.<domain>` (`domain` defaults to `bead.run`) and envd requests to the `domain` each create or connect answer names. Its key comes only from `apiKey` or `BEAD_API_KEY`, checked when the factory is constructed; no `E2B_*` variable is read. `box.native` is the E2B adapter's `NativeApi`. The `e2b` package clients that `box.native.sdk()` and `provider.api.sdk()` build get bead's settings with debug off, and both refuse with `invalid_argument` while `E2B_SANDBOX_URL` is set, because the package would send bead's tokens and traffic there.
 
 - **Sizes.** bead sets CPU and memory per machine, sent as E2B's `cpuCount`. `small` is 2 vCPU / 4 GiB (also bead's default when `size` is omitted), `medium` 4 / 8 GiB and `large` 8 / 16 GiB. A custom `{ cpu, memoryMb, diskGb? }` must be one of bead's sizes: 1/2048, 2/4096, 4/8192, 8/16384 or 16/32768, with disk 20, 40, 40, 80 or 160 GB; anything else is `unsupported`. A machine created from a snapshot keeps the snapshot's size, so a `size` that differs from it is refused by bead.
 - **Commands, files, pause/resume, keys, labels, lifetimes** behave as in the [E2B provider](e2b.md).

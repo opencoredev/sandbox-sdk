@@ -85,13 +85,15 @@ export interface E2BSandboxInit {
    * set via `options.sandboxUrl`; otherwise omitted so the package reads E2B_SANDBOX_URL or the domain.
    */
   sandboxUrl?: string;
+  /** Passed as `false` for an E2B-compatible service other than E2B, so the package ignores E2B_DEBUG. */
+  debug?: boolean;
   requestTimeoutMs?: number;
 }
 
 /** The connection options `provider.api.sdk(load)` passes to the `E2B` client. */
 export type E2BClientInit = Pick<
   E2BSandboxInit,
-  "apiKey" | "domain" | "apiUrl" | "sandboxUrl" | "requestTimeoutMs"
+  "apiKey" | "domain" | "apiUrl" | "sandboxUrl" | "debug" | "requestTimeoutMs"
 >;
 
 /** `box.native.sdk`: pass `() => import("e2b")` and get that module's `Sandbox` for this sandbox. */
@@ -1047,6 +1049,17 @@ export function e2bCompatible(
       if (options.apiUrl) credentials.apiUrl = options.apiUrl;
 
       if (options.sandboxUrl) credentials.sandboxUrl = options.sandboxUrl;
+
+      // The package fills unset options from E2B_* variables. For another service (bead), debug is pinned off,
+      // and a set E2B_SANDBOX_URL is refused: the package would send that service's tokens and traffic there.
+      if (brand !== e2bBrand) {
+        if (!options.sandboxUrl && process.env.E2B_SANDBOX_URL)
+          throw new SandboxError(
+            `E2B_SANDBOX_URL is set, and the e2b package would send ${brand.label} sandbox traffic there. Unset it to use the e2b package with ${brand.label}.`,
+            { code: "invalid_argument", provider: brand.provider, sandboxId },
+          );
+        credentials.debug = false;
+      }
 
       if (sandboxId === undefined) return sdkConstruct(module, "E2B", [credentials], "e2b");
 

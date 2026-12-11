@@ -85,7 +85,8 @@ export function bead(options: BeadOptions = {}): BeadProvider {
   const upstream = e2bCompatible(
     { ...options, apiKey: config.apiKey, domain: config.domain, apiUrl: config.apiUrl },
     allocate,
-    // No E2B_* variable is read: every connection setting is bead's own.
+    // No E2B_* variable is read: every connection setting is bead's own. The e2b package from native.sdk() and
+    // api.sdk() gets them with debug off, and is refused while E2B_SANDBOX_URL is set.
     { provider: "bead", label: "bead", keyVariable: "BEAD_API_KEY", env: {} },
   );
 
