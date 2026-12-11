@@ -206,6 +206,7 @@ describe("derived forms keep the verbatim guarantees", () => {
   test("a derived form never hides a credential key from the error scrub", () => {
     const redactor = new Redactor();
     redactor.add([" password "]);
+
     const error = redactor.error(
       new SandboxError("login failed: password=hunter2-unregistered", {
         code: "provider",
