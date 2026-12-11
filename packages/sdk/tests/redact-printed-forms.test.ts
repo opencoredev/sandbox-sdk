@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest";
 import { createSandbox } from "../src/index.js";
-import { Redactor } from "../src/errors.js";
+import { Redactor, SandboxError } from "../src/errors.js";
 import { memory } from "../src/memory.js";
 import { chunkRedactor } from "../src/chunk-redactor.js";
 import { shellProvider } from "./shell-provider.js";
@@ -199,5 +199,34 @@ describe("Redactor derived printed forms", () => {
     expect(all).not.toContain(hex.slice(-12));
     expect(all).toContain("hdr_");
     expect(all).toContain("_end");
+  });
+});
+
+describe("derived forms keep the verbatim guarantees", () => {
+  test("a derived form never hides a credential key from the error scrub", () => {
+    const redactor = new Redactor();
+    redactor.add([" password "]);
+    const error = redactor.error(
+      new SandboxError("login failed: password=hunter2-unregistered", {
+        code: "provider",
+        retryable: false,
+      }),
+      "stub",
+    );
+
+    expect(error.message).not.toContain("hunter2-unregistered");
+  });
+
+  test("derived forms never add marker-overlap holdback", () => {
+    const values = [" qwerty-uiop[ ", "]asdf-ghjkl", "X[REDACTED]Y-padding "];
+    const derived = new Redactor();
+    derived.add(values);
+    const verbatim = new Redactor(false);
+    verbatim.add(values);
+
+    expect(derived.secrets).toContain("qwerty-uiop[");
+    expect(derived.overlapLeft).toEqual(verbatim.overlapLeft);
+    expect(derived.streamChainLeft).toEqual(verbatim.streamChainLeft);
+    expect(derived.streamRightSuffixes).toEqual(verbatim.streamRightSuffixes);
   });
 });
