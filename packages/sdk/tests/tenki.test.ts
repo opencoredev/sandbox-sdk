@@ -563,10 +563,14 @@ test("a 64 MiB Luxor upload at 1 MiB/s completes without a retry", async () => {
   const box = await createSandbox(factory());
   await box.run("mkdir -p .rw/dl");
   const mib = 1024 * 1024;
-  const write = vi.spyOn(MockSession.prototype, "writeFile").mockImplementationOnce(
-    (_path, data) =>
-      new Promise<void>((resolve) => setTimeout(resolve, (data.byteLength / mib) * 1000)),
-  );
+
+  const write = vi
+    .spyOn(MockSession.prototype, "writeFile")
+    .mockImplementationOnce(
+      (_path, data) =>
+        new Promise<void>((resolve) => setTimeout(resolve, (data.byteLength / mib) * 1000)),
+    );
+
   vi.useFakeTimers();
 
   try {
@@ -582,7 +586,10 @@ test("large writes through the Luxor guest helper get the same per-byte budget",
   const box = await createSandbox(factory());
   const run = vi.spyOn(MockSession.prototype, "run");
   await box.files.write("/tmp/large-artifact", new Uint8Array(16 * 1024 * 1024));
-  expect(run).toHaveBeenCalledWith(expect.any(Array), expect.objectContaining({ timeoutMs: 60_000 }));
+  expect(run).toHaveBeenCalledWith(
+    expect.any(Array),
+    expect.objectContaining({ timeoutMs: 60_000 }),
+  );
 });
 
 test("stalled native reads retain the thirty-second deadline", async () => {
