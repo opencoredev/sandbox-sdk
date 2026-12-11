@@ -218,16 +218,39 @@ describe("derived forms keep the verbatim guarantees", () => {
     expect(error.message).not.toContain("hunter2-unregistered");
   });
 
-  test("derived forms never add marker-overlap holdback", () => {
-    const values = [" qwerty-uiop[ ", "]asdf-ghjkl", "X[REDACTED]Y-padding "];
-    const derived = new Redactor();
-    derived.add(values);
-    const verbatim = new Redactor(false);
-    verbatim.add(values);
+  test("error text keeps a derived form whole when it holds credential text or another secret", () => {
+    const key = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC-fake-body";
 
-    expect(derived.secrets).toContain("qwerty-uiop[");
-    expect(derived.overlapLeft).toEqual(verbatim.overlapLeft);
-    expect(derived.streamChainLeft).toEqual(verbatim.streamChainLeft);
-    expect(derived.streamRightSuffixes).toEqual(verbatim.streamRightSuffixes);
+    const file =
+      JSON.stringify({
+        client_secret: "cs-123",
+        private_key: key,
+        token_uri: "https://oauth2.googleapis.com/token",
+      }) + "\n";
+
+    const nested = "acct-7731:Zq8vN3pLw7Xk-extra-secret-tail";
+    const redactor = new Redactor();
+    redactor.add([file, "acct-7731", nested]);
+
+    for (const message of [
+      "bad credentials file: " + file.trim(),
+      "request failed q=" + encodeURIComponent(nested),
+    ]) {
+      for (const cause of [new Error(message), new SandboxError(message, { code: "provider" })]) {
+        const error = redactor.error(cause, "stub");
+
+        expect(error.message + String(error.cause)).not.toMatch(/fake-body|Zq8vN3pLw7Xk/);
+      }
+    }
+  });
+
+  test("derived forms never add marker-overlap holdback", () => {
+    const redactor = new Redactor();
+    redactor.add([" qwerty-uiop[ ", "]asdf-ghjkl", "X[REDACTED]Y-padding "]);
+
+    expect(redactor.secrets).toContain("qwerty-uiop[");
+    expect(redactor.overlapLeft).toEqual([]);
+    expect(redactor.streamChainLeft).toEqual(["X"]);
+    expect(redactor.streamRightSuffixes).toEqual(["asdf-ghjkl", "Y-padding "]);
   });
 });

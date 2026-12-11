@@ -385,20 +385,13 @@ export class Redactor {
   private cachedMaxLength = 1;
   private mergesAdjacentMarkers = false;
   private compiled = false;
-  /** Redacts the registered values alone, so error text gets the credential scrub before derived forms apply. */
-  private verbatim: Redactor | undefined;
-  constructor(private readonly derive = true) {}
   add(values: Iterable<string>) {
     for (const value of values) {
       if (!value || this.registered.has(value)) continue;
       this.registered.add(value);
       this.values.add(value);
 
-      if (this.derive) {
-        (this.verbatim ??= new Redactor(false)).add([value]);
-
-        for (const form of derivedForms(value)) this.values.add(form);
-      }
+      for (const form of derivedForms(value)) this.values.add(form);
 
       this.compiled = false;
     }
@@ -936,11 +929,36 @@ export class Redactor {
 
     return this.rightStreamSuffixes;
   }
+  /** {@link text} that also redacts credential values, so a secret's form covering a credential's key can't hide the value from the credential scrub. */
+  private errorText(value: string): string {
+    const ranges = credentialValueRanges(value);
+
+    if (ranges.length === 0) return this.text(value);
+    let out = "";
+
+    for (const segment of this.redactSegments(value).segments) {
+      if (segment.redacted) {
+        out += segment.text;
+        continue;
+      }
+
+      let at = segment.start;
+
+      for (const [start, end] of ranges) {
+        if (end <= at || start >= segment.end) continue;
+        out += value.slice(at, start) + redactedMarker;
+        at = Math.min(end, segment.end);
+      }
+
+      out += value.slice(at, segment.end);
+    }
+
+    return out;
+  }
   /** Map any thrown value to a scrubbed SandboxError. */
   error(cause: unknown, provider: string, sandboxId?: string): SandboxError {
     if (cause instanceof SandboxError && withheldErrors.has(cause)) return cause;
-    // The credential scrub runs on verbatim-redacted text first, so a derived form never hides a credential key.
-    const redact = (text: string) => this.text(scrubCredentials(this.verbatim?.text(text) ?? text));
+    const redact = (text: string) => this.errorText(text);
     const safeProvider = scrubCredentials(redact(provider));
 
     const scrubId = (id: string | undefined) =>
@@ -962,7 +980,7 @@ export class Redactor {
           cause.cause === undefined
             ? undefined
             : scrubCause(
-                causeText(cause.cause, (text) => this.text(text)),
+                causeText(cause.cause, redact),
                 redact,
               ),
       });
@@ -1001,7 +1019,7 @@ const credentialPatterns: [RegExp, string][] = [
   ],
   [
     // Token68 has no quotes or backslashes, so optional (escaped) quotes around it keep this linear.
-    /\bBearer\s+\\*["']?[^\s"'\\,;]+(?:\\*["'])?/gi,
+    /(\bBearer\s+)\\*["']?[^\s"'\\,;]+(?:\\*["'])?/gi,
     "Bearer [REDACTED]",
   ],
   [
@@ -1009,6 +1027,28 @@ const credentialPatterns: [RegExp, string][] = [
     "$1[REDACTED]",
   ],
 ];
+
+/** The merged `[start, end)` ranges of credential values whose key the patterns capture, in order. */
+function credentialValueRanges(text: string): [number, number][] {
+  const ranges: [number, number][] = [];
+
+  for (const [pattern] of credentialPatterns)
+    for (const match of text.matchAll(pattern))
+      if (match[1] !== undefined && match[0].length > match[1].length)
+        ranges.push([match.index + match[1].length, match.index + match[0].length]);
+
+  ranges.sort((a, b) => a[0] - b[0]);
+  const merged: [number, number][] = [];
+
+  for (const [start, end] of ranges) {
+    const last = merged.at(-1);
+
+    if (last && start <= last[1]) last[1] = Math.max(last[1], end);
+    else merged.push([start, end]);
+  }
+
+  return merged;
+}
 
 export function scrubCredentials(text: string): string {
   for (const [pattern, replacement] of credentialPatterns)
