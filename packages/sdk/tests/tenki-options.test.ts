@@ -1,13 +1,32 @@
 import { stat } from "node:fs/promises";
 import { afterEach, expect, test, vi } from "vitest";
-import { cleanupTenki, MockSession, tenki, tenkiState } from "./tenki-mock.js";
+import { validateCreateResources } from "@tenkicloud/sandbox";
+import { cleanupTenki, MockSession, MockTenki, tenki, tenkiState } from "./tenki-mock.js";
 import { createSandbox } from "../src/index.js";
+import { createTenkiProvider } from "../src/providers/tenki/provider.js";
 
 vi.setConfig({ testTimeout: 30_000 });
 
 afterEach(cleanupTenki);
 
 const key = { apiKey: "offline-test-key" };
+
+test("exact memory honors the installed Luxor SDK's minimum without rounding up", async () => {
+  const provider = createTenkiProvider(key, async () => ({
+    TenkiSandbox: MockTenki,
+    validateCreateResources,
+  }));
+  const size = { cpu: 1, memoryMb: 254 };
+
+  await expect(createSandbox(provider, { size })).rejects.toMatchObject({
+    code: "unsupported",
+    message: expect.stringContaining("256"),
+  });
+  expect(tenkiState.creates).toHaveLength(0);
+  await provider.create({ labels: {}, size: { ...size, memoryMb: 256 } });
+  await tenki(key).create({ labels: {}, size });
+  expect(tenkiState.creates.map((params) => params.memoryMb)).toEqual([256, 254]);
+});
 
 const modeOf = async (box: { native: unknown }, path: string) => {
   if (!(box.native instanceof MockSession)) throw new Error("Expected the Luxor mock");
