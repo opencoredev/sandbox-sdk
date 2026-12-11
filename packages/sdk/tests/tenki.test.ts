@@ -559,7 +559,33 @@ test("native file transfers follow a retargeted workspace alongside exec and sta
   expect((await box.files.stat("nested/value")).size).toBe(6);
 });
 
-test("stalled native transfers retain the thirty-second deadline", async () => {
+test("a 64 MiB Luxor upload at 1 MiB/s completes without a retry", async () => {
+  const box = await createSandbox(factory());
+  await box.run("mkdir -p .rw/dl");
+  const mib = 1024 * 1024;
+  const write = vi.spyOn(MockSession.prototype, "writeFile").mockImplementationOnce(
+    (_path, data) =>
+      new Promise<void>((resolve) => setTimeout(resolve, (data.byteLength / mib) * 1000)),
+  );
+  vi.useFakeTimers();
+
+  try {
+    const pending = box.files.write(".rw/dl/artifact.part-00000", new Uint8Array(64 * mib));
+    await Promise.all([pending, vi.advanceTimersByTimeAsync(64_001)]);
+    expect(write).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("large writes through the Luxor guest helper get the same per-byte budget", async () => {
+  const box = await createSandbox(factory());
+  const run = vi.spyOn(MockSession.prototype, "run");
+  await box.files.write("/tmp/large-artifact", new Uint8Array(16 * 1024 * 1024));
+  expect(run).toHaveBeenCalledWith(expect.any(Array), expect.objectContaining({ timeoutMs: 60_000 }));
+});
+
+test("stalled native reads retain the thirty-second deadline", async () => {
   const provider = factory();
   const box = await createSandbox(provider);
   vi.spyOn(box.native, "readFile").mockImplementationOnce(() => new Promise(() => {}));
