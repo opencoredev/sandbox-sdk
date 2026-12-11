@@ -7,7 +7,7 @@ You want to run a dev server in a sandbox and show it to someone, in an iframe o
 
 To start a dev server inside a sandbox and get a preview URL with `@opencoredev/sandbox-sdk`, create the sandbox with the port in `ports`, then call `box.start(command, { ready: { http: { port } } })`. It resolves once the server answers on that port, and the returned process's `url` is the preview URL. The same code works on E2B, Daytona, Vercel Sandbox and Docker through `local()`. Some providers, such as Daytona, need a header with every preview request (step 2), and agentOS has no previews.
 
-To embed an E2B sandbox in your web app, keep the E2B API key on your server: create the sandbox there with `createSandbox(e2b())`, start the app with `box.start`, and send the browser `preview.url`, a public `https://` URL you can set as an iframe's `src`. With `e2b({ public: false })`, every request needs the `e2b-traffic-access-token` header from `preview.headers`, so proxy the preview through your server. If you meant E2B Embed, E2B's self-hosted runtime, see [E2B Embed: self-host E2B or use plain Docker](https://sandbox-sdk.app/blog/e2b-self-hosted).
+To embed an E2B sandbox in your web app, keep the E2B API key on your server: create the sandbox there with `createSandbox(e2b())`, start the app with `box.start`, and send the browser `preview.url`, a public `https://` URL you can set as an iframe's `src`. With `e2b({ public: false })`, every request needs the `e2b-traffic-access-token` header from `preview.headers`, so serve the preview through an authenticated proxy on a separate origin that receives no app session cookies, and add `preview.headers` there. If you meant E2B Embed, E2B's self-hosted runtime, see [E2B Embed: self-host E2B or use plain Docker](https://sandbox-sdk.app/blog/e2b-self-hosted).
 
 For the full process API, see [Processes and previews](/concepts/processes-and-previews).
 
@@ -187,4 +187,4 @@ No. `@opencoredev/sandbox-sdk/e2b` calls E2B's HTTP API directly, so `@opencored
 
 ### Can I put a private preview in an iframe?
 
-Not directly. A browser can't add headers to an iframe request, so previews that need `preview.headers`, such as Daytona's or E2B's with `public: false`, have to go through a proxy route on your server that adds the header. The Preview URL row of the [capabilities table](/reference/capabilities) says which providers return public URLs.
+Not directly. A browser can't add headers to an iframe request, so previews that need `preview.headers`, such as Daytona's or E2B's with `public: false`, have to go through an authenticated proxy on a separate origin that receives no app session cookies. The proxy adds `preview.headers` server-side, so sandboxed HTML never runs with your app's origin. The Preview URL row of the [capabilities table](/reference/capabilities) says which providers return public URLs.

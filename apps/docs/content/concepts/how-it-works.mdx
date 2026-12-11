@@ -7,7 +7,7 @@ description: "How @opencoredev/sandbox-sdk works: a Node.js library with one ada
 
 Sandbox SDK is a library that runs in your server process. It has two layers: a core that gives you the API, and one small adapter per provider that talks to that provider's HTTP API or its own SDK. There is no hosted service in between and no agent installed in the sandbox.
 
-It is not Cloudflare's Sandbox SDK. Cloudflare's [`@cloudflare/sandbox`](https://developers.cloudflare.com/sandbox/) runs sandboxes only on Cloudflare, started from a Worker as Containers through a Durable Object or as Dynamic Workers. OpenCore's `@opencoredev/sandbox-sdk` runs in a Node.js or Bun server, not in a Worker, and drives sandboxes on other providers, such as E2B, Daytona, Vercel Sandbox, Modal, and Docker on your own machine, through one API. It has no built-in Cloudflare adapter.
+It is not Cloudflare's Sandbox SDK. Cloudflare's [`@cloudflare/sandbox`](https://developers.cloudflare.com/sandbox/reference/) works only on Cloudflare: your Worker starts a Cloudflare Container through a Durable Object, and the package provides helpers for the running container. OpenCore's `@opencoredev/sandbox-sdk` runs in a Node.js or Bun server, not in a Worker, and drives sandboxes on other providers, such as E2B, Daytona, Vercel Sandbox, Modal, and Docker on your own machine, through one API. It has no built-in Cloudflare adapter.
 
 ```mermaid
 flowchart LR
@@ -62,7 +62,7 @@ A command that fails is a result with `ok: false`. The SDK throws only when the 
 
 ### What's the difference between Cloudflare's Sandbox SDK and other sandbox SDKs like this one?
 
-Cloudflare's Sandbox SDK (`@cloudflare/sandbox`) is tied to Cloudflare: your Worker creates the sandbox, and it runs as a Cloudflare Container or a Dynamic Worker ([Cloudflare docs](https://developers.cloudflare.com/sandbox/), checked December 2026). `@opencoredev/sandbox-sdk` is provider-neutral: a Node.js or Bun server calls `createSandbox(e2b())`, `createSandbox(daytona())`, or another provider's factory, and `box.run`, `box.files`, and `box.preview` stay the same when you switch. Use Cloudflare's SDK when your app runs on Workers and you want the sandbox on Cloudflare. Use this one when your server runs on Node.js or Bun and you want to choose or change the provider without rewriting your code.
+Cloudflare's Sandbox SDK (`@cloudflare/sandbox`) is tied to Cloudflare: your Worker starts a Cloudflare Container through a Durable Object, and `@cloudflare/sandbox` provides helpers for the running container ([Cloudflare docs](https://developers.cloudflare.com/sandbox/reference/), checked December 2026). `@opencoredev/sandbox-sdk` is provider-neutral: a Node.js or Bun server calls `createSandbox(e2b())`, `createSandbox(daytona())`, or another provider's factory, and `box.run`, `box.files`, and `box.preview` stay the same when you switch. Use Cloudflare's SDK when your app runs on Workers and you want the sandbox on Cloudflare. Use this one when your server runs on Node.js or Bun and you want to choose or change the provider without rewriting your code.
 
 ### Can I use `@opencoredev/sandbox-sdk` inside a Cloudflare Worker?
 
