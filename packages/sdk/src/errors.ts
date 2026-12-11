@@ -979,10 +979,7 @@ export class Redactor {
         cause:
           cause.cause === undefined
             ? undefined
-            : scrubCause(
-                causeText(cause.cause, redact),
-                redact,
-              ),
+            : scrubCause(causeText(cause.cause, redact), redact),
       });
 
       if (waitDeadlineErrors.has(cause)) waitDeadlineErrors.add(mapped);
