@@ -1,11 +1,13 @@
 ---
 title: Dev servers and previews
-description: Start a dev server inside a sandbox and get a preview URL with box.start. Wait until it answers, show it to a user, follow logs, restart after a resume.
+description: Start a dev server inside a sandbox, get a preview URL with box.start, and embed an E2B, Vercel Sandbox or Daytona preview in your web app. Docker previews stay local.
 ---
 
 You want to run a dev server in a sandbox and show it to someone, in an iframe or a new tab. That takes three steps: start the server in the background, wait until it answers, and get a URL the browser can open. `box.start` and `box.preview` do all three.
 
 To start a dev server inside a sandbox and get a preview URL with `@opencoredev/sandbox-sdk`, create the sandbox with the port in `ports`, then call `box.start(command, { ready: { http: { port } } })`. It resolves once the server answers on that port, and the returned process's `url` is the preview URL. The same code works on E2B, Daytona, Vercel Sandbox and Docker through `local()`. Some providers, such as Daytona, need a header with every preview request (step 2), and agentOS has no previews.
+
+To embed an E2B sandbox in your web app, keep the E2B API key on your server: create the sandbox there with `createSandbox(e2b())`, start the app with `box.start`, and send the browser `preview.url`, a public `https://` URL you can set as an iframe's `src`. With `e2b({ public: false })`, every request needs the `e2b-traffic-access-token` header from `preview.headers`, so serve the preview through an authenticated proxy on a separate origin that receives no app session cookies, and add `preview.headers` there. If you meant E2B Embed, E2B's self-hosted runtime, see [E2B Embed: self-host E2B or use plain Docker](https://sandbox-sdk.app/blog/e2b-self-hosted).
 
 For the full process API, see [Processes and previews](/concepts/processes-and-previews).
 
@@ -172,3 +174,17 @@ if (found) {
 ```
 
 In code that already holds the handle, `await box.destroy()` does the same. To catch sandboxes nobody removed, set a lifetime or run a reaper, as [Clean up sandboxes](/guides/cleanup) shows.
+
+## FAQ
+
+### How do I embed an E2B sandbox in my web app?
+
+Create the sandbox on your server with `createSandbox(e2b(), { key })`, start the dev server with `box.start(command, { ready: { http: { port } } })`, and pass `preview.url` to the page as an iframe `src`. E2B previews are public `https://` URLs by default, and no ports need to be declared. The E2B API key stays on the server; the browser only gets the preview URL.
+
+### Do I need the `e2b` package to get E2B preview URLs?
+
+No. `@opencoredev/sandbox-sdk/e2b` calls E2B's HTTP API directly, so `@opencoredev/sandbox-sdk` and `E2B_API_KEY` are enough. `box.preview(port)` builds the URL for you.
+
+### Can I put a private preview in an iframe?
+
+Not directly. A browser can't add headers to an iframe request, so previews that need `preview.headers`, such as Daytona's or E2B's with `public: false`, have to go through an authenticated proxy on a separate origin that receives no app session cookies. The proxy adds `preview.headers` server-side, so sandboxed HTML never runs with your app's origin. The Preview URL row of the [capabilities table](/reference/capabilities) says which providers return public URLs.
