@@ -309,7 +309,7 @@ async function upload(g: Guest, entry: SlotProvider, data: Uint8Array, dest: str
     box: g.box,
     data,
     dest,
-    settings: { concurrency: entry.uploadConcurrency ?? 4 },
+    settings: { concurrency: entry.uploadOverrides?.concurrency ?? 4 },
     signal: g.signal,
   });
 

@@ -715,8 +715,7 @@ export async function runRound(plan: RoundPlan): Promise<RoundReport> {
 
       if (entry.runLabelOnly) attemptPlan.runLabelOnly = true;
 
-      if (entry.uploadConcurrency !== undefined)
-        attemptPlan.uploadConcurrency = entry.uploadConcurrency;
+      if (entry.uploadOverrides) attemptPlan.uploadOverrides = entry.uploadOverrides;
       const vcpu = entry.vcpuFor?.(plan.track);
 
       if (vcpu !== undefined) attemptPlan.vcpu = vcpu;

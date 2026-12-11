@@ -21,7 +21,7 @@ import { runAttempt, SlotTimeout, type AttemptEnvironment, type AttemptPlan } fr
 import type { Clock } from "./gaps.js";
 import type { IdlePlan, StatePreservation } from "./idle.js";
 import type { HarnessManifest } from "./manifest.js";
-import type { PrepareSettings } from "./prepare.js";
+import type { PrepareSettings, UploadOverrides } from "./prepare.js";
 import {
   attemptSchemaVersion,
   type AccountListing,
@@ -63,8 +63,7 @@ export interface SlotProvider {
   vcpuFor?(track: string): number | undefined;
   /** Label sandboxes with the run only (labels share a short name budget on Boat). */
   runLabelOnly?: boolean;
-  /** Chunks in flight during an upload (Luxor fails concurrent writes with gRPC INTERNAL). */
-  uploadConcurrency?: number;
+  uploadOverrides?: UploadOverrides;
   /** Capture usage the provider reports only while the sandbox exists; returns the file written. */
   beforeDestroy?(id: string): Promise<string | null>;
   /**
@@ -439,8 +438,7 @@ export async function runBatch(plan: BatchPlan): Promise<BatchReport> {
 
         if (entry.runLabelOnly) attemptPlan.runLabelOnly = true;
 
-        if (entry.uploadConcurrency !== undefined)
-          attemptPlan.uploadConcurrency = entry.uploadConcurrency;
+        if (entry.uploadOverrides) attemptPlan.uploadOverrides = entry.uploadOverrides;
         const vcpu = entry.vcpuFor?.(slot.track);
 
         if (vcpu !== undefined) attemptPlan.vcpu = vcpu;
