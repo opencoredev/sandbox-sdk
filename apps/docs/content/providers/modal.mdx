@@ -239,7 +239,7 @@ Pass `size: { cpu, memoryMb }` (or `"small" | "medium" | "large"`) to `createSan
 
 ### Can I switch from Modal Sandboxes to E2B, Daytona, or Vercel Sandbox without rewriting code?
 
-Yes. Replace `createSandbox(modal())` with `createSandbox(e2b())`, `createSandbox(daytona())`, or `createSandbox(vercel())`; `box.run`, `box.files`, `box.preview`, and `sandboxTools(box)` stay the same. Check the [capability matrix](/reference/capabilities) for provider limits: Modal does not support `pause()`, `resume()`, terminals, or `diskGb`, requires declaring `ports` at creation, and stops sandboxes after 5 minutes unless you pass `timeoutMs`.
+Yes for portable calls: `box.run`, `box.files`, `box.preview`, and `sandboxTools(box)` keep the same API when you swap `modal()` for `e2b()`, `daytona()`, or `vercel()`. Provider options and capabilities still differ, so check the [capability matrix](/reference/capabilities) before switching: E2B rejects `createSandbox`'s `size` option with `unsupported` (choose an E2B template instead), Daytona previews require sending `preview.headers` (`X-Daytona-Preview-Token`) unless you pass `daytona({ public: true })`, and Modal itself has no `pause()`, `resume()`, terminal, or `diskGb`, requires declaring `ports` at creation, and stops sandboxes after 5 minutes unless you pass `timeoutMs`.
 
 ### Do Modal Sandbox snapshots keep running processes, and how long are they kept?
 

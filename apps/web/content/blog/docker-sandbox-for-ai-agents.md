@@ -5,7 +5,7 @@ published: 2026-11-01
 updated: 2026-12-12
 ---
 
-**With `@opencoredev/sandbox-sdk`, one TypeScript codebase runs agent shell commands in a local Docker container via `createSandbox(local())` and in a cloud microVM via `createSandbox(e2b())` or `daytona()` without changing your agent loop.** `box.run`, `box.files`, and `sandboxTools(box)` stay identical across local Docker and 21 cloud providers.
+**With `@opencoredev/sandbox-sdk`, one TypeScript codebase runs agent shell commands in a local Docker container via `createSandbox(local())` and in a cloud sandbox via `createSandbox(e2b())` (Firecracker microVM) or `daytona()` without changing your agent loop.** `box.run`, `box.files`, and `sandboxTools(box)` stay identical across local Docker and 21 cloud providers.
 
 - **Local to cloud with one import swap:** develop on your laptop over the Docker Unix socket, then point production at E2B, Daytona, Modal, or Vercel Sandbox ([choosing a cloud provider](/docs/getting-started/choose-a-provider)).
 - **Explicit container hardening:** set `network: "none"`, `size`, `pidsLimit`, `capDrop: ["ALL"]`, and `securityOpt: ["no-new-privileges"]` through the [local Docker provider reference](/docs/providers/local).
@@ -28,11 +28,11 @@ console.log(result.stdout);
 
 Use [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/) (`sbx`) when you want to launch an existing coding agent such as Claude Code inside a Docker-managed environment; use `@opencoredev/sandbox-sdk` when your own TypeScript app or agent loop creates and controls sandboxes programmatically.
 
-| Approach                       | Best for                                                                                        | Isolation boundary                                                              | Local-to-cloud switch                                                                      |
-| ------------------------------ | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| **Sandbox SDK `local()`**      | Your TypeScript agent or app driving containers via Docker's Unix socket (no Docker CLI needed) | Container sharing the host kernel (or gVisor via `local({ runtime: "runsc" })`) | Swap `local()` for `e2b()`, `daytona()`, `modal()`, `vercel()`, or 17 other cloud adapters |
-| **Docker Sandboxes (`sbx`)**   | Running an existing coding agent (such as Claude Code) in an environment Docker manages         | Docker's managed sandbox runtime                                                | Local and Docker-hosted cloud via `sbx`                                                    |
-| **Sandbox SDK cloud adapters** | Multi-tenant apps and untrusted user or LLM code in production                                  | Dedicated microVM or provider-managed VM/gVisor per sandbox                     | Same `box.run`, `box.files`, and `sandboxTools(box)` API                                   |
+| Approach                       | Best for                                                                                        | Isolation boundary                                                                  | Local-to-cloud switch                                                                      |
+| ------------------------------ | ----------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| **Sandbox SDK `local()`**      | Your TypeScript agent or app driving containers via Docker's Unix socket (no Docker CLI needed) | Container sharing the host kernel (or gVisor via `local({ runtime: "runsc" })`)     | Swap `local()` for `e2b()`, `daytona()`, `modal()`, `vercel()`, or 17 other cloud adapters |
+| **Docker Sandboxes (`sbx`)**   | Running an existing coding agent (such as Claude Code) in an environment Docker manages         | Docker's managed sandbox runtime                                                    | Local and Docker-hosted cloud via `sbx`                                                    |
+| **Sandbox SDK cloud adapters** | Running sandboxes off your machine in production                                                | The provider's boundary (microVM on E2B and Vercel Sandbox; see each provider page) | Same `box.run`, `box.files`, and `sandboxTools(box)` API                                   |
 
 If you only want to run an existing coding agent on your machine without letting it touch the rest of your files, Docker Sandboxes is the better fit. This guide covers the second job: your TypeScript server creates a sandbox, hands tools to a model, reads results, and tears it down.
 
@@ -216,7 +216,7 @@ Yes, when the agent is your own TypeScript code. Keep the agent loop in your app
 
 ### What are the alternatives to Docker Sandboxes for running AI coding agents from code?
 
-If you want to control sandboxes from TypeScript rather than through Docker's `sbx` CLI, `@opencoredev/sandbox-sdk` lets you target local Docker (`local()`), local execution without Docker ([agentOS](/docs/providers/agentos)), in-process unit tests (`memory()`), or cloud microVM providers such as E2B, Daytona, Modal, and Vercel Sandbox through one API. If you want to run an existing CLI agent like Claude Code inside a managed workspace, [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/) is built directly for that workflow.
+If you want to control sandboxes from TypeScript rather than through Docker's `sbx` CLI, `@opencoredev/sandbox-sdk` lets you target local Docker (`local()`), local execution without Docker ([agentOS](/docs/providers/agentos)), in-process unit tests (`memory()`), or cloud providers such as E2B, Daytona, Modal, and Vercel Sandbox through one API. If you want to run an existing CLI agent like Claude Code inside a managed workspace, [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/) is built directly for that workflow.
 
 ### Do I need the Docker CLI or Node 24?
 
