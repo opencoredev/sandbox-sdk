@@ -163,7 +163,7 @@ There is no hard lifetime and no per-box idle timeout, so `timeoutMs` and `idleT
 - Each command is one `POST /box/{boxId}/exec`, which answers when the command exits. A sleeping box answers `409` before running anything; the adapter wakes it and sends the command again. Files move as base64 through the same call, 180 KiB at a time, a few calls at once.
 - At create, the adapter makes `/workspace`, writes your `env` to a file every command reads, and last writes a marker with the box's own ID, key and labels, signed with an HMAC under `markerSecret`. Code in the box can rewrite the file but not the signature, so a sandbox can't claim another's key or labels. A fork copies the disk, so a copy's marker names another box and is never taken for it. If setup fails, the adapter removes the box before it throws.
 - `connectSandbox` reads the box with a `GET` and never wakes an asleep one. `listSandboxes` reads the marker of each awake box the token's membership owns. The first command on a box the process didn't create checks its marker, and puts back to sleep and refuses one that is not a sandbox.
-- Errors keep tesser's HTTP status and error code, never its message. A create or fork answered with a `5xx` tesser does not name as a refusal is `outcome_unknown`.
+- Errors keep tesser's HTTP status and error code, never its message. A create, fork or command answered with a `5xx` tesser does not name as a refusal is `outcome_unknown`.
 - `box.native` is a [`NativeApi`](/reference/native) on tesser's API with `{boxId}` bound to the box: `box.native.request("GET", "/boxes/{boxId}")`. `tesser().api` has no box bound, for calls such as `api.request("GET", "/boxes")`.
 
 ## Next steps

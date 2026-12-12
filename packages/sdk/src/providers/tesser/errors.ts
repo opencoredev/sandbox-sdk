@@ -51,8 +51,9 @@ export function codeOf(code: string | undefined): ErrorCode | undefined {
 }
 
 /**
- * The HTTP client's error hook. A create or fork answered with a 5xx tesser does not name as a refusal
- * may have made boxes, so it is `outcome_unknown`. Sleep, touch and rm can be sent again.
+ * The HTTP client's error hook. A create, fork or command answered with a 5xx tesser does not name as
+ * a refusal may have taken effect, so it is `outcome_unknown`; a read-only command turns it back into
+ * `unavailable`. Sleep, touch and rm can be sent again.
  */
 export function mapError(failure: HttpFailure, request: FailedRequest): ErrorCode | undefined {
   if (failure.kind !== "status") return undefined;
@@ -68,7 +69,7 @@ export function mapError(failure: HttpFailure, request: FailedRequest): ErrorCod
 
   if (
     request.method === "POST" &&
-    /\/boxes$|\/fork$/.test(request.operation) &&
+    /\/boxes$|\/fork$|\/exec$/.test(request.operation) &&
     failure.status >= 500 &&
     (code === undefined || !refusals.has(code))
   )

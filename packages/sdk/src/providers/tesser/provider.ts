@@ -427,6 +427,19 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
             continue;
           }
 
+          // The error hook makes every unnamed 5xx on exec `outcome_unknown`; a read changes nothing.
+          if (
+            opts.readOnly &&
+            error instanceof SandboxError &&
+            error.code === "outcome_unknown" &&
+            (status?.status ?? 0) >= 500
+          )
+            throw fail("tesser could not run a read-only step; try again", "unavailable", {
+              sandboxId: id,
+              retryable: true,
+              cause: error,
+            });
+
           const refused = error instanceof SandboxError && error.code === "unsupported";
 
           if (refused && status?.status === 403)
@@ -586,8 +599,11 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
     throw cause;
   }
 
-  /** `POST /boxes?wait=`; a wait that runs out is sent again with the same idempotency key. */
-  async function createBox(size: string | undefined, signal?: AbortSignal): Promise<Box> {
+  /**
+   * `POST /boxes?wait=`; a wait that runs out is sent again with the same idempotency key. It takes no
+   * signal: a box allocated before a cancel must come back so the caller can remove it.
+   */
+  async function createBox(size: string | undefined): Promise<Box> {
     const idempotencyKey = randomUUID();
 
     for (let round = 0; ; round++)
@@ -599,7 +615,6 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
             query: { wait: waitSeconds },
             body: size === undefined ? { class: "workbench" } : { class: "workbench", size },
             idempotencyKey,
-            signal,
             timeoutMs: (waitSeconds + 15) * 1000,
           }),
         );
@@ -609,12 +624,14 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
       }
   }
 
+  /** Copies a box. The fork itself ignores `signal`, so a copy made before a cancel is still removed. */
   async function fork(id: string, signal?: AbortSignal): Promise<Box> {
+    if (signal?.aborted) throw fail("the call was cancelled", "aborted", { sandboxId: id });
+
     const answer = await http.json({
       method: "POST",
       ...boxPath(id, "/fork"),
       body: { count: 1 },
-      signal,
       timeoutMs: 120_000,
     });
 
@@ -748,6 +765,10 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
           throw fail("a parent of the path is not a directory", "invalid_argument", {
             sandboxId: id,
           });
+        case 28:
+          throw fail("the disk is full; the file was left as it was", "provider", {
+            sandboxId: id,
+          });
         default:
           throw fail("could not write the file", "provider", { sandboxId: id });
       }
@@ -802,6 +823,9 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
       if (answer.exitCode === 45)
         throw fail("the path is a directory", "invalid_argument", { sandboxId: id });
 
+      if (answer.exitCode === 46)
+        throw fail("the path is not a regular file", "invalid_argument", { sandboxId: id });
+
       if (answer.exitCode !== 0 || answer.stdoutTruncated)
         throw fail("could not read the file", "provider", { sandboxId: id });
       const newline = answer.stdout.indexOf("\n");
@@ -853,6 +877,18 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
         { sandboxId: id },
       );
     const timedOut: ExecResult = { exitCode: null, timedOut: true };
+
+    const emit = (answer: ExecAnswer) => {
+      if (answer.stdout) input.onChunk({ stream: "stdout", text: answer.stdout });
+
+      if (answer.stdoutTruncated)
+        input.onChunk({ stream: "stderr", text: "\ntesser: stdout passed 256 KiB and was cut\n" });
+
+      if (answer.stderr) input.onChunk({ stream: "stderr", text: answer.stderr });
+
+      if (answer.stderrTruncated)
+        input.onChunk({ stream: "stderr", text: "\ntesser: stderr passed 256 KiB and was cut\n" });
+    };
 
     // One deadline from the start: a timeout or abort before the command is sent (while the box wakes,
     // say) settles the call without sending it.
@@ -929,9 +965,15 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
 
         const killed = await kill(id, tag);
 
-        // The answer follows the kill; past a short wait it is dropped.
-        await Promise.race([sending.catch(() => undefined), delay(5_000)]);
+        // The answer follows the kill, with what the command printed; past a short wait it is dropped.
+        const late = await Promise.race([
+          sending.catch(() => undefined),
+          delay(5_000).then(() => undefined),
+        ]);
+
         request.abort();
+
+        if (late) emit(late);
 
         if (!killed)
           throw fail(
@@ -943,15 +985,7 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
         return timedOut;
       }
 
-      if (outcome.stdout) input.onChunk({ stream: "stdout", text: outcome.stdout });
-
-      if (outcome.stdoutTruncated)
-        input.onChunk({ stream: "stderr", text: "\ntesser: stdout passed 256 KiB and was cut\n" });
-
-      if (outcome.stderr) input.onChunk({ stream: "stderr", text: outcome.stderr });
-
-      if (outcome.stderrTruncated)
-        input.onChunk({ stream: "stderr", text: "\ntesser: stderr passed 256 KiB and was cut\n" });
+      emit(outcome);
 
       if (outcome.timedOut) return timedOut;
 
@@ -970,7 +1004,10 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
     }
   }
 
-  /** Kills a cancelled command's process groups, true once the guest confirms none is left. */
+  /**
+   * Kills a cancelled command's process groups, true once the guest confirms none is left. The kill
+   * marks the run first, so a command that the guest had not started yet exits without running.
+   */
   async function kill(id: string, tag: string): Promise<boolean> {
     const deadline = AbortSignal.timeout(killDeadlineMs);
 
@@ -1056,15 +1093,14 @@ export function createTesserProvider(options: TesserOptions = {}): TesserProvide
       if (signal?.aborted) throw fail("creation aborted", "aborted");
 
       const box =
-        input.from === undefined
-          ? await createBox(size, signal)
-          : await restore(input.from, signal);
+        input.from === undefined ? await createBox(size) : await restore(input.from, signal);
 
       const id = box.id;
 
       trusted.add(id);
 
       try {
+        // A box that arrives after a cancel is removed here, since the core never learns its id.
         if (signal?.aborted) throw fail("creation aborted", "aborted", { sandboxId: id });
         const marker: Marker = { id, kind: "sandbox", labels: { ...input.labels } };
 

@@ -57,8 +57,11 @@ three times.
   command is sent settles the call without sending it. After it is sent, the
   adapter kills every process group holding a process tagged with the
   command's `SANDBOX_SDK_TESSER_RUN` id, read from `/proc/*/environ` through
-  `sudo`, and settles once none is left. A kill it cannot confirm within 15
-  seconds is `outcome_unknown`.
+  `sudo`, and settles once none is left. The kill first leaves a file named by
+  that id in `/tmp/.sandbox-sdk/killed`, so a command the guest had not started
+  yet exits without running. Output that arrives within 5 seconds of the kill
+  still reaches `onChunk`. A kill it cannot confirm within 15 seconds is
+  `outcome_unknown`.
 - A command over 60,000 characters, or stdin over 256 KiB, is written to a
   0600 file under `/tmp/.sandbox-sdk/stage` first and removed by the command.
 - Files move as base64 over `exec` stdin and stdout, 180 KiB per call, four
@@ -66,9 +69,12 @@ three times.
   the target and renames it over the target. A directory, a symlink to one, a
   symlink loop or another non-regular file is `invalid_argument`; an existing
   file keeps its mode unless `mode` is given; the temporary file is removed on
-  every failure.
+  every failure. A file with other hard links is rewritten in place after its
+  space is allocated, so a full disk fails the write and leaves the file as it
+  was. `files.read` of a device or pipe is `invalid_argument`.
 - The create's `env` lives in `/var/lib/sandbox-sdk/env.sh` (0600), which
-  every command sources under its own `env`, so a second client sees it too.
+  every command sources before its own `env`, so a second client sees it too
+  and it wins over what the login shell set, such as `PATH`.
 - An own-AWS org's box answers exec with 403, and a box whose boxd predates
   exec with 400; both are `unsupported`, the second naming
   `POST /box/{boxId}/boxd/update`.

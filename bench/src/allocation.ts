@@ -135,7 +135,7 @@ export function requestedSize(provider: string, size: Size): Compute {
 }
 
 /**
- * What a request-billed provider (Modal, Buddy) bills for one sandbox: the requested size, exactly, or
+ * What a request-billed provider (Modal, Buddy, tesser) bills for one sandbox: the requested size, exactly, or
  * without a size its default request, whose bound the price table gives: a lower bound for Modal, whose
  * usage above it is billed too, exact for Buddy's fixed default tier. Null for every other provider.
  * The guest's own view is never used.

@@ -8,7 +8,7 @@ import { quote } from "../../shared/shell.js";
 /** Bytes of a file each exec call carries: its base64 stays under the 256 KiB stdin and stdout caps. */
 export const chunkBytes = 180 * 1024;
 
-/** The environment every command starts with: the create's `env`, as shell lines that keep a call's own values. */
+/** The environment every command starts with: the create's `env`, as shell lines. */
 export const envPath = "/var/lib/sandbox-sdk/env.sh";
 
 /** Where a command too long for the API, or its stdin, waits to run. */
@@ -18,13 +18,6 @@ export const stageDir = "/tmp/.sandbox-sdk/stage";
 export const runTag = "SANDBOX_SDK_TESSER_RUN";
 
 const identifier = /^[A-Za-z_][A-Za-z0-9_]*$/;
-
-/** `env` as the contents of {@link envPath}: each variable is set unless the command already has it. */
-export const envScript = (env: Record<string, string>): string =>
-  Object.entries(env)
-    .filter(([key]) => identifier.test(key))
-    .map(([key, value]) => `[ -n "\${${key}+x}" ] || export ${key}=${quote(value)}\n`)
-    .join("");
 
 /**
  * A call's `env` as shell lines the command starts with. tesser's exec `env` refuses names that can
@@ -37,8 +30,17 @@ export const exportScript = (env: Record<string, string>): string =>
     .map(([key, value]) => `export ${key}=${quote(value)}\n`)
     .join("");
 
-/** What every command runs first: the create's environment under the call's. */
-export const envPrefix = `[ -r ${envPath} ] && . ${envPath}; `;
+/** `env` as the contents of {@link envPath}; a call's own `env` is exported after it, so it wins. */
+export const envScript = exportScript;
+
+/** Where a cancel leaves a file named by the run's tag, so a command that starts after it never runs. */
+const killedDir = "/tmp/.sandbox-sdk/killed";
+
+/**
+ * What every command runs first: an exit when its run was already cancelled, then the create's
+ * environment, which the call's own exports follow.
+ */
+export const envPrefix = `[ ! -f ${killedDir}/"$${runTag}" ] || exit 137; [ -r ${envPath} ] && . ${envPath}; `;
 
 /**
  * The one guest step a new box needs: `/workspace` owned by `ubuntu`, then, from a JSON document on
@@ -68,7 +70,8 @@ put(v['markerPath'],v['marker'])`,
  * 21 for a directory (or a symlink to one), 22 for a symlink loop, 23 for anything else that is not a
  * regular file and 24 when a parent is not a directory. Without a mode an existing file keeps its mode
  * and a new one gets 0644. A file with other hard links is rewritten in place so the links keep sharing
- * it. A failed `put` or `commit` removes the temporary file.
+ * it: its space is allocated first, so a full disk fails the write (exit 28) before the file changes. A
+ * failed `put` or `commit` removes the temporary file.
  */
 const writeSource = `import base64,errno,os,stat,sys,tempfile
 def no(c,w):
@@ -94,11 +97,23 @@ def commit(p,t,m):
  try:
   st,q,d=check(p)
   if st is not None and st.st_nlink>1:
-   with open(t,'rb') as s, open(q,'wb') as f:
-    while True:
-     b=s.read(1048576)
-     if not b: break
-     f.write(b)
+   n=os.stat(t).st_size
+   fd=os.open(q,os.O_WRONLY)
+   try:
+    if n:
+     try: os.posix_fallocate(fd,0,n)
+     except OSError as x:
+      if x.errno==errno.ENOSPC: no(28,'no space left on device')
+      raise
+    with open(t,'rb') as s:
+     o=0
+     while True:
+      b=s.read(1048576)
+      if not b: break
+      os.pwrite(fd,b,o)
+      o+=len(b)
+    os.ftruncate(fd,n)
+   finally: os.close(fd)
    if m: os.chmod(q,int(m,8))
   else:
    os.chmod(t,int(m,8) if m else stat.S_IMODE(st.st_mode) if st is not None else 0o644)
@@ -144,14 +159,16 @@ export const modeArg = (mode: number | undefined) =>
 
 /**
  * Prints a file's size, a newline, then base64 of up to `argv[3]` bytes from offset `argv[2]`. Exits
- * 44 when the file does not exist and 45 for a directory.
+ * 44 when the file does not exist, 45 for a directory and 46 for anything else that is not a regular
+ * file (a device or pipe, which can stream without end or block).
  */
 const readSource = `import base64,os,stat,sys
-try: fd=os.open(sys.argv[1],os.O_RDONLY)
+try: fd=os.open(sys.argv[1],os.O_RDONLY|os.O_NONBLOCK)
 except FileNotFoundError: sys.exit(44)
 except IsADirectoryError: sys.exit(45)
 st=os.fstat(fd)
 if stat.S_ISDIR(st.st_mode): sys.exit(45)
+if not stat.S_ISREG(st.st_mode): sys.exit(46)
 o=int(sys.argv[2])
 n=int(sys.argv[3])
 b=b''
@@ -165,13 +182,16 @@ export const readCommand = (path: string, offset: number, length: number) =>
   `python3 -I -S -c ${quote(readSource)} ${quote(path)} ${offset} ${length}`;
 
 /**
- * Kills every process group holding a process tagged with run `$1`: tagged processes are found by
+ * Kills every process group holding a process tagged with run `$1`. It first leaves the run's file in
+ * the killed directory, so a command whose request has not started yet exits before it runs. Tagged
+ * processes are found by
  * their environment, read through sudo so root-owned children count, and each one's whole group is
  * killed, so children that cleared their environment die with it. Exits 0 once no tagged process is
  * left, 1 when some are still alive after about two seconds.
  */
 const killer = [
   `t="${runTag}=$1"`,
+  `mkdir -p ${killedDir} && : > ${killedDir}/"$1" || exit 1`,
   `i=0`,
   `while :; do`,
   `  g=$(sudo -n grep -l -s -a -F -e "$t" /proc/[0-9]*/environ 2>/dev/null | while IFS=/ read -r _ _ p _; do ps -o pgid= -p "$p" 2>/dev/null; done | sort -u)`,

@@ -17,7 +17,7 @@ import { createSandbox } from "../src/index.js";
 import type { JsonValue } from "../src/shared/json.js";
 import { tesser } from "../src/providers/tesser/index.js";
 import { markerKeyOf, parseMarker, sealMarker } from "../src/providers/tesser/api.js";
-import { envScript } from "../src/providers/tesser/exec.js";
+import { envPrefix, envScript, exportScript } from "../src/providers/tesser/exec.js";
 
 const org = "org_0123456789ab";
 const token = `tsr_api_${"0".repeat(64)}`;
@@ -164,12 +164,18 @@ async function runLocally(box: FakeBox, body: ExecBody) {
 /** Some of the names tesser's exec `env` refuses because they can run code. */
 const refusedEnv = /^(PAGER|EDITOR|NODE_OPTIONS|GIT_.*|BUN_.*)$/;
 
-type Hook = (box: FakeBox, body: ExecBody) => Response | Promise<Response> | undefined;
+type Hook = (box: FakeBox, body: ExecBody) => Response | Promise<Response | undefined> | undefined;
 
 /** A fake tesser API over `boxes`; exec runs locally; touch can be slowed with `touchDelayMs`. */
 function fakeApi(
   boxes: FakeBox[],
-  options: { touchDelayMs?: number; token?: string; markerSecret?: string; exec?: Hook } = {},
+  options: {
+    touchDelayMs?: number;
+    createDelayMs?: number;
+    token?: string;
+    markerSecret?: string;
+    exec?: Hook;
+  } = {},
 ) {
   const requests: { method: string; path: string; body?: ExecBody }[] = [];
   const ok = (body: JsonValue) => new Response(JSON.stringify(body), { status: 200 });
@@ -199,6 +205,15 @@ function fakeApi(
         const box = makeBox("awake", undefined, ++created);
 
         boxes.push(box);
+
+        // Like fetch, the answer is lost to a caller whose signal fires, though the box was made.
+        if (options.createDelayMs)
+          await new Promise((resolve, reject) => {
+            setTimeout(resolve, options.createDelayMs);
+            init.signal?.addEventListener("abort", () => reject(init.signal?.reason), {
+              once: true,
+            });
+          });
 
         return ok({ box: boxJson(box) });
       }
@@ -374,15 +389,34 @@ describe("tesser adapter", () => {
     expect(headers[0]).toBe(`Bearer ${token}`);
   });
 
-  test("the create env is kept for later commands, and a call's own value wins", () => {
-    const script = envScript({ A: "it's", B: "x\ny", "not a name": "z" });
+  test("the create env beats what the login shell set, and a call's own value beats both", () => {
+    const script = envScript({ A: "it's", B: "x\ny", PATH: "/created/bin", "not a name": "z" });
 
-    const result = spawnSyncBash(`. /dev/stdin <<'EOF'\n${script}EOF\nprintf '%s|%s' "$A" "$B"`, {
-      B: "mine",
-    });
+    const result = spawnSyncBash(
+      `. /dev/stdin <<'EOF'\n${script}${exportScript({ B: "mine" })}EOF\nprintf '%s|%s|%s' "$A" "$B" "$PATH"`,
+      { B: "login", PATH: `/login/bin:${process.env.PATH ?? ""}` },
+    );
 
-    expect(result).toBe("it's|mine");
+    expect(result).toBe("it's|mine|/created/bin");
     expect(script).not.toContain("not a name");
+  });
+
+  test("a command the cancel marked before it started exits before it runs", () => {
+    const tag = `t-${randomBytes(8).toString("hex")}`;
+    const killed = "/tmp/.sandbox-sdk/killed";
+    const ran = join(fake, `ran-${tag}`);
+
+    mkdirSync(killed, { recursive: true });
+    writeFileSync(join(killed, tag), "");
+
+    try {
+      expect(() =>
+        spawnSyncBash(`${envPrefix}touch ${ran}`, { SANDBOX_SDK_TESSER_RUN: tag }),
+      ).toThrow();
+      expect(existsSync(ran)).toBe(false);
+    } finally {
+      rmSync(join(killed, tag), { force: true });
+    }
   });
 });
 
@@ -437,6 +471,32 @@ describe("tesser adapter over a fake exec", () => {
       retryable: false,
     });
     expect(sends).toBe(1);
+  });
+
+  test("a 5xx on a command is outcome_unknown and never sent again; on a file read it is unavailable", async () => {
+    const box = makeBox("awake", { kind: "sandbox", labels: {} });
+    let sends = 0;
+
+    const { provider } = fakeApi([box], {
+      exec: (_box, body) => {
+        if (!body.command.includes("append") && !body.command.includes("import base64")) return;
+        sends++;
+
+        return new Response(JSON.stringify({ error: { code: "internal", message: "x" } }), {
+          status: 502,
+        });
+      },
+    });
+
+    await expect(run(provider, box.id, "echo append >> /tmp/log")).rejects.toMatchObject({
+      code: "outcome_unknown",
+      retryable: false,
+    });
+    expect(sends).toBe(1);
+    await expect(provider.files.read(box.id, "/etc/hostname")).rejects.toMatchObject({
+      code: "unavailable",
+      retryable: true,
+    });
   });
 
   test("a sleeping box is woken and the command sent again, once it ran nowhere", async () => {
@@ -500,6 +560,60 @@ describe("tesser adapter over a fake exec", () => {
     expect(Date.now() - started).toBeLessThan(8_000);
     await new Promise((resolve) => setTimeout(resolve, 2_500));
     expect(existsSync(late)).toBe(false);
+  });
+
+  test("a cancel that reaches the box before the command does keeps the command from running", async () => {
+    const box = makeBox("awake", { kind: "sandbox", labels: {} });
+    const ran = join(fake, `ran-${box.id}`);
+    let killedAt: Promise<void> | undefined;
+    let killDone = () => {};
+
+    const { provider } = fakeApi([box], {
+      exec: async (_box, body) => {
+        if (body.command.includes("SANDBOX_SDK_TESSER_RUN=$1")) {
+          const answer = await runLocally(box, body);
+
+          killDone();
+
+          return new Response(JSON.stringify(answer));
+        }
+
+        if (body.command.includes(ran)) {
+          killedAt = new Promise((resolve) => (killDone = resolve));
+          await new Promise((resolve) => setTimeout(resolve, 600));
+          await killedAt;
+        }
+
+        return undefined;
+      },
+    });
+
+    const result = await run(provider, box.id, `touch ${ran}`, { timeoutMs: 300 });
+
+    expect(result).toMatchObject({ exitCode: null, timedOut: true });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(existsSync(ran)).toBe(false);
+  });
+
+  test("a timed-out command's output that arrives after the kill still reaches the caller", async () => {
+    const box = makeBox("awake", { kind: "sandbox", labels: {} });
+    const { provider } = fakeApi([box]);
+    const result = await run(provider, box.id, "echo step-one; sleep 30", { timeoutMs: 500 });
+
+    expect(result).toMatchObject({ exitCode: null, timedOut: true, stdout: "step-one\n" });
+  });
+
+  test("a create cancelled while tesser makes the box removes the box once it arrives", async () => {
+    const { provider, boxes, requests } = fakeApi([], { createDelayMs: 400 });
+    const controller = new AbortController();
+
+    setTimeout(() => controller.abort(), 100);
+    await expect(createSandbox(provider, { signal: controller.signal })).rejects.toMatchObject({
+      code: "aborted",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    expect(boxes).toHaveLength(0);
+    expect(requests.some((r) => r.path.endsWith("/rm"))).toBe(true);
   });
 
   test("a cancelled command that cannot be confirmed killed is outcome_unknown", async () => {
@@ -573,6 +687,19 @@ describe("tesser adapter over a fake exec", () => {
         await provider.files.readRange!(box.id, path, { offset: 200_000, length: 300_000 }),
       ),
     ).toEqual(Buffer.from(bytes.subarray(200_000, 500_000)));
+
+    const linked = join(dir, "linked.bin");
+
+    execFileSync("ln", [path, linked]);
+    const smaller = new Uint8Array(randomBytes(300_000));
+
+    await provider.files.write(box.id, path, smaller);
+    expect(Buffer.compare(readFileSync(linked), Buffer.from(smaller))).toBe(0);
+    rmSync(linked);
+
+    await expect(provider.files.read(box.id, "/dev/zero")).rejects.toMatchObject({
+      code: "invalid_argument",
+    });
 
     mkdirSync(join(dir, "sub"));
     await expect(provider.files.write(box.id, join(dir, "sub"), bytes)).rejects.toMatchObject({

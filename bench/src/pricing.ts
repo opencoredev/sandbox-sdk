@@ -145,6 +145,8 @@ export const pricing: PriceTable = {
     ],
     retrieved: "2026-12-04",
     source: "https://tesser.sh/pricing",
+    // tesser bills the box's size, not what the guest reports; without a size a box is standard.
+    requestBilled: { minimum: { cpu: 2, memoryGiB: 8 }, defaultBound: "exact" },
     notes:
       "Published per-size rates for hosted boxes: small (1 vCPU, 4 GB) $0.045/hour, standard (2, 8) $0.08, large (4, 16) $0.15, xlarge (8, 32) $0.29, billed by the second while awake; the 40 GB disk comes with the size, and an asleep box (each adapter snapshot is one) costs nothing. Estimates only: the public API has no per-box billing read. Plan fees ($20 Pro, $100 Max, $500 Ultra a month) and their included credit excluded.",
   },

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { requestedSize } from "../src/allocation.js";
+import { reservationResources } from "../src/billed-resources.js";
 import { cloudProviders } from "../src/attempts.js";
 import { billingRule } from "../src/cost/billing-rules.js";
 import { estimateCost } from "../src/pricing.js";
@@ -44,6 +45,17 @@ describe("tesser bench registration", () => {
       reportedKind: "estimate",
       attribution: "none",
     });
+  });
+
+  it("reserves the size it asks for before any guest reports one, not the 8 vCPU fallback", () => {
+    const hour = 3_600_000;
+
+    expect(estimateCost("tesser", hour, reservationResources("tesser", null, null))).toBeCloseTo(
+      0.08,
+    );
+    expect(estimateCost("tesser", hour, reservationResources("tesser", null, "large"))).toBeCloseTo(
+      0.15,
+    );
   });
 
   it("refuses a disk size before the run", () => {
