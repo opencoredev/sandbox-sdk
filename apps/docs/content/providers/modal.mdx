@@ -7,7 +7,7 @@ description: "Run Modal Sandboxes in TypeScript with npm modal@^0.11.1 and @open
 
 `modal()` runs each sandbox as a [Modal Sandbox](https://modal.com/docs/guide/sandbox) from TypeScript through Modal's official `modal` npm package (`^0.11.1`) behind `@opencoredev/sandbox-sdk`.
 
-Call `createSandbox(modal())` and use `box.run`, `box.files`, `box.snapshot`, and `box.preview`. The same code runs on E2B, Daytona, or Vercel Sandbox when you swap the provider factory. New to the SDK? Follow the [three-step quickstart](/getting-started/quickstart) to run locally before adding Modal credentials. Modal has no pause and no terminal through this API; the [capability matrix](/reference/capabilities) lists every provider difference, and [`box.native`](/reference/native) exposes the underlying `modal` `Sandbox` object when you need provider-only methods.
+Call `createSandbox(modal())` and use `box.run`, `box.files`, and `box.preview`. Those portable calls keep the same API on E2B, Daytona, or Vercel Sandbox when you swap the provider factory (check provider-specific options such as `size`, `snapshot`, and preview headers in the capability matrix). New to the SDK? Follow the [three-step quickstart](/getting-started/quickstart) to run locally before adding Modal credentials. Modal has no pause and no terminal through this API; the [capability matrix](/reference/capabilities) lists every provider difference, and [`box.native`](/reference/native) exposes the underlying `modal` `Sandbox` object when you need provider-only methods.
 
 ## Install
 
