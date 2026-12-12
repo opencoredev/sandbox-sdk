@@ -316,6 +316,14 @@ export const CLI_PROVIDERS: readonly CliProviderSpec[] = [
     credentialGroups: [["BEAM_TOKEN", "BEAM_WORKSPACE_ID"]],
     load: async () => (await import("../providers/beam/index.js")).beam(),
   },
+  {
+    name: "tuist",
+    label: "Tuist",
+    subpath: "@opencoredev/sandbox-sdk/tuist",
+    credentialGroups: [["TUIST_TOKEN", "TUIST_ACCOUNT"]],
+    optionalEnv: ["TUIST_URL"],
+    load: async () => (await import("../providers/tuist/index.js")).tuist(),
+  },
 ];
 
 export const CLI_PROVIDER_MAP: ReadonlyMap<string, CliProviderSpec> = new Map(
