@@ -197,6 +197,7 @@ export interface TenkiClient<S extends TenkiSession> {
 /** The parts of the Luxor SDK the adapter uses: the real `@tenkicloud/sandbox` module, or a test fixture. */
 export interface TenkiModule<S extends TenkiSession> {
   TenkiSandbox: new (options: ClientOptions) => TenkiClient<S>;
+  validateCreateResources?(resources: { memoryMb: number }): void;
 }
 
 const keyTag = "sandbox-sdk-key";
@@ -230,7 +231,7 @@ function size(input: CreateInput["size"]) {
     diskGb > 100
   )
     throw failure(
-      "Size requires 1–128 CPUs, even memoryMb from 128–524288, and 5–100 diskGb",
+      "Size requires 1–128 CPUs, even memoryMb from 256–524288 (128 minimum on older Luxor SDKs), and 5–100 diskGb",
       "unsupported",
     );
 
@@ -272,6 +273,8 @@ export function createTenkiProvider<S extends TenkiSession>(
   options: TenkiOptions,
   load: () => Promise<TenkiModule<S>>,
 ): Provider<S, TenkiCapability> {
+  let module: Promise<TenkiModule<S>> | undefined;
+  const sdk = () => (module ??= loadPeer("@tenkicloud/sandbox", "tenki", load));
   let client: Promise<TenkiClient<S>> | undefined;
 
   const boxes = new Map<string, S>();
@@ -351,7 +354,7 @@ export function createTenkiProvider<S extends TenkiSession>(
         throw failure("waitTimeoutMs must be an integer from 1 to 900000", "invalid_argument");
 
       const config = resolveConfig(options);
-      const { TenkiSandbox } = await loadPeer("@tenkicloud/sandbox", "tenki", load);
+      const { TenkiSandbox } = await sdk();
 
       return new TenkiSandbox(config);
     })());
@@ -403,6 +406,19 @@ export function createTenkiProvider<S extends TenkiSession>(
 
         if (input.signal?.aborted) throw failure("Creation aborted", "aborted");
         const allocation = size(input.size);
+
+        if (allocation.memoryMb !== undefined && allocation.memoryMb < 256) {
+          const { validateCreateResources } = await sdk();
+
+          try {
+            validateCreateResources?.({ memoryMb: allocation.memoryMb });
+          } catch (error) {
+            if (!(error instanceof Error) || error.name !== "InvalidResourceConfigError")
+              throw error;
+            throw failure("This Luxor SDK requires at least 256 MiB of memory", "unsupported");
+          }
+        }
+
         const domains = isObject(input.network) ? input.network.allow : undefined;
 
         if (

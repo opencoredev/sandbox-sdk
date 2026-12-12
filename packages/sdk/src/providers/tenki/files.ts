@@ -44,6 +44,12 @@ type NativeFile = Awaited<ReturnType<Session["fs"]["stat"]>>;
 // Go's os.ModeSymlink. Native list entries carry the mode but omit isSymlink.
 const symlinkMode = 1 << 27;
 
+function writeTimeoutMs(data: Uint8Array): number {
+  const units = data.byteLength / (8 * 1024 * 1024);
+
+  return Math.ceil(30_000 * Math.max(1, Math.min(8, units)));
+}
+
 function nativeInfo(path: string, value: NativeFile): FileInfo {
   const seconds = value.modifiedUnixNs / 1_000_000_000n;
   const nanos = value.modifiedUnixNs - seconds * 1_000_000_000n;
@@ -67,7 +73,12 @@ export function files(
   // `extra` is the mode in octal for write and "true"/"false" for remove.
   const call = (id: string, op: string, path: string, data?: Uint8Array, extra = "") =>
     safe(id, async () => {
-      const result = await raw(await get(id), ["python3", "-c", script, op, path, extra], data);
+      const result = await raw(
+        await get(id),
+        ["python3", "-c", script, op, path, extra],
+        data,
+        data && writeTimeoutMs(data),
+      );
 
       if (result.trim() === "SDK_FILE_NOT_FOUND")
         throw failure("File does not exist", "file_not_found");
@@ -102,11 +113,12 @@ export function files(
     operation: "read" | "write",
     action: () => Promise<T>,
     fallback: () => Promise<T>,
+    timeoutMs = 30_000,
   ): Promise<T> {
     const pending = Promise.resolve().then(action);
 
     try {
-      return await deadline(() => pending, 30_000);
+      return await deadline(() => pending, timeoutMs);
     } catch (error) {
       // Native APIs reject symlinks escaping /home/tenki. Preserve arbitrary
       // guest paths with the privileged transport in that case.
@@ -189,7 +201,7 @@ export function files(
           });
         };
 
-        if (resolved) await transfer("write", native, fallback);
+        if (resolved) await transfer("write", native, fallback, writeTimeoutMs(data));
         else await fallback();
       }),
     mkdir: async (id, path) => {

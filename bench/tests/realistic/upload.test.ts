@@ -1,15 +1,17 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { existsSync, readFileSync } from "node:fs";
 import { readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { runAttempt, type AttemptPlan } from "../../src/realistic/attempt.js";
 import { evaluateCheck } from "../../src/realistic/checks.js";
+import { loadSlotProvider } from "../../src/realistic/cli.js";
 import { harnessManifestFromFrozen } from "../../src/realistic/frozen.js";
 import { systemClock } from "../../src/realistic/gaps.js";
 import { fileArtifacts } from "../../src/realistic/prepare.js";
 import { attemptRecordSchema } from "../../src/realistic/record.js";
 import { parseResourceRead, resourcesBetween } from "../../src/realistic/resources.js";
+import { providerSetup } from "../../src/realistic/setup.js";
 import { buildFixture, type Fixture } from "./fixture.js";
 import { hostProvider, type HostProvider } from "./host-provider.js";
 
@@ -43,6 +45,40 @@ const plan = (overrides: Partial<AttemptPlan> = {}): AttemptPlan => ({
 });
 
 describe("artifacts uploaded through the SDK", () => {
+  it("writes a 65 MiB artifact in two serial Luxor chunks before checking its hash", async () => {
+    const mib = 1024 * 1024;
+    const writes = vi.spyOn(host.files, "write");
+    vi.stubEnv("TENKI_API_KEY", "offline");
+
+    try {
+      const loaded = await loadSlotProvider(providerSetup("tenki"), "same-machine", 0);
+
+      if (loaded.kind !== "ready") throw new Error(loaded.note);
+      const { uploadOverrides } = loaded.entry;
+
+      expect(uploadOverrides?.concurrency).toBe(1);
+
+      const { record } = await runAttempt(plan({ uploadOverrides }), {
+        clock: systemClock,
+        signal: new AbortController().signal,
+        blobs: fixture.blobs,
+        prepare: {
+          cacheBaseUrl: "http://127.0.0.1:9/unreachable",
+          upload: { source: { read: async () => new Uint8Array(65 * mib) } },
+        },
+        attribution: "per-sandbox",
+      });
+
+      const parts = writes.mock.calls.filter(([, path]) => path.includes(".part-"));
+
+      expect(parts.map(([, , data]) => data.byteLength)).toEqual([64 * mib, mib]);
+      expect(record.downloads[0]).toMatchObject({ hashOk: false });
+    } finally {
+      writes.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("uploads in chunks, joins and hash-checks inside the sandbox, and completes", async () => {
     // The fixture's cache directory holds each artifact under its sha256: a local store.
     const names = await readdir(fixture.cacheDir);

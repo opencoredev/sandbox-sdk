@@ -39,6 +39,8 @@ export interface UploadSettings {
   concurrency?: number;
 }
 
+export type UploadOverrides = Pick<UploadSettings, "chunkBytes" | "concurrency">;
+
 export interface PrepareSettings {
   /** The one URL we host. Every object is fetched from `<cacheBaseUrl>/<sha256>`. */
   cacheBaseUrl: string;
@@ -159,7 +161,7 @@ export async function uploadArtifact(input: {
   box: UploadBox;
   data: Uint8Array;
   dest: string;
-  settings: Pick<UploadSettings, "chunkBytes" | "concurrency">;
+  settings: UploadOverrides;
   signal: AbortSignal;
 }): Promise<{ exitCode: number | null; output: string }> {
   const size = input.settings.chunkBytes ?? 8 * 1024 * 1024;

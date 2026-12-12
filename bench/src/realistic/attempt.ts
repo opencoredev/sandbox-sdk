@@ -22,7 +22,7 @@ import {
   type StatePreservation,
 } from "./idle.js";
 import type { HarnessManifest, Profile } from "./manifest.js";
-import { prepare, type PrepareSettings } from "./prepare.js";
+import { prepare, type PrepareSettings, type UploadOverrides } from "./prepare.js";
 import { readResources, resourcesBetween, type ResourceRead } from "./resources.js";
 import {
   attemptSchemaVersion,
@@ -70,8 +70,7 @@ export interface AttemptPlan {
   runLabelOnly?: boolean;
   /** Extra create labels, such as the label that routes a Modal create to the attempt's App. */
   labels?: Readonly<Record<string, string>>;
-  /** Chunks in flight during an upload, for providers that refuse concurrent writes (Luxor). */
-  uploadConcurrency?: number;
+  uploadOverrides?: UploadOverrides;
 }
 
 export interface AttemptEnvironment {
@@ -225,10 +224,10 @@ export async function runAttempt(plan: AttemptPlan, environment: AttemptEnvironm
           workdir,
           blobs: environment.blobs,
           settings:
-            plan.uploadConcurrency !== undefined && environment.prepare.upload
+            plan.uploadOverrides && environment.prepare.upload
               ? {
                   ...environment.prepare,
-                  upload: { ...environment.prepare.upload, concurrency: plan.uploadConcurrency },
+                  upload: { ...environment.prepare.upload, ...plan.uploadOverrides },
                 }
               : environment.prepare,
         });

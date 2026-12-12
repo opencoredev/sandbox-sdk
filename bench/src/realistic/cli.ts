@@ -380,7 +380,8 @@ export async function loadSlotProvider(
   }
 
   // Measured 2026-11-05: Luxor answers a write started while three others run with gRPC 13.
-  if (setup.adapter === "tenki") entry.uploadConcurrency = 1;
+  if (setup.adapter === "tenki")
+    entry.uploadOverrides = { concurrency: 1, chunkBytes: 64 * 1024 * 1024 };
 
   return { kind: "ready", entry };
 }

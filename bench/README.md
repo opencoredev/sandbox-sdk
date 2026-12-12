@@ -365,6 +365,10 @@ Collection watchdogs should call the pure policy in `src/collection-watchdog.py`
 | `slots.ts`    | Batch slot order from the published seed, shared by every provider; windows padded to settlement edges; account listing at each provider's own edges (the open one is the health check; an SDK-scoped listing voids the window as unverified); unavailable and 3-in-a-row pause; slot timeout; reserved-gap cleanup.                                                                                    |
 | `record.ts`   | The per-attempt record (`rw-attempt/1`), one JSON line per attempt. It is the join point with the cost, eligibility and statistics code: IDs, slot, phases, step results, downloads, idle, and cost-evidence pointers (sandbox IDs, billing window, listings). The harness never computes cost.                                                                                                         |
 
+### Artifact uploads
+
+For realistic workloads, the harness normally uploads artifacts through `files.write` in 8 MiB chunks, up to four at a time. Luxor (`tenki`) rejects concurrent writes, so the harness sends one chunk at a time, up to 64 MiB, to use its native transfer path for writes over 32 MiB. The sandbox joins the chunks and checks the same pinned SHA-256 before extraction. This changes only the transfer, not the artifacts or scoring. The services suite keeps 8 MiB chunks, and the fixed 10 MiB file benchmark is unchanged.
+
 ### Baseten image
 
 Baseten's default image (`baseten/base-image`) is Alpine, with musl and BusyBox, and the frozen toolchain needs glibc and GNU coreutils. Baseten runs only images in its library or pushed to the account, and a pushed image needs Baseten's sandbox agent as its entrypoint, so a plain registry import starts sandboxes that never answer. The realistic runs use `sandbox-bench-node22`, built once per account:

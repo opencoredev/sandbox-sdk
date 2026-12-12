@@ -227,8 +227,8 @@ describe("a connection fingerprint names the whole connection without holding an
     }
   });
 
-  it("tenki on the locked 1.7.0 reads LUXOR_API_ENDPOINT, LUXOR_API_URL, TENKI_API_ENDPOINT, then TENKI_API_URL", async () => {
-    expect(connectionProbes.tenkiSdkVersion()).toBe("1.7.0");
+  it("tenki on the locked 1.12.0 reads LUXOR_API_ENDPOINT, LUXOR_API_URL, TENKI_API_ENDPOINT, then TENKI_API_URL", async () => {
+    expect(connectionProbes.tenkiSdkVersion()).toBe("1.12.0");
     vi.stubEnv("TENKI_API_KEY", "live-key");
     vi.stubEnv("LUXOR_API_ENDPOINT", "https://luxor-endpoint.invalid");
     vi.stubEnv("LUXOR_API_URL", "https://luxor-url.invalid");
