@@ -1,13 +1,13 @@
 ---
 title: Modal
 seo:
-  title: Modal Sandboxes SDK in TypeScript
-description: Use Modal Sandboxes from TypeScript through the official modal SDK and one portable API. Exact keys, CPU and memory sizing, regions, snapshots, image templates, network policies and previews.
+  title: "Modal Sandboxes in TypeScript: npm modal, CPU and memory"
+description: "Run Modal Sandboxes in TypeScript with npm modal@^0.11.1 and @opencoredev/sandbox-sdk. Exact CPU and memory limits, regions, snapshots, templates, and previews."
 ---
 
-`modal()` runs each sandbox as a [Modal Sandbox](https://modal.com/docs/guide/sandbox) through Modal's official JavaScript SDK, the `modal` npm package.
+`modal()` runs each sandbox as a [Modal Sandbox](https://modal.com/docs/guide/sandbox) from TypeScript through Modal's official `modal` npm package (`^0.11.1`) behind `@opencoredev/sandbox-sdk`.
 
-With `@opencoredev/sandbox-sdk` you call `createSandbox(modal())` and then `box.run`, `box.files` and `box.preview`, and the same code runs on E2B or Vercel when you swap the factory. Modal has no pause and no terminal through this API; the [capability matrix](/reference/capabilities) lists what differs per provider, and [`box.native`](/reference/native) is the `modal` `Sandbox` object when you need the rest.
+Call `createSandbox(modal())` and use `box.run`, `box.files`, `box.snapshot`, and `box.preview`. The same code runs on E2B, Daytona, or Vercel Sandbox when you swap the provider factory. New to the SDK? Follow the [three-step quickstart](/getting-started/quickstart) to run locally before adding Modal credentials. Modal has no pause and no terminal through this API; the [capability matrix](/reference/capabilities) lists every provider difference, and [`box.native`](/reference/native) exposes the underlying `modal` `Sandbox` object when you need provider-only methods.
 
 ## Install
 
@@ -55,7 +55,7 @@ const result = await box.run("node --version");
 console.log(result.stdout);
 ```
 
-`await using` terminates the sandbox when the block ends. Pass `timeoutMs`: without it, Modal stops a sandbox after 5 minutes.
+`await using` terminates the sandbox when the block ends (Node parses `await using` natively from Node 24; on Node 22, run the file with `npx tsx` or Bun, or call `await box.destroy()` in a `finally` block). Pass `timeoutMs`: without it, Modal stops a sandbox after 5 minutes.
 
 ## What it supports
 
@@ -226,6 +226,24 @@ To see what you were charged, use Modal's [billing reports](https://modal.com/do
 - `destroy()` asks Modal to terminate the sandbox, tags it `sandbox-sdk-destroying` alongside, and returns once Modal reports it stopped, which sometimes takes about 30 seconds. A failed tag write never stops the terminate request. If Modal refuses the request (for example `PERMISSION_DENIED`), `destroy()` rejects and the sandbox stays an ordinary running sandbox. If the request fails in transport, Modal may have accepted it, so the sandbox stays tracked as terminating and `destroy()` polls for the stop: it resolves once Modal confirms it, and otherwise rejects with the original, retryable error. `destroyWaitMs` is one deadline for the terminate request and the confirmed stop, and nothing waits for the tag, so a stalled tag write or request can't hold `destroy()` past it. If Modal hasn't confirmed the stop by then, `destroy()` rejects with a retryable `timeout`; until the stop, `list()` and `connect()` still return the sandbox with state `"stopped"` so cleanup can find it and call `destroy()` again, while `find()` no longer hands it out for its key. The provider that asked for termination tracks it locally even if every tag write failed; another process relies on the tag, so in that case its `find()` can return the sandbox until Modal stops it. `onDestroy` receives the terminate request's latency (`null` when its response was lost, or when Modal answered that the sandbox no longer exists) and the confirmed stop's.
 - A stdin write or close that Modal refuses because the command already exited (gRPC `FAILED_PRECONDITION`, "Exec has already completed") is ignored. Another `FAILED_PRECONDITION` is not. Any other stdin failure, such as a dropped connection, a stream reset or an error the adapter does not recognize, rejects the call and kills the command, which would otherwise run on half its input.
 - Commands run in a new session under GNU `timeout`, so a timeout or abort kills the whole process tree, even if this client disconnects. The default image has the needed `setsid` and `timeout`; a custom image needs them too.
+
+## FAQ
+
+### How do I install the Modal Labs TypeScript SDK from npm?
+
+Install `@opencoredev/sandbox-sdk` alongside Modal's official JavaScript package pinned to the 0.11 peer range: `npm install @opencoredev/sandbox-sdk "modal@^0.11.1"`. Modal 0.12 is outside that range, so keep the range in your install command, then set `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` (or run `modal setup` for `~/.modal.toml`).
+
+### How do I set CPU and memory requests and limits on a Modal Sandbox in TypeScript?
+
+Pass `size: { cpu, memoryMb }` (or `"small" | "medium" | "large"`) to `createSandbox()` to pin both Modal's request and limit to the same values (`cpu >= 0.125`, whole `memoryMb >= 128`, no `diskGb`). To set a lower baseline request with a higher burst ceiling (the equivalent of Modal's CPU and memory request/limit pair), pass `resources: { cpu, cpuLimit, memoryMiB, memoryLimitMiB }` to `modal()` instead. Passing both `size` and `resources` fails with `invalid_argument`.
+
+### Can I switch from Modal Sandboxes to E2B, Daytona, or Vercel Sandbox without rewriting code?
+
+Yes. Replace `createSandbox(modal())` with `createSandbox(e2b())`, `createSandbox(daytona())`, or `createSandbox(vercel())`; `box.run`, `box.files`, `box.preview`, and `sandboxTools(box)` stay the same. Check the [capability matrix](/reference/capabilities) for provider limits: Modal does not support `pause()`, `resume()`, terminals, or `diskGb`, requires declaring `ports` at creation, and stops sandboxes after 5 minutes unless you pass `timeoutMs`.
+
+### Do Modal Sandbox snapshots keep running processes, and how long are they kept?
+
+Modal snapshots save only the file system as a Modal image; running processes stop with exit code 137 when restored and must be restarted by name. Modal retains snapshots for 30 days by default, or pass `expiresInMs: 0` to keep one until you call `deleteSnapshot(provider, id)`; built image templates can be removed with `deleteTemplate(provider, template.id)`.
 
 ## Next steps
 

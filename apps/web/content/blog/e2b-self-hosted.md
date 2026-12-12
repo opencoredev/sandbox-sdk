@@ -2,7 +2,7 @@
 title: E2B Embed: self-host E2B or use plain Docker
 description: E2B Embed is E2B's open-source runtime for one Linux machine with KVM. Self-host it with Docker Compose, point TypeScript at it, or use plain Docker.
 published: 2026-11-02
-updated: 2026-11-27
+updated: 2026-12-12
 ---
 
 [E2B Embed](https://github.com/e2b-dev/runtime/blob/main/embed/README.md) is E2B's open-source runtime packaged to run on one Linux machine with KVM, Firecracker microVMs included, so yes, you can self-host E2B. The code is in the e2b-dev/runtime repository on GitHub under Apache-2.0. You start it with Docker Compose, Terraform on GCP, AWS or Azure, or a Kubernetes manifest. Your code then talks to it through the same SDK and API as E2B Cloud.
@@ -59,7 +59,7 @@ That sets `E2B_API_KEY`, `E2B_API_URL` (port 3000), `E2B_SANDBOX_URL` (port 3002
 
 With E2B's SDK, the code is the same as on E2B Cloud: create a sandbox and the environment variables decide where it runs.
 
-Sandbox SDK's `e2b()` provider reads the same three variables. `E2B_API_KEY` authenticates, `E2B_API_URL` replaces the control-plane address, and `E2B_SANDBOX_URL` replaces the address of the daemon inside each sandbox that runs your commands and file operations. It talks to both over HTTP, so you don't install the `e2b` package.
+Sandbox SDK's `e2b()` provider reads the same three variables, or takes per-provider `apiUrl`, `sandboxUrl`, and `previewUrl` options directly (since `@opencoredev/sandbox-sdk` 1.6.0) so one process can target a self-hosted node alongside E2B Cloud. `E2B_API_KEY` authenticates, `E2B_API_URL` replaces the control-plane address, and `E2B_SANDBOX_URL` replaces the address of the daemon inside each sandbox that runs your commands and file operations. It talks to both over HTTP, so you don't install the `e2b` package.
 
 ```ts
 import { createSandbox } from "@opencoredev/sandbox-sdk";
@@ -76,7 +76,7 @@ console.log(result.stdout);
 Two things to know before you rely on this:
 
 - This release of Sandbox SDK hasn't been tested against an Embed node yet. Run a smoke test of your own before you depend on it.
-- `box.preview(port)` builds `https://<port>-<sandbox id>.<domain>` URLs, the form E2B Cloud serves. Embed answers over plain HTTP at the machine's address, so preview URLs from the SDK won't reach it. Embed's [reference](https://github.com/e2b-dev/runtime/blob/main/embed/docs/REFERENCE.md) explains how to reach a port inside a sandbox there.
+- By default, `box.preview(port)` builds `https://<port>-<sandbox id>.<domain>` URLs for E2B Cloud. For a self-hosted Embed or client-proxy node without wildcard DNS, pass `previewUrl: "routing-headers"` to `e2b()` (added in `@opencoredev/sandbox-sdk` 1.6.0, requiring `sandboxUrl` or `E2B_SANDBOX_URL`) so `box.preview(port)` returns `{ url: sandboxUrl, headers: { "e2b-sandbox-id", "e2b-sandbox-port" } }`, or pass a custom `(sandboxId, port) => Preview` callback. Because callers must send `preview.headers`, a plain browser iframe needs a proxy if your setup uses routing headers. Embed's [reference](https://github.com/e2b-dev/runtime/blob/main/embed/docs/REFERENCE.md) covers its port routing.
 
 Everything else in your code stays the same: `box.run`, `box.files`, `box.git`, processes, and the agent tools from `sandboxTools(box)`. [The E2B provider page](/docs/providers/e2b) lists every option, including `template`, `autoPause` and `volumes`.
 
@@ -97,15 +97,15 @@ console.log(result.stdout);
 
 It needs a running Docker Engine (Docker Desktop, OrbStack or Colima are fine) and nothing else. The trade-offs:
 
-|                  | E2B Embed                         | Docker with `local()`                                     |
-| ---------------- | --------------------------------- | --------------------------------------------------------- |
-| Isolation        | A Firecracker microVM per sandbox | A container that shares the host's kernel                 |
-| Host             | Linux with KVM, about 12 GiB RAM  | A local Docker Engine on a Unix socket                    |
-| Pause and resume | Yes, memory included              | Yes, with `docker pause`                                  |
-| Templates        | Built through E2B's API           | Any image with `node`, `git`, `tar` and a few shell tools |
-| Network limits   | Off, or an allow list of hosts    | Off only (`network: "none"`)                              |
-| Preview URLs     | Through Embed's own port routing  | `http://127.0.0.1` on the Docker host                     |
-| What you run     | The E2B stack and its dashboard   | Docker                                                    |
+|                  | E2B Embed                                                                                          | Docker with `local()`                                     |
+| ---------------- | -------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
+| Isolation        | A Firecracker microVM per sandbox                                                                  | A container that shares the host's kernel                 |
+| Host             | Linux with KVM, about 12 GiB RAM                                                                   | A local Docker Engine on a Unix socket                    |
+| Pause and resume | Yes, memory included                                                                               | Yes, with `docker pause`                                  |
+| Templates        | Built through E2B's API                                                                            | Any image with `node`, `git`, `tar` and a few shell tools |
+| Network limits   | Off, or an allow list of hosts                                                                     | Off only (`network: "none"`)                              |
+| Preview URLs     | `previewUrl: "routing-headers"` (`e2b-sandbox-id` / `e2b-sandbox-port` headers) or custom callback | `http://127.0.0.1` on the Docker host                     |
+| What you run     | The E2B stack and its dashboard                                                                    | Docker                                                    |
 
 The isolation row is the one that matters most. A container is a fine boundary for your own agent working on your own repositories, in development and in CI. For code from strangers on a machine that holds secrets, you want a microVM, which is what Embed or a cloud provider gives you. `local({ runtime: "runsc" })` narrows the gap with gVisor if your Docker daemon has it registered. The [security reference](/docs/reference/security) covers the trust boundaries in more detail, and [Docker sandbox for AI agents in TypeScript](/blog/docker-sandbox-for-ai-agents) walks through locking a container down.
 
@@ -157,7 +157,7 @@ console.log((await box.run("python3 main.py")).stdout); // ok
 
 **Can I self-host E2B across several machines?** Not with Embed, which is one machine by design. For more, E2B points to [Bring Your Own Cloud](https://e2b.dev/enterprise), where E2B operates the platform in your cloud account, and to a private cloud option still in development.
 
-**Do I need to change my E2B code to use a self-hosted node?** No, if you set `E2B_API_URL` and `E2B_SANDBOX_URL` with the install's own `E2B_API_KEY`. That holds for E2B's SDKs and for Sandbox SDK's `e2b()`. Preview URLs are the exception covered above.
+**Do I need to change my E2B code to use a self-hosted node?** No, if you set `E2B_API_URL` and `E2B_SANDBOX_URL` with the install's own `E2B_API_KEY` (or pass `apiUrl` and `sandboxUrl` to `e2b()`). That holds for E2B's SDKs and for Sandbox SDK's `e2b()`. For preview URLs without wildcard DNS, pass `previewUrl: "routing-headers"` or a custom callback to `e2b()`, as covered above.
 
 **Does a self-hosted sandbox clean up after itself?** With Sandbox SDK, `await using` destroys the sandbox when the block ends, including when your code throws. [Lifecycle and cleanup](/docs/concepts/lifecycle-and-cleanup) explains `close`, `destroy`, timeouts and the reaper for sandboxes your app forgot.
 
