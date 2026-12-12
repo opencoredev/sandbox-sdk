@@ -78,3 +78,5 @@ A network policy is only useful if it holds. When a provider has no way to enfor
 Providers differ here. Some enforce both `"none"` and allow lists, some only one of them, and some accept only `"all"`. The No network and Allow list rows of the [capability matrix](/reference/capabilities#matrix) say which, and its Network note lists the host formats each allow list takes. Check ahead of time with `box.capabilities`, which includes `"network-policy"` and `"size"` when the provider supports them in some form.
 
 Previews are inbound, so an allow list doesn't block them. The exception is Local with `network: "none"`, where the container has no network at all and previews fail.
+
+To build a `createSandbox` options block interactively and compare which providers enforce each limit or throw `unsupported`, use the [untrusted code sandbox options builder](https://sandbox-sdk.app/blog/sandbox-options-builder).
