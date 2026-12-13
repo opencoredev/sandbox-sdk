@@ -64,6 +64,7 @@ export interface Connections {
   modal: ModalConfig;
   railway: RailwayConfig;
   styne: StyneConfig;
+  tesser: TesserConfig;
   superserve: SuperserveConfig;
   tenki: TenkiConfig;
   upstash: UpstashConfig;
@@ -115,6 +116,16 @@ export interface MicrosandboxConfig {
  */
 export interface StyneConfig {
   readonly apiKey: string;
+  readonly baseUrl: string;
+}
+
+/**
+ * What `tesser()` sends its requests with (`createTesserProvider`): the org API token and org id,
+ * trimmed, and the API host without trailing slashes. The API is `${baseUrl}/v1/${orgId}`.
+ */
+export interface TesserConfig {
+  readonly token: string;
+  readonly orgId: string;
   readonly baseUrl: string;
 }
 
@@ -175,6 +186,7 @@ const connectionOptions = z.object({
   gatewayUrl: z.string().optional(),
   jwtToken: z.string().optional(),
   organizationId: z.string().optional(),
+  orgId: z.string().optional(),
   project: z.string().optional(),
   projectId: z.string().optional(),
   region: z.string().optional(),
@@ -246,6 +258,18 @@ function styneConfig(options: ConnectionOptions): StyneConfig {
     apiKey,
     baseUrl: endpoint(options.baseUrl ?? process.env.STYNE_API_URL ?? "https://api.styne.ai"),
   };
+}
+
+/** As the tesser adapter resolves it: options, then TESSER_TOKEN and TESSER_ORG. */
+function tesserConfig(options: ConnectionOptions): TesserConfig {
+  const token = (options.token ?? process.env.TESSER_TOKEN)?.trim();
+  const orgId = (options.orgId ?? process.env.TESSER_ORG)?.trim();
+
+  if (!token) throw Object.assign(new Error("tesser API token is missing"), { code: "auth" });
+
+  if (!orgId) throw Object.assign(new Error("tesser org id is missing"), { code: "auth" });
+
+  return { token, orgId, baseUrl: endpoint(options.baseUrl ?? "https://api.tesser.sh") };
 }
 
 /** Buddy's API host for each region, as the adapter maps BUDDY_REGION (default US). */
@@ -370,6 +394,8 @@ function resolve(name: string, options: ConnectionOptions): Connection {
       };
     case "styne":
       return { name, config: styneConfig(options) };
+    case "tesser":
+      return { name, config: tesserConfig(options) };
     case "superserve":
       return { name, config: superserveConfig(options) };
     case "tenki":
@@ -422,6 +448,8 @@ function byName(connection: Connection): Partial<Connections> {
       return { railway: connection.config };
     case "styne":
       return { styne: connection.config };
+    case "tesser":
+      return { tesser: connection.config };
     case "superserve":
       return { superserve: connection.config };
     case "tenki":

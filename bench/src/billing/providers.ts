@@ -238,6 +238,15 @@ const sources = new Map<string, BillingSource>(
         "GET /v1/run/usage reports the account's running seconds and cost per day and product, not per sandbox, so no sandbox gets a cost from it. Estimates use the published per-size rates. No fabricated cost.",
       ],
     },
+    tesser: {
+      source: "No per-box billing endpoint in the public API",
+      granularity: "not available per sandbox",
+      delay: "unknown",
+      key: "TESSER_TOKEN",
+      notes: [
+        "tesser meters each box by the second while awake, at its size's rate, but the public API has no usage read, so no box gets a cost from tesser. Estimates use the published per-size rates. No fabricated cost.",
+      ],
+    },
     beam: {
       source: "No verified public billing endpoint",
       granularity: "not available",

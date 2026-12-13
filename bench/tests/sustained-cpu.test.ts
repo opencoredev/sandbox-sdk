@@ -493,11 +493,11 @@ describe("fingerprint and plan", () => {
 });
 
 describe("parseCli", () => {
-  it("defaults to all 21 providers, Archil, Maritime, Styne, Buddy, Agent 37 and both Microsandbox tiers included, 30 x 30 s, concurrency 15", () => {
+  it("defaults to all 22 providers, Archil, Maritime, Styne, Buddy, Agent 37, tesser and both Microsandbox tiers included, 30 x 30 s, concurrency 15", () => {
     const cli = parseCli([]);
 
     expect(cli.providers).toEqual(providerSetups.map((s) => s.name));
-    expect(cli.providers).toHaveLength(21);
+    expect(cli.providers).toHaveLength(22);
     expect(cli.providers).toEqual(
       expect.arrayContaining([
         "archil",
@@ -505,6 +505,7 @@ describe("parseCli", () => {
         "styne",
         "buddy",
         "agent37",
+        "tesser",
         "microsandbox",
         "microsandbox-shared",
       ]),

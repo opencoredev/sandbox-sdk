@@ -492,6 +492,26 @@ export const providerSetups: readonly ProviderSetup[] = [
       default: { vcpu: 4, provisioned: size(4, 8, 51), tooSmall: {} },
     },
   },
+  {
+    // tesser (docs/openapi.yaml, 2026-12-04): small 1/4, standard 2/8 (the default), large 4/16 and
+    // xlarge 8/32, each with a 40 GB disk, on Ubuntu with git, Python 3 and Docker. There is no 4/8,
+    // so same-machine asks for large, 4/16, like boxd. No hard lifetime: an idle box falls asleep
+    // after the org's sleep-after and bills nothing while asleep.
+    name: "tesser",
+    adapter: "tesser",
+    product: null,
+    lifetime: false,
+    pricingKey: "tesser",
+    tracks: {
+      "same-machine": {
+        size: { cpu: 4, memoryMb: 16_384 },
+        vcpu: 4,
+        provisioned: size(4, 16, 40),
+        tooSmall: {},
+      },
+      default: { vcpu: 2, provisioned: size(2, 8, 40), tooSmall: {} },
+    },
+  },
 ];
 
 /** The size an attempt of `profile` provisions: its track's, plus a profile volume's disk. */

@@ -342,6 +342,8 @@ describe("no provider the bench builds skips the fingerprint check", () => {
       "STYNE_API_KEY",
       "SUPERSERVE_API_KEY",
       "TENKI_API_KEY",
+      "TESSER_TOKEN",
+      "TESSER_ORG",
       "UPSTASH_BOX_API_KEY",
       "VERCEL_TOKEN",
       "VERCEL_TEAM_ID",

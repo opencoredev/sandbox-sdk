@@ -14,6 +14,7 @@ export const PROVIDERS = {
   styne: { name: "Styne", logo: "/integrations/styne.svg" },
   buddy: { name: "Buddy", logo: "/integrations/buddy.svg" },
   agent37: { name: "Agent 37", logo: "/integrations/agent37.svg" },
+  tesser: { name: "tesser", logo: "/integrations/tesser.svg" },
   daytona: { name: "Daytona", logo: "/integrations/daytona.svg" },
   upstash: { name: "Upstash Box", logo: "/integrations/upstash.svg" },
   railway: { name: "Railway", logo: "/integrations/railway.svg" },

@@ -67,6 +67,12 @@ const presets: SizePresets = {
     medium: { cpu: 4, memoryGiB: 8 },
     large: { cpu: 8, memoryGiB: 16 },
   },
+  // The tesser adapter's presets: tesser's small, standard and large sizes (8/32 is exact-size only).
+  tesser: {
+    small: { cpu: 1, memoryGiB: 4 },
+    medium: { cpu: 2, memoryGiB: 8 },
+    large: { cpu: 4, memoryGiB: 16 },
+  },
   // The Styne adapter's presets: Styne's small, default and large sizes.
   styne: {
     small: { cpu: 2, memoryGiB: 4 },
@@ -129,7 +135,7 @@ export function requestedSize(provider: string, size: Size): Compute {
 }
 
 /**
- * What a request-billed provider (Modal, Buddy) bills for one sandbox: the requested size, exactly, or
+ * What a request-billed provider (Modal, Buddy, tesser) bills for one sandbox: the requested size, exactly, or
  * without a size its default request, whose bound the price table gives: a lower bound for Modal, whose
  * usage above it is billed too, exact for Buddy's fixed default tier. Null for every other provider.
  * The guest's own view is never used.

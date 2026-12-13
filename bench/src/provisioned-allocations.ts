@@ -80,6 +80,8 @@ const defaults: DefaultAllocations = {
   instabox: { cpu: 4, memoryGiB: 8, diskGiB: 20 },
   // The base template: 4 vCPU / 8 GiB with a 51 GiB root disk (df on /workspace, 2026-11-23).
   styne: { cpu: 4, memoryGiB: 8, diskGiB: 51 },
+  // tesser's default size, standard: 2 vCPU / 8 GB, with every size's 40 GB disk (df on /).
+  tesser: { cpu: 2, memoryGiB: 8, diskGiB: 40 },
   // Beam's TypeScript SDK default, 1 CPU and 128 MiB; sandbox disk is not billed.
   beam: { cpu: 1, memoryGiB: 0.125, diskGiB: 0 },
   // Archil's default, 1 vCPU and 2048 MiB. The root disk (about 1 TB, not configurable) bills
