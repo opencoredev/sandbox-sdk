@@ -2,12 +2,14 @@
 title: Docker sandbox for AI agents in TypeScript
 description: Run your agent's shell commands and file edits in a Docker container from TypeScript, lock the container down, then move the same code to a cloud sandbox by changing one import.
 published: 2026-11-01
-updated: 2026-12-01
+updated: 2026-12-12
 ---
 
-If you are building an agent that runs shell commands, those commands need somewhere to run that isn't your laptop or your server. A Docker container is the closest isolated machine you already have. This guide shows how to start one from TypeScript, hand it to an agent as tools, tighten what the container can do, and later move the same code to a cloud sandbox.
+**With `@opencoredev/sandbox-sdk`, one TypeScript codebase runs agent shell commands in a local Docker container via `createSandbox(local())` and in a cloud sandbox via `createSandbox(e2b())` (Firecracker microVM) or `daytona()` without changing your agent loop.** `box.run`, `box.files`, and `sandboxTools(box)` stay identical across local Docker and 21 cloud providers.
 
-The same agent code can use Docker on your laptop and a cloud sandbox in production. With `@opencoredev/sandbox-sdk`, the agent loop stays in your app and only its sandbox changes: `createSandbox(local())` starts a Docker container, `createSandbox(e2b())` starts an E2B microVM instead, and `box.run`, `box.files` and `sandboxTools(box)` stay as they are. The guide to [picking a cloud provider](/docs/getting-started/choose-a-provider) helps you choose among E2B, Vercel Sandbox, Daytona and the rest.
+- **Local to cloud with one import swap:** develop on your laptop over the Docker Unix socket, then point production at E2B, Daytona, Modal, or Vercel Sandbox ([choosing a cloud provider](/docs/getting-started/choose-a-provider)).
+- **Explicit container hardening:** set `network: "none"`, `size`, `pidsLimit`, `capDrop: ["ALL"]`, and `securityOpt: ["no-new-privileges"]` through the [local Docker provider reference](/docs/providers/local).
+- **Runtime requirement:** ESM only on Node 22+ or Bun 1.3+ ([full installation guide](/docs/getting-started/installation)); `await using` runs natively on Node 24+ and Bun 1.3+, and on Node 22 via `npx tsx` or a `try`/`finally` block.
 
 The short version:
 
@@ -20,18 +22,24 @@ const result = await box.run("uname -a && whoami && pwd");
 console.log(result.stdout);
 ```
 
-`local()` creates a container through the Docker Engine API, `box.run` executes a command inside it, and `await using` removes the container when the block ends.
+`local()` creates a container through the Docker Engine API, `box.run` executes a command inside it, and `await using` removes the container when the block ends. On Node 22 without `npx tsx`, create the container with `const box = await createSandbox(local())` and call `await box.destroy()` in a `finally` block.
 
 ## Docker Sandboxes or a container from your own code?
 
-Search for "docker sandbox" and most results are about [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/), Docker's product for running coding agents such as Claude Code in isolated environments, managed with the `sbx` CLI. If you want to run an existing coding agent on your machine without letting it touch the rest of your files, that is the tool to read about.
+Use [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/) (`sbx`) when you want to launch an existing coding agent such as Claude Code inside a Docker-managed environment; use `@opencoredev/sandbox-sdk` when your own TypeScript app or agent loop creates and controls sandboxes programmatically.
 
-This guide covers a different job: you are writing the agent, or an app that runs code for users, and your TypeScript code needs to create a sandbox, run commands in it, read the results and throw it away. For that you call the Docker Engine from your own code. Sandbox SDK's `local()` provider does this over the Docker socket. It needs no Docker CLI and installs nothing in the container.
+| Approach                       | Best for                                                                                        | Isolation boundary                                                                  | Local-to-cloud switch                                                                      |
+| ------------------------------ | ----------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| **Sandbox SDK `local()`**      | Your TypeScript agent or app driving containers via Docker's Unix socket (no Docker CLI needed) | Container sharing the host kernel (or gVisor via `local({ runtime: "runsc" })`)     | Swap `local()` for `e2b()`, `daytona()`, `modal()`, `vercel()`, or 17 other cloud adapters |
+| **Docker Sandboxes (`sbx`)**   | Running an existing coding agent (such as Claude Code) in an environment Docker manages         | Docker's managed sandbox runtime                                                    | Local and Docker-hosted cloud via `sbx`                                                    |
+| **Sandbox SDK cloud adapters** | Running sandboxes off your machine in production                                                | The provider's boundary (microVM on E2B and Vercel Sandbox; see each provider page) | Same `box.run`, `box.files`, and `sandboxTools(box)` API                                   |
+
+If you only want to run an existing coding agent on your machine without letting it touch the rest of your files, Docker Sandboxes is the better fit. This guide covers the second job: your TypeScript server creates a sandbox, hands tools to a model, reads results, and tears it down.
 
 ## What you need
 
-- Node 22 or later, or Bun 1.3 or later. The SDK is server-side only.
-- A running Docker Engine. Docker Desktop, OrbStack and Colima all work. `DOCKER_HOST` is optional, but it has to be a local `unix://` socket; remote `tcp://` engines are rejected.
+- **Node 22+ or Bun 1.3+ (server-side, ESM only).** Set `"type": "module"` in `package.json` (or use `.mts`). The samples below use `await using`, which Node parses natively from **Node 24** (and Bun 1.3+). Running `node script.mjs` on Node 22 throws `SyntaxError: Unexpected identifier 'box'`; on Node 22, run scripts with `npx tsx` (which compiles `await using`) or replace `await using` with `try { ... } finally { await box.destroy(); }`.
+- **A running Docker Engine.** Docker Desktop, OrbStack and Colima all work. `DOCKER_HOST` is optional, but it has to be a local `unix://` socket; remote `tcp://` engines are rejected.
 
 ```bash
 npm install @opencoredev/sandbox-sdk
@@ -200,17 +208,23 @@ Code that takes a `Sandbox` runs the same against `memory()`, `local()` and ever
 
 `await using` destroys the container when the scope exits, including when your code throws. If you need a sandbox to outlive one request, give it a `key`: then `await using` only disconnects, and the same `key` finds the container again later. [One sandbox per user](/docs/guides/per-user-sandboxes) builds that pattern step by step. Without a `key`, create it with a plain `const` instead of `await using`, and call `box.close()` to disconnect and leave it running or `box.destroy()` to remove it. Containers the SDK creates carry the label `sandbox-sdk=1`, so a scheduled `reapSandboxes` call can remove forgotten ones. [Lifecycle and cleanup](/docs/concepts/lifecycle-and-cleanup) has the details.
 
-## Common questions
+## FAQ
 
-**Do I need the Docker CLI?** No. `local()` talks to the Docker Engine API over its Unix socket.
+### Can I run an AI coding agent in Docker locally and in the cloud with the same code?
 
-**Can I run an AI coding agent in Docker locally and in the cloud with the same code?** Yes, when the agent is your own TypeScript code. The agent loop stays in your app and only its sandbox changes: choose the provider by environment, for example `process.env.NODE_ENV === "production" ? e2b() : local()`, and its commands and file edits run in a local Docker container during development and in an E2B microVM in production. Options differ by provider, as the section on moving to the cloud explains. To run an existing agent such as Claude Code itself inside a sandbox, [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/) creates local and Docker-hosted cloud sandboxes with its `sbx` CLI.
+Yes, when the agent is your own TypeScript code. Keep the agent loop in your app and select the provider by environment, such as `process.env.NODE_ENV === "production" ? e2b() : local()`, so commands and file edits run in local Docker during development and in an E2B microVM in production. Provider options that aren't supported everywhere fail with `unsupported`; check the [capability matrix](/docs/reference/capabilities) first.
 
-**Does it work in CI?** Yes, on any runner with a Docker Engine. Use `memory()` for unit tests and `local()` for the integration tests that need a real shell.
+### What are the alternatives to Docker Sandboxes for running AI coding agents from code?
 
-**Can the agent run a dev server and open it?** Yes. Declare the port with `createSandbox(local(), { ports: [3000] })`, start the server with `box.start`, and `box.preview(3000)` returns a `http://127.0.0.1` URL on the Docker host. It is reachable only from that machine. [Dev servers and previews](/docs/guides/dev-servers-and-previews) shows the full flow.
+If you want to control sandboxes from TypeScript rather than through Docker's `sbx` CLI, `@opencoredev/sandbox-sdk` lets you target local Docker (`local()`), local execution without Docker ([agentOS](/docs/providers/agentos)), in-process unit tests (`memory()`), or cloud providers such as E2B, Daytona, Modal, and Vercel Sandbox through one API. If you want to run an existing CLI agent like Claude Code inside a managed workspace, [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/) is built directly for that workflow.
 
-**Is there a way to run commands locally without Docker?** [agentOS](/docs/providers/agentos) runs command and file tasks on your machine without Docker.
+### Do I need the Docker CLI or Node 24?
+
+You do not need the Docker CLI: `local()` talks directly to the Docker Engine API over its Unix socket. Node 24+ and Bun 1.3+ run the `await using` examples natively; on Node 22, run them with `npx tsx` or clean up in a `try`/`finally` block with `await box.destroy()`.
+
+### Does it work in CI, and can the agent expose a dev server?
+
+Yes on any CI runner with a Docker Engine. Use `memory()` for unit tests and `local()` for integration tests that need a real shell. For dev servers, declare the port with `createSandbox(local(), { ports: [3000] })`, start the server with `box.start`, and call `box.preview(3000)` to get a `http://127.0.0.1` URL on the Docker host ([Dev servers and previews](/docs/guides/dev-servers-and-previews)).
 
 ## Next steps
 
