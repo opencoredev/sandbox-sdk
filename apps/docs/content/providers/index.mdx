@@ -29,6 +29,7 @@ Not sure where to start? [Choose a provider](/getting-started/choose-a-provider)
 | <img src="/integrations/e2b.svg" alt="" /> [E2B](/providers/e2b)                            | `e2b()` from `/e2b`                   | `E2B_API_KEY`                                                  | Pause with memory, hard lifetimes                                   |
 | <img src="/integrations/vercel.svg" alt="" /> [Vercel Sandbox](/providers/vercel)           | `vercel()` from `/vercel`             | OIDC, or `VERCEL_TOKEN`, `VERCEL_TEAM_ID`, `VERCEL_PROJECT_ID` | Apps deployed on Vercel                                             |
 | <img src="/integrations/modal.svg" alt="" /> [Modal](/providers/modal)                      | `modal()` from `/modal`               | `MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET`                         | Exact keys, per-second CPU and memory sizing, image templates       |
+| [Floo](/providers/floo) | `floo()` from `/floo` | `FLOO_KEY` or `FLOO_API_KEY` | Files with no machine, exact keys, filesystem snapshots |
 | <img src="/integrations/baseten.svg" alt="" /> [Baseten](/providers/baseten)                | `baseten()` from `/baseten`           | `BASETEN_API_KEY`                                              | Exact keys, automatic standby that keeps memory                     |
 | [Beam](/providers/beam)                                                                     | `beam()` from `/beam`                 | `BEAM_TOKEN`, `BEAM_WORKSPACE_ID`                              | Whole-vCPU and MiB sizes, memory snapshots, public previews         |
 | <img src="/integrations/instabox.svg" alt="" /> [Instabox](/providers/instabox)             | `instabox()` from `/instabox`         | `INSTABOX_API_KEY`                                             | Firecracker machines, pause with memory, snapshots                  |
@@ -73,6 +74,9 @@ Exact providers guarantee that concurrent `createSandbox` calls with the same `k
   </Card>
   <Card title="Modal" href="/providers/modal" icon="/integrations/modal.svg">
     gVisor sandboxes with exact keys, exact CPU and memory sizes, snapshots, and image templates.
+  </Card>
+  <Card title="Floo" href="/providers/floo" icon="zap">
+    Firecracker micro-VMs that attach only while a command runs; files need no machine.
   </Card>
   <Card title="Baseten" href="/providers/baseten" icon="/integrations/baseten.svg">
     Sandboxes with exact keys that go on standby by themselves and keep memory, files, and

@@ -15,7 +15,7 @@ import type {
 import { SandboxError } from "../../errors.js";
 import { decodeNative, type NativeError } from "../../shared/native-error.js";
 import { isNumber } from "../../shared/narrow.js";
-import { invalid, modalError, unsupported } from "./errors.js";
+import { createModalErrors } from "./errors.js";
 import type {
   ModalClientSlice,
   NativeApp,
@@ -30,6 +30,31 @@ export type ModalCapability =
   | "templates"
   | "network-policy"
   | "size";
+
+/**
+ * What differs between Modal and a Modal-shaped client (floo-sandbox): the name
+ * errors and the provider report, the capabilities the client actually has,
+ * its size presets and ceilings, and whether it takes an idle timeout.
+ * Optional methods follow `capabilities`: one without its capability is omitted.
+ */
+export interface ModalCompatibleIdentity {
+  name: string;
+  label: string;
+  capabilities: readonly ModalCapability[];
+  secretEnv: readonly string[];
+  presets?: Record<"small" | "medium" | "large", { cpu: number; memoryMb: number }>;
+  maxCpu?: number;
+  maxMemoryMb?: number;
+  idleTimeout?: boolean;
+}
+
+const modalIdentity: ModalCompatibleIdentity = {
+  name: "modal",
+  label: "Modal",
+  capabilities: ["snapshot", "snapshot-delete", "templates", "network-policy", "size"],
+  secretEnv: ["MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET"],
+  idleTimeout: true,
+};
 
 /** Modal's own CPU and memory requests and limits. CPU is in Modal's `cpu` units (one unit runs one thread). */
 export type ModalResources = Pick<
@@ -146,22 +171,34 @@ function tagBytes(tags: Labels): number {
 function resources(
   size: CreateInput["size"],
   fallback: ModalResources | undefined,
+  identity: ModalCompatibleIdentity,
+  errors: ReturnType<typeof createModalErrors>,
 ): ModalResources {
+  const { invalid, unsupported } = errors;
+  const { label } = identity;
+
   if (size === undefined) return fallback ?? {};
 
   if (fallback !== undefined)
-    invalid("Pass size to createSandbox or resources to modal(), not both.");
+    invalid(`Pass size to createSandbox or resources to ${identity.name}(), not both.`);
 
-  if (size === "small" || size === "medium" || size === "large") return pinned(presets[size]);
+  if (size === "small" || size === "medium" || size === "large")
+    return pinned((identity.presets ?? presets)[size]);
 
   if (size.diskGb !== undefined)
-    unsupported("Modal sets no disk size for a sandbox; leave diskGb unset");
+    unsupported(`${label} sets no disk size for a sandbox; leave diskGb unset`);
 
   if (!Number.isFinite(size.cpu) || size.cpu < 0.125)
-    unsupported("Modal needs a cpu of at least 0.125");
+    unsupported(`${label} needs a cpu of at least 0.125`);
+
+  if (identity.maxCpu !== undefined && size.cpu > identity.maxCpu)
+    unsupported(`${label} sandboxes have at most ${identity.maxCpu} cpu`);
 
   if (!Number.isSafeInteger(size.memoryMb) || size.memoryMb < 128)
-    unsupported("Modal needs memoryMb as a whole number of at least 128");
+    unsupported(`${label} needs memoryMb as a whole number of at least 128`);
+
+  if (identity.maxMemoryMb !== undefined && size.memoryMb > identity.maxMemoryMb)
+    unsupported(`${label} sandboxes have at most ${identity.maxMemoryMb} MiB of memory`);
 
   return pinned(size);
 }
@@ -206,10 +243,15 @@ function regions(option: ModalOptions["region"]): string[] | undefined {
   return list.length ? list : undefined;
 }
 
-function lifetime(ms: number | undefined): number | undefined {
+function lifetime(
+  ms: number | undefined,
+  identity: ModalCompatibleIdentity,
+  errors: ReturnType<typeof createModalErrors>,
+): number | undefined {
   if (ms === undefined) return undefined;
 
-  if (ms > maxLifetimeMs) unsupported("Modal caps a sandbox's lifetime at 24 hours");
+  if (ms > maxLifetimeMs)
+    errors.unsupported(`${identity.label} caps a sandbox's lifetime at 24 hours`);
 
   return seconds(ms);
 }
@@ -254,8 +296,13 @@ const refusals: ReadonlySet<number> = new Set([3, 7, 8, 12, 16]);
  * A failure after Modal allocated `sandboxId`, carrying that ID so callers know a sandbox existed
  * (and was billed), whatever the error code: a refusal code here does not mean nothing was allocated.
  */
-function allocatedFailure(cause: unknown, sandboxId: string): SandboxError {
-  const mapped = modalError(cause, sandboxId);
+function allocatedFailure(
+  cause: unknown,
+  sandboxId: string,
+  identity: ModalCompatibleIdentity,
+  errors: ReturnType<typeof createModalErrors>,
+): SandboxError {
+  const mapped = errors.modalError(cause, sandboxId);
 
   if (mapped.sandboxId === sandboxId) return mapped;
 
@@ -263,7 +310,7 @@ function allocatedFailure(cause: unknown, sandboxId: string): SandboxError {
     code: mapped.code,
     retryable: mapped.retryable,
     hint: mapped.hint,
-    provider: "modal",
+    provider: identity.name,
     sandboxId,
     cause,
   });
@@ -351,7 +398,10 @@ export type ModalAdapter<N extends NativeSandbox> = Provider<N, ModalCapability>
 export function createModalProvider<N extends NativeSandbox>(
   load: () => Promise<ModalClientSlice<N>>,
   options: ModalOptions = {},
+  identity: ModalCompatibleIdentity = modalIdentity,
 ): ModalAdapter<N> {
+  const errors = createModalErrors(identity.name, identity.label, identity.secretEnv);
+  const { invalid, modalError, unsupported } = errors;
   const boxes = new Map<string, N>();
   // Ports declared at creation by this provider instance; a connected sandbox's come from Modal.
   const declared = new Map<string, ReadonlySet<number>>();
@@ -363,7 +413,7 @@ export function createModalProvider<N extends NativeSandbox>(
   // return the sandbox until Modal stops it.
   const terminating = new Set<string>();
   const appName = options.app ?? "sandbox-sdk";
-  const defaultLifetime = lifetime(options.timeoutMs);
+  const defaultLifetime = lifetime(options.timeoutMs, identity, errors);
   const destroyWaitMs = options.destroyWaitMs ?? defaultDestroyWaitMs;
   let client: Promise<ModalClientSlice<N>> | undefined;
   const apps = new Map<string, Promise<NativeApp>>();
@@ -383,7 +433,7 @@ export function createModalProvider<N extends NativeSandbox>(
   const application = (name = appName): Promise<NativeApp> => {
     if (!appNamePattern.test(name))
       invalid(
-        "Modal App names use letters, digits, dashes, periods and underscores, under 64 characters.",
+        `${identity.label} App names use letters, digits, dashes, periods and underscores, under 64 characters.`,
       );
     const known = apps.get(name);
 
@@ -461,8 +511,8 @@ export function createModalProvider<N extends NativeSandbox>(
 
   const ended = (id: string) =>
     new SandboxError(
-      "Sandbox has finished. Modal sandboxes cannot run again once they stop. Create a new sandbox.",
-      { code: "not_found", provider: "modal", sandboxId: id },
+      `Sandbox has finished. ${identity.label} sandboxes cannot run again once they stop. Create a new sandbox.`,
+      { code: "not_found", provider: identity.name, sandboxId: id },
     );
 
   const native = (id: string): N => {
@@ -471,7 +521,7 @@ export function createModalProvider<N extends NativeSandbox>(
     if (!box)
       throw new SandboxError(
         "Sandbox is not attached. No local native object exists. Connect the sandbox first.",
-        { code: "not_found", provider: "modal", sandboxId: id },
+        { code: "not_found", provider: identity.name, sandboxId: id },
       );
 
     return box;
@@ -513,7 +563,7 @@ export function createModalProvider<N extends NativeSandbox>(
       if (Date.now() >= deadline)
         throw new SandboxError(
           "Sandbox initialization is incomplete. The creator has not finished setup. Retry connection later.",
-          { code: "unavailable", provider: "modal", sandboxId: box.sandboxId, retryable: true },
+          { code: "unavailable", provider: identity.name, sandboxId: box.sandboxId, retryable: true },
         );
       await delay(250);
       tags = await box.getTags();
@@ -759,7 +809,7 @@ export function createModalProvider<N extends NativeSandbox>(
       if (!timedOut && exit === 125 && cwdFailed)
         throw new SandboxError(
           "Command could not start. The working directory does not exist or is not a directory. Check cwd.",
-          { code: "invalid_argument", provider: "modal", sandboxId: box.sandboxId },
+          { code: "invalid_argument", provider: identity.name, sandboxId: box.sandboxId },
         );
 
       return { exitCode: timedOut ? null : exit, timedOut };
@@ -786,17 +836,17 @@ export function createModalProvider<N extends NativeSandbox>(
           () =>
             reject(
               new SandboxError(
-                "Template build timed out. Modal may still finish the image. Retry with a longer timeoutMs.",
-                { code: "timeout", provider: "modal" },
+                `Template build timed out. ${identity.label} may still finish the image. Retry with a longer timeoutMs.`,
+                { code: "timeout", provider: identity.name },
               ),
             ),
           timeoutMs,
         );
       onAbort = () =>
         reject(
-          new SandboxError("Template build aborted. Modal may still finish the image.", {
+          new SandboxError(`Template build aborted. ${identity.label} may still finish the image.`, {
             code: "aborted",
-            provider: "modal",
+            provider: identity.name,
           }),
         );
       signal?.addEventListener("abort", onAbort, { once: true });
@@ -813,15 +863,9 @@ export function createModalProvider<N extends NativeSandbox>(
   }
 
   const provider: Provider<N, ModalCapability> = {
-    name: "modal",
+    name: identity.name,
     keyMode: "exact",
-    capabilities: new Set<ModalCapability>([
-      "snapshot",
-      "snapshot-delete",
-      "templates",
-      "network-policy",
-      "size",
-    ]),
+    capabilities: new Set<ModalCapability>(identity.capabilities),
     native,
     create: (input) =>
       safe(undefined, async () => {
@@ -832,17 +876,23 @@ export function createModalProvider<N extends NativeSandbox>(
         // Room stays for the tag destroy adds.
         if (Object.keys(tags).length + 1 > maxTags)
           unsupported(
-            "Modal allows ten tags per sandbox, and the SDK uses up to four of them (sandbox-sdk, sandbox-sdk-created, sandbox-sdk-key, sandbox-sdk-destroying)",
+            `${identity.label} allows ten tags per sandbox, and the SDK uses up to four of them (sandbox-sdk, sandbox-sdk-created, sandbox-sdk-key, sandbox-sdk-destroying)`,
           );
 
         if (tagBytes({ ...tags, [destroyingTag]: String(Date.now()) }) > maxTagBytes)
-          unsupported("Modal allows 1024 bytes of tag names and values per sandbox, key included");
+          unsupported(
+            `${identity.label} allows 1024 bytes of tag names and values per sandbox, key included`,
+          );
+        if (input.idleTimeoutMs !== undefined && identity.idleTimeout === false)
+          unsupported(
+            `${identity.label} has no idle timeout; its machine stops by itself once commands stop. Leave idleTimeoutMs unset`,
+          );
         const ports = [...new Set(input.ports)];
 
         const params: SandboxCreateParams = {
-          ...resources(input.size, options.resources),
+          ...resources(input.size, options.resources, identity, errors),
           ...networkParams(input.network),
-          timeoutMs: lifetime(input.timeoutMs) ?? defaultLifetime,
+          timeoutMs: lifetime(input.timeoutMs, identity, errors) ?? defaultLifetime,
           idleTimeoutMs:
             input.idleTimeoutMs === undefined ? undefined : seconds(input.idleTimeoutMs),
           workdir: "/workspace",
@@ -892,7 +942,7 @@ export function createModalProvider<N extends NativeSandbox>(
           return info(box.sandboxId, tags);
         } catch (error) {
           await provider.destroy(box.sandboxId).catch(() => {});
-          throw allocatedFailure(error, box.sandboxId);
+          throw allocatedFailure(error, box.sandboxId, identity, errors);
         }
       }),
     find: (key) =>
@@ -958,7 +1008,7 @@ export function createModalProvider<N extends NativeSandbox>(
         const unconfirmed = (what: string) =>
           new SandboxError(
             `Sandbox termination was requested, but ${what} within ${destroyWaitMs} ms. It stays listed with state "stopped". Call destroy again to keep waiting.`,
-            { code: "timeout", provider: "modal", sandboxId: id, retryable: true },
+            { code: "timeout", provider: identity.name, sandboxId: id, retryable: true },
           );
 
         // An earlier destroy whose outcome is still unknown (lost response, unconfirmed stop) may
@@ -1037,7 +1087,7 @@ export function createModalProvider<N extends NativeSandbox>(
         // The request may still land, so the sandbox stays tracked as terminating.
         if (!request.settled) {
           settled = true;
-          throw unconfirmed("Modal did not accept the request");
+          throw unconfirmed(`${identity.label} did not accept the request`);
         }
 
         const requestMs = Date.now() - started;
@@ -1059,7 +1109,7 @@ export function createModalProvider<N extends NativeSandbox>(
           // An observer failure is not a destroy failure.
         }
 
-        if (!stopped) throw unconfirmed("Modal still reports it running");
+        if (!stopped) throw unconfirmed(`${identity.label} still reports it running`);
         forget(id);
       }),
     exec: (id, input) =>
@@ -1095,8 +1145,8 @@ export function createModalProvider<N extends NativeSandbox>(
 
         const undeclared = () =>
           new SandboxError(
-            `Port ${port} was not declared at creation. Modal tunnels only ports given in CreateInput. Recreate with ports: [${port}].`,
-            { code: "invalid_argument", provider: "modal", sandboxId: id },
+            `Port ${port} was not declared at creation. ${identity.label} tunnels only ports given in CreateInput. Recreate with ports: [${port}].`,
+            { code: "invalid_argument", provider: identity.name, sandboxId: id },
           );
 
         // Modal waits for tunnels that may never come; skip the wait when the port was never declared.
@@ -1154,7 +1204,7 @@ export function createModalProvider<N extends NativeSandbox>(
       safe(undefined, async () => {
         if (spec.size !== undefined)
           unsupported(
-            "Modal images carry no CPU or memory size. Pass size to createSandbox instead",
+            `${identity.label} images carry no CPU or memory size. Pass size to createSandbox instead`,
           );
 
         if (
@@ -1184,6 +1234,14 @@ export function createModalProvider<N extends NativeSandbox>(
         return { id: built.imageId, name: spec.name };
       }),
   };
+
+  // A method without its capability would fail the core's contract check.
+  if (!identity.capabilities.includes("snapshot-delete")) delete provider.deleteSnapshot;
+
+  if (!identity.capabilities.includes("templates")) {
+    delete provider.buildTemplate;
+    delete provider.deleteTemplate;
+  }
 
   const prepareApp = (name: string, settings: PrepareAppOptions = {}) =>
     safe(undefined, async (): Promise<ModalPreparedApp | null> => {

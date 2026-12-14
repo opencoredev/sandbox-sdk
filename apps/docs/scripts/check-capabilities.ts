@@ -47,6 +47,7 @@ import { maritime } from "../../../packages/sdk/src/providers/maritime/index.ts"
 import { createMicrosandboxProvider } from "../../../packages/sdk/src/providers/microsandbox/provider.ts";
 import { buddy } from "../../../packages/sdk/src/providers/buddy/index.ts";
 import { agent37 } from "../../../packages/sdk/src/providers/agent37/index.ts";
+import { createFlooProvider } from "../../../packages/sdk/src/providers/floo/index.ts";
 import { createModalProvider } from "../../../packages/sdk/src/providers/modal/provider.ts";
 import { createRailwayProvider } from "../../../packages/sdk/src/providers/railway/provider.ts";
 import { sandboxer } from "../../../packages/sdk/src/providers/sandboxer/index.ts";
@@ -116,6 +117,7 @@ const subjects: readonly Subject[] = [
       }),
   },
   { column: "Modal", build: () => createModalProvider(stubTransport) },
+  { column: "Floo", build: () => createFlooProvider(stubTransport) },
   {
     column: "Baseten",
     build: () => createBasetenProvider({ apiKey: offlineKey }, stubTransport),

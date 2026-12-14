@@ -13,6 +13,7 @@ import { e2b } from "../src/providers/e2b/index.js";
 import { freestyle } from "../src/providers/freestyle/index.js";
 import { instabox } from "../src/providers/instabox/index.js";
 import { local } from "../src/providers/local/index.js";
+import { createFlooProvider } from "../src/providers/floo/index.js";
 import { createModalProvider } from "../src/providers/modal/provider.js";
 import { createRailwayProvider } from "../src/providers/railway/provider.js";
 import { sandboxer } from "../src/providers/sandboxer/index.js";
@@ -48,6 +49,7 @@ const adapters: [string, () => Provider][] = [
       }),
   ],
   ["modal", () => createModalProvider(unreachable)],
+  ["floo", () => createFlooProvider(unreachable)],
   ["baseten", () => createBasetenProvider({ apiKey: key }, unreachable)],
   ["daytona", () => daytona({ apiKey: key })],
   ["upstash", () => createUpstashProvider({ apiKey: key }, unreachable)],

@@ -121,6 +121,7 @@ export default defineConfig({
               icon: "/integrations/vercel.svg",
             },
             { label: "Modal", root: "/providers/modal", icon: "/integrations/modal.svg" },
+            { label: "Floo", root: "/providers/floo", icon: "zap" },
             { label: "Baseten", root: "/providers/baseten", icon: "/integrations/baseten.svg" },
             { label: "Beam", root: "/providers/beam", icon: "zap" },
             {

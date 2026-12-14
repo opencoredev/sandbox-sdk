@@ -10,7 +10,7 @@ One TypeScript API for running code in a sandbox. The same `createSandbox`, `run
 npm install @opencoredev/sandbox-sdk
 ```
 
-That is the whole install for E2B, Daytona, Freestyle, Superserve, Instabox, Maritime, Styne, Buddy, Agent 37, Boat, and Sandboxer, which call the provider's HTTP API directly. Vercel, Modal, Baseten, Beam, Archil, Microsandbox, Upstash Box, Railway, Luxor, boxd, and agentOS also need the provider's package, for example `npm install @vercel/sandbox`. The [peer packages table](https://sandbox-sdk.app/docs/reference/capabilities#peer-packages) lists every one. Those packages are optional peers, so you only download the ones you need. The core has no runtime dependencies.
+That is the whole install for E2B, Daytona, Freestyle, Superserve, Instabox, Maritime, Styne, Buddy, Agent 37, Boat, and Sandboxer, which call the provider's HTTP API directly. Vercel, Modal, Floo, Baseten, Beam, Archil, Microsandbox, Upstash Box, Railway, Luxor, boxd, and agentOS also need the provider's package, for example `npm install @vercel/sandbox`. The [peer packages table](https://sandbox-sdk.app/docs/reference/capabilities#peer-packages) lists every one. Those packages are optional peers, so you only download the ones you need. The core has no runtime dependencies.
 
 Requires Node.js 22+ or Bun 1.3+, ESM only. In a Node.js project, set `"type": "module"` in `package.json` or use `.mts` / `.mjs` extensions; under CommonJS defaults, `npx tsx hello.ts` fails with `Top-level await is currently not supported with the "cjs" output format`. The examples use `await using`, which runs natively on Node.js 24 and Bun. On Node.js 22, compile with TypeScript (target ES2022 or lower) or call `box.destroy()` yourself.
 
@@ -99,6 +99,7 @@ Import each provider from its own subpath. The root entry never loads a provider
 | [Daytona](https://sandbox-sdk.app/docs/providers/daytona)           | `/daytona`      | `daytona()`             | `DAYTONA_API_KEY` (optional `DAYTONA_API_URL`, `DAYTONA_TARGET`)                |
 | [Vercel](https://sandbox-sdk.app/docs/providers/vercel)             | `/vercel`       | `vercel()`              | `VERCEL_OIDC_TOKEN`, or `VERCEL_TOKEN` + `VERCEL_TEAM_ID` + `VERCEL_PROJECT_ID` |
 | [Modal](https://sandbox-sdk.app/docs/providers/modal)               | `/modal`        | `modal()`               | `MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET` (optional `MODAL_SANDBOX_REGION`)        |
+| [Floo](https://sandbox-sdk.app/docs/providers/floo)                 | `/floo`         | `floo()`                | `FLOO_KEY` or `FLOO_API_KEY` (optional `FLOO_ORG_ID`)                           |
 | [Baseten](https://sandbox-sdk.app/docs/providers/baseten)           | `/baseten`      | `baseten()`             | `BASETEN_API_KEY`                                                               |
 | [Instabox](https://sandbox-sdk.app/docs/providers/instabox)         | `/instabox`     | `instabox()`            | `INSTABOX_API_KEY` (optional `INSTABOX_API_URL`)                                |
 | [Archil](https://sandbox-sdk.app/docs/providers/archil)             | `/archil`       | `archil()`              | `ARCHIL_API_KEY`                                                                |

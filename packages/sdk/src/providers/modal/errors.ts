@@ -23,6 +23,11 @@ const byName: ReadonlyMap<string, ErrorCode> = new Map([
   ["TimeoutError", "timeout"],
   ["SandboxTimeoutError", "timeout"],
   ["AbortError", "aborted"],
+  // floo-sandbox throws these names for the same failures (its API is Modal-shaped).
+  ["AuthError", "auth"],
+  ["ConnectionError", "unavailable"],
+  ["RemoteError", "provider"],
+  ["ImageBuildError", "provider"],
 ]);
 
 /** gRPC status codes, as nice-grpc's `ClientError.code` carries them. */
@@ -54,38 +59,60 @@ function errorCode(native: NativeError): ErrorCode {
   return "provider";
 }
 
-export function modalError(cause: unknown, sandboxId?: string): SandboxError {
-  if (cause instanceof SandboxError) return cause;
+/**
+ * Error mapping for a Modal-shaped client: Modal itself, or floo-sandbox, whose
+ * errors carry Modal's names. `name` is the provider name errors report, `label`
+ * its display name, and `secretEnv` the environment variables whose values are
+ * redacted from native messages.
+ */
+export function createModalErrors(
+  name: string,
+  label: string,
+  secretEnv: readonly string[],
+): {
+  modalError(cause: unknown, sandboxId?: string): SandboxError;
+  unsupported(message: string): never;
+  invalid(message: string): never;
+} {
+  function modalError(cause: unknown, sandboxId?: string): SandboxError {
+    if (cause instanceof SandboxError) return cause;
 
-  const native = decodeNative(cause);
-  const code = errorCode(native);
+    const native = decodeNative(cause);
+    const code = errorCode(native);
 
-  // Native messages can echo request fields; describeNative keeps only scrubbed, bounded text.
-  const kept = describeNative(cause, {
-    code,
-    status: isNumber(native.code) ? `gRPC ${native.code}` : undefined,
-    redact: redacting([process.env.MODAL_TOKEN_ID, process.env.MODAL_TOKEN_SECRET]),
-  });
-
-  return new SandboxError(
-    `Modal request failed: ${reason(code, kept.detail)}. Check credentials, resource limits, and the sandbox state before retrying.`,
-    {
+    // Native messages can echo request fields; describeNative keeps only scrubbed, bounded text.
+    const kept = describeNative(cause, {
       code,
-      provider: "modal",
-      sandboxId,
-      retryable: code === "quota" || code === "unavailable",
-      cause: kept.cause,
-    },
-  );
+      status: isNumber(native.code) ? `gRPC ${native.code}` : undefined,
+      redact: redacting(secretEnv.map((name) => process.env[name])),
+    });
+
+    return new SandboxError(
+      `${label} request failed: ${reason(code, kept.detail)}. Check credentials, resource limits, and the sandbox state before retrying.`,
+      {
+        code,
+        provider: name,
+        sandboxId,
+        retryable: code === "quota" || code === "unavailable",
+        cause: kept.cause,
+      },
+    );
+  }
+
+  function unsupported(message: string): never {
+    throw new SandboxError(
+      `${message}. ${label} cannot enforce this request. Use the supported ${label} settings or another provider.`,
+      { code: "unsupported", provider: name },
+    );
+  }
+
+  function invalid(message: string): never {
+    throw new SandboxError(message, { code: "invalid_argument", provider: name });
+  }
+  return { modalError, unsupported, invalid };
 }
 
-export function unsupported(message: string): never {
-  throw new SandboxError(
-    `${message}. Modal cannot enforce this request. Use the supported Modal settings or another provider.`,
-    { code: "unsupported", provider: "modal" },
-  );
-}
-
-export function invalid(message: string): never {
-  throw new SandboxError(message, { code: "invalid_argument", provider: "modal" });
-}
+export const { modalError, unsupported, invalid } = createModalErrors("modal", "Modal", [
+  "MODAL_TOKEN_ID",
+  "MODAL_TOKEN_SECRET",
+]);

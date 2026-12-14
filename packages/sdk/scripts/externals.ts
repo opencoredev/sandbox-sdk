@@ -24,6 +24,7 @@ export const externalPackages: readonly string[] = [
   "e2b",
   "freestyle",
   "modal",
+  "floo-sandbox",
   "maritime-sdk",
   "microsandbox",
   "@microsandbox/core",

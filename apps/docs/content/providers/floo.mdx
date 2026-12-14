@@ -1,0 +1,149 @@
+---
+title: Floo
+seo:
+  title: Floo Sandboxes SDK in TypeScript
+description: Use Floo sandboxes from TypeScript through the official floo-sandbox SDK and one portable API. Exact keys, size presets, network policies, filesystem snapshots and previews, with files that need no machine.
+---
+
+`floo()` runs each sandbox on [Floo](https://getfloo.com/docs/guides/sandboxes) through Floo's official JavaScript SDK, the `floo-sandbox` npm package. A Floo sandbox is a workspace of files plus a Firecracker micro-VM that attaches only while a command runs, so reading and writing files needs no machine and bills no compute.
+
+With `@opencoredev/sandbox-sdk` you call `createSandbox(floo())` and then `box.run`, `box.files` and `box.preview`, and the same code runs on E2B or Modal when you swap the factory. Floo has no pause and no terminal through this API; the [capability matrix](/reference/capabilities) lists what differs per provider, and [`box.native`](/reference/native) is the `floo-sandbox` `Sandbox` object when you need the rest, such as persistent sandboxes and volumes.
+
+## Install
+
+<Tabs hash={false}>
+  <Tab title="npm">
+
+```bash
+npm install @opencoredev/sandbox-sdk "floo-sandbox@^0.4.0"
+```
+
+  </Tab>
+  <Tab title="pnpm">
+
+```bash
+pnpm add @opencoredev/sandbox-sdk "floo-sandbox@^0.4.0"
+```
+
+  </Tab>
+  <Tab title="yarn">
+
+```bash
+yarn add @opencoredev/sandbox-sdk "floo-sandbox@^0.4.0"
+```
+
+  </Tab>
+  <Tab title="bun">
+
+```bash
+bun add @opencoredev/sandbox-sdk "floo-sandbox@^0.4.0"
+```
+
+  </Tab>
+</Tabs>
+
+The adapter needs `floo-sandbox` 0.4.0 or a later 0.4 release (`^0.4.0`). Create a Floo API key in the dashboard's Settings and set `FLOO_KEY` (or `FLOO_API_KEY`), or pass `apiKey` to `floo()`. A key that belongs to one organization acts in it; for a person's key, also set `FLOO_ORG_ID` or pass `orgId`. Sandboxes are on Floo's Pro plan and up.
+
+## Quickstart
+
+```ts
+import { createSandbox } from "@opencoredev/sandbox-sdk";
+import { floo } from "@opencoredev/sandbox-sdk/floo";
+
+await using box = await createSandbox(floo(), { timeoutMs: 30 * 60_000 });
+const result = await box.run("node --version");
+console.log(result.stdout);
+```
+
+`await using` terminates the sandbox when the block ends. Pass `timeoutMs`: without it, Floo stops a sandbox after 5 minutes. The first command boots a machine in under a second; file calls before it boot nothing.
+
+## What it supports
+
+| Feature                        | Support | Notes                                                           |
+| ------------------------------ | ------- | --------------------------------------------------------------- |
+| Commands and streaming         | Yes     | Live output; a micro-VM attaches while a command runs           |
+| Files                          | Yes     | Answered from the workspace, with no machine                    |
+| Background processes           | Yes     |                                                                 |
+| Preview URLs                   | Yes     | Public `https://` tunnels; declare ports at creation            |
+| Pause and resume               | No      | Persistent sandboxes are on `box.native`, not this API          |
+| Snapshots                      | Partial | File system only, as an image; with `expiresInMs`               |
+| Snapshot deletion              | No      | Floo snapshot images cannot be deleted                          |
+| Templates                      | No      | Pass a registry `image` to `floo()` instead                     |
+| Machine size                   | Partial | Presets or exact CPU and memory up to large; no disk setting    |
+| Network policy                 | Yes     | `"none"`, or an allow list of domains, wildcards, IPs and CIDRs |
+| Hard lifetime (`timeoutMs`)    | Yes     | Whole seconds, up to 24 hours                                   |
+| Idle timeout (`idleTimeoutMs`) | No      | The machine stops by itself once commands stop                  |
+| Keys                           | Exact   | Sandbox name is a hash of the key                               |
+| Terminal                       | No      |                                                                 |
+
+## Run commands
+
+Await `box.run` for the result, or iterate it to stream output as it arrives.
+
+```ts
+import { createSandbox } from "@opencoredev/sandbox-sdk";
+import { floo } from "@opencoredev/sandbox-sdk/floo";
+
+await using box = await createSandbox(floo());
+const result = await box.run("ls -la", { cwd: "/workspace", timeoutMs: 30_000 });
+console.log(result.exitCode, result.stdout);
+
+for await (const chunk of box.run("for i in 1 2 3; do echo $i; sleep 1; done")) {
+  process.stdout.write(chunk.text);
+}
+```
+
+Commands run as root. Between commands the machine stays attached for a short warm window, then stops; the files stay.
+
+## Background processes and previews
+
+Floo tunnels only ports declared at creation. Previewing another port fails with `invalid_argument`. Preview URLs are public `https://` addresses, and a request reaches the port only while a process keeps the machine attached and listens on it, so start the server as a background process first.
+
+```ts
+import { createSandbox } from "@opencoredev/sandbox-sdk";
+import { floo } from "@opencoredev/sandbox-sdk/floo";
+
+await using box = await createSandbox(floo(), { ports: [3000], timeoutMs: 30 * 60_000 });
+await box.start("node server.js", { name: "server", ready: { port: 3000 } });
+const preview = await box.preview(3000);
+console.log(preview.url);
+```
+
+## Snapshots
+
+`box.snapshot()` keeps the sandbox's files as an image; pass its ID as `from` to start a sandbox on those files. A snapshot is kept for 30 days unless `expiresInMs` says otherwise. Snapshot images cannot be deleted, so there is no `deleteSnapshot()` for Floo, and no `buildTemplate()`: pick the base image with `floo({ image })` instead.
+
+## Size, network, and lifetime
+
+Sizes are Floo's three tiers: `small` is 1 vCPU and 512 MiB, `medium` is 2 vCPUs and 2 GiB, and `large` is 4 vCPUs and 4 GiB, each with its own disk. An exact `{ cpu, memoryMb }` size gets the smallest tier that holds both, with the request also set as the limit; past large (4 cpu or 4096 MiB) creation fails with `unsupported`, as does any `diskGb`. Without `size`, Floo's default is the small tier.
+
+`network: "none"` blocks outbound traffic. An allow list takes domains (with `*.` wildcards), IP addresses and CIDRs, and reaches what it names and nothing else. With no policy, a sandbox reaches the public internet and nothing of Floo's or another sandbox's. Sandboxes run in US East (Virginia); there is no region option.
+
+`timeoutMs` rounds up to whole seconds, is capped at 24 hours, and defaults to 5 minutes. `idleTimeoutMs` fails with `unsupported`: a Floo machine stops by itself once commands stop, and compute bills only while it is attached.
+
+## Pricing and billing
+
+Compute bills per second while a machine is attached, at $0.045 per vCPU-hour plus $0.015 per GiB-hour for the CPU the machine uses; file calls that need no machine bill no compute, and workspace files bill at the storage rate. See [Floo sandbox pricing](https://getfloo.com/docs/guides/sandboxes#pricing) for the current rates. `box.usage()` reports only the SDK's own counters.
+
+## Configuration
+
+`floo({ apiKey, orgId, apiUrl, app, createApp, image, resources, timeoutMs, destroyWaitMs, onDestroy })`. Every sandbox lives in one Floo App, `sandbox-sdk` by default, created on first use; `createApp` can pick another App for an unkeyed create, and `list()` covers `app` plus every App the provider has created into or prepared, so a new process calls `provider.prepareApp(name)` for each App it must see. `image` is a registry tag for fresh sandboxes, `node:22-bookworm` by default; the first sandbox from a new image waits while Floo builds it. Pass `size` to `createSandbox` or `resources` to `floo()`, not both.
+
+Keys map to a sandbox name that is a hash of the key, unique inside the App, so `keyMode` is `"exact"`. Labels become Floo tags; the SDK uses up to four of the ten tags it allows itself, so you get seven labels, or six with a `key`.
+
+## Limitations
+
+- No pause, terminal, snapshot deletion, or templates through this API. Persistent sandboxes, volumes, secrets and memory snapshots are on `box.native` and the `floo-sandbox` client.
+- One file read or write carries 8 MiB at most, and the workspace holds 64 MiB of file content per sandbox; larger content lives on the sandbox's disk and needs a machine to read.
+- An organization keeps 32 sandboxes that have not finished, paused ones included.
+- Preview URLs are public: anyone who learns one reaches the port. Put your own sign-in on anything that needs one.
+
+## How it works
+
+`floo-sandbox` takes the names of Modal's JavaScript SDK, so this adapter shares the Modal adapter's core and translates the differences: tags are set after create because Floo's create takes none, `/workspace` is made with a file call, empty outbound allow lists become Floo's `blockNetwork`, and a keyed sandbox is found by listing its App and matching its key tag. Commands run under `setsid` with a GNU `timeout` watchdog, so a timeout or abort kills the whole process group even if the client disconnects.
+
+## Next steps
+
+- [Compare providers](/providers) for the other factories.
+- [Capabilities](/reference/capabilities) for the side-by-side matrix.
+- [Floo sandboxes](https://getfloo.com/docs/guides/sandboxes) for sizes, network rules, secrets and pricing.
