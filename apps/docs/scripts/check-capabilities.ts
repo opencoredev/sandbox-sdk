@@ -53,6 +53,7 @@ import { sandboxer } from "../../../packages/sdk/src/providers/sandboxer/index.t
 import { styne } from "../../../packages/sdk/src/providers/styne/index.ts";
 import { superserve } from "../../../packages/sdk/src/providers/superserve/index.ts";
 import { createTenkiProvider } from "../../../packages/sdk/src/providers/tenki/provider.ts";
+import { tuist } from "../../../packages/sdk/src/providers/tuist/index.ts";
 import { createUpstashProvider } from "../../../packages/sdk/src/providers/upstash/provider.ts";
 import { createVercelProvider } from "../../../packages/sdk/src/providers/vercel/provider.ts";
 
@@ -173,6 +174,11 @@ const subjects: readonly Subject[] = [
       ),
   },
   { column: "Styne", build: () => styne({ apiKey: offlineKey }) },
+  {
+    column: "Tuist",
+    build: () =>
+      tuist({ token: offlineKey, account: "offline", baseUrl: "https://offline.invalid" }),
+  },
   {
     column: "Buddy",
     build: () =>

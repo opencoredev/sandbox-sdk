@@ -134,6 +134,7 @@ export default defineConfig({
               root: "/providers/maritime",
               icon: "/integrations/maritime.svg",
             },
+            { label: "Tuist", root: "/providers/tuist", icon: "/integrations/tuist.svg" },
             {
               label: "Microsandbox",
               root: "/providers/microsandbox",

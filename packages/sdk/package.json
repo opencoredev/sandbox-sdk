@@ -86,6 +86,10 @@
       "types": "./dist/providers/e2b/index.d.ts",
       "default": "./dist/providers/e2b/index.js"
     },
+    "./tuist": {
+      "types": "./dist/providers/tuist/index.d.ts",
+      "default": "./dist/providers/tuist/index.js"
+    },
     "./vercel": {
       "types": "./dist/providers/vercel/index.d.ts",
       "default": "./dist/providers/vercel/index.js"

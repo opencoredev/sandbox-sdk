@@ -10,6 +10,7 @@ export const PROVIDERS = {
   beam: { name: "Beam", logo: undefined },
   instabox: { name: "Instabox", logo: "/integrations/instabox.svg" },
   maritime: { name: "Maritime", logo: "/integrations/maritime.svg" },
+  tuist: { name: "Tuist", logo: "/integrations/tuist.svg" },
   microsandbox: { name: "Microsandbox", logo: "/integrations/microsandbox.svg" },
   styne: { name: "Styne", logo: "/integrations/styne.svg" },
   buddy: { name: "Buddy", logo: "/integrations/buddy.svg" },
