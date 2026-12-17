@@ -43,6 +43,7 @@ import { e2b } from "../../../packages/sdk/src/providers/e2b/index.ts";
 import { freestyle } from "../../../packages/sdk/src/providers/freestyle/index.ts";
 import { instabox } from "../../../packages/sdk/src/providers/instabox/index.ts";
 import { local } from "../../../packages/sdk/src/providers/local/index.ts";
+import { offbox } from "../../../packages/sdk/src/providers/offbox/index.ts";
 import { maritime } from "../../../packages/sdk/src/providers/maritime/index.ts";
 import { createMicrosandboxProvider } from "../../../packages/sdk/src/providers/microsandbox/provider.ts";
 import { buddy } from "../../../packages/sdk/src/providers/buddy/index.ts";
@@ -72,7 +73,7 @@ async function stubTransport(): Promise<never> {
 
 const realFetch = globalThis.fetch;
 
-/** E2B, Daytona, Freestyle, Instabox, Maritime, Styne, Buddy, Agent 37, Superserve, Boat and Sandboxer reach their API through the global
+/** E2B, Daytona, Freestyle, Instabox, Maritime, Styne, Buddy, Agent 37, Offbox, Superserve, Boat and Sandboxer reach their API through the global
  * fetch, so it stands in for them. */
 const stubFetch: typeof fetch = async () => {
   transportCalls += 1;
@@ -186,6 +187,10 @@ const subjects: readonly Subject[] = [
         baseUrl: "https://offline.invalid",
         execUrl: "https://offline.invalid",
       }),
+  },
+  {
+    column: "Offbox",
+    build: () => offbox({ token: offlineKey, apiUrl: "https://offline.invalid" }),
   },
   { column: "Memory", build: () => memory() },
 ];

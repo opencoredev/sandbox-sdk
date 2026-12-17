@@ -5,7 +5,7 @@ description: Use when implementing isolated code execution with @opencoredev/san
 
 # Sandbox SDK
 
-`@opencoredev/sandbox-sdk` 1.x is one TypeScript API for sandboxes on Docker (`local`), agentOS, E2B, Vercel Sandbox, Modal, Baseten, Daytona, Upstash Box, Railway, Boat, Sandboxer, Luxor (`tenki`), Superserve, boxd, Freestyle, Instabox, Archil, Maritime, Microsandbox, Styne, Buddy, Agent 37, Beam, and an in-process fake for tests (`memory`). Each provider is a factory imported from its own subpath, such as `@opencoredev/sandbox-sdk/e2b`. It runs server-side on Node.js 22+ or Bun 1.3+, not in browsers or edge runtimes.
+`@opencoredev/sandbox-sdk` 1.x is one TypeScript API for sandboxes on Docker (`local`), agentOS, E2B, Vercel Sandbox, Modal, Baseten, Daytona, Upstash Box, Railway, Boat, Sandboxer, Luxor (`tenki`), Superserve, boxd, Freestyle, Instabox, Archil, Maritime, Microsandbox, Styne, Buddy, Agent 37, Offbox, Beam, and an in-process fake for tests (`memory`). Each provider is a factory imported from its own subpath, such as `@opencoredev/sandbox-sdk/e2b`. It runs server-side on Node.js 22+ or Bun 1.3+, not in browsers or edge runtimes.
 
 ## Start here
 
@@ -38,7 +38,7 @@ console.log(result.ok, result.stdout);
 - Wrap retryable operations in `withRetry(...)` and pass `onEvent` to `createSandbox` / `connectSandbox` for redacted client-level lifecycle telemetry (`SandboxEvent`).
 - Optional methods (`pause`, `resume`, `snapshot`, `terminal`) exist only when the provider declares the capability. With a provider chosen at runtime, narrow first: `if (hasCapability(box, "snapshot")) await box.snapshot();`.
 - Options a provider cannot enforce (`size`, `network`, `from`, `timeoutMs`, `idleTimeoutMs`) fail with `unsupported` instead of being ignored. Check `https://sandbox-sdk.app/docs/reference/capabilities` before you rely on one.
-- Reach provider-specific APIs through the typed `box.native` escape hatch, or `box.ext` where an adapter exposes extensions.
+- Reach provider-specific APIs through the typed `box.native` escape offbox, or `box.ext` where an adapter exposes extensions.
 - Pass credentials-like values as `secrets`, not `env`: they are redacted from results, logs, telemetry, and errors (including common printed encodings for secrets of 8+ chars). Treat preview URLs, credentials, and untrusted commands as security boundaries the application owns.
 - For agent tools, import `sandboxTools` from `@opencoredev/sandbox-sdk/ai`, `/mastra`, or `/openai`, or use the zero-dependency MCP server `@opencoredev/sandbox-sdk/mcp` (`createSandboxMcpServer`, `serveMcpStdio`).
 - For terminal workflows, use the built-in `sandbox-sdk` CLI (`doctor`, `providers`, `run`, `exec`, `list`, `mcp`) with `--secret-env NAME` for secrets.

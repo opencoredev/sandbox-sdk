@@ -1,0 +1,177 @@
+---
+title: Offbox
+seo:
+  title: Offbox Sandbox SDK in TypeScript
+description: Use Offbox machines from TypeScript through Offbox's HTTP API and one portable API. Firecracker microVMs that sleep and wake with memory, exact sizes, streamed commands, and previews behind a share link, with no extra package.
+---
+
+`offbox()` runs each sandbox as a [Offbox](https://offbox.sh) machine, a Firecracker microVM in your organisation. It calls Offbox's HTTP API with `fetch` for everything: workspaces, commands (`POST /v1/workspaces/{id}/exec`) and files. There is no other package to install and no system dependency.
+
+With `@opencoredev/sandbox-sdk` you call `createSandbox(offbox())` and then `box.run`, `box.files`, `box.preview` and `box.pause`, and the same code runs on E2B or Daytona when you swap the factory. `box.snapshot()` saves the machine's disk, and `createSandbox(offbox(), { from })` starts new machines from it. Offbox has no network policy, hard lifetime or terminal through this adapter. The [capability matrix](/reference/capabilities) lists what differs per provider.
+
+:::note
+The Offbox adapter is on `main` and is not in a published npm release yet.
+:::
+
+## Install
+
+<Tabs hash={false}>
+  <Tab title="npm">
+
+```bash
+npm install @opencoredev/sandbox-sdk
+```
+
+  </Tab>
+  <Tab title="pnpm">
+
+```bash
+pnpm add @opencoredev/sandbox-sdk
+```
+
+  </Tab>
+  <Tab title="yarn">
+
+```bash
+yarn add @opencoredev/sandbox-sdk
+```
+
+  </Tab>
+  <Tab title="bun">
+
+```bash
+bun add @opencoredev/sandbox-sdk
+```
+
+  </Tab>
+</Tabs>
+
+Set `OFFBOX_TOKEN` to an API token, or pass `offbox({ token })`. `offbox login` saves one, and the dashboard's Settings page makes and revokes them. A dashboard session can't run commands; only an API token can.
+
+## Quickstart
+
+```ts
+import { createSandbox } from "@opencoredev/sandbox-sdk";
+import { offbox } from "@opencoredev/sandbox-sdk/offbox";
+
+await using box = await createSandbox(offbox());
+const result = await box.run("cat /etc/os-release");
+console.log(result.stdout);
+```
+
+`await using` destroys the machine when the block ends. A machine you forget sleeps after 15 minutes idle and costs nothing while asleep, but it is kept until you destroy it.
+
+## What it supports
+
+| Feature                        | Support     | Notes                                                                 |
+| ------------------------------ | ----------- | --------------------------------------------------------------------- |
+| Commands and streaming         | Yes         | Output streams as it is written; one command runs for at most an hour |
+| Files                          | Yes         | Raw bytes over HTTP; `/workspace` on the machine's disk               |
+| Background processes           | Yes         |                                                                       |
+| Preview URLs                   | Yes         | A share link traded for a cookie; send the returned `Cookie` header   |
+| Pause and resume               | Yes         | Sleep keeps memory and disk; resume wakes it                          |
+| Snapshots                      | Yes         | The disk only: a new machine boots cold from it                       |
+| Templates                      | No          |                                                                       |
+| Machine size                   | Yes         | Three presets, or any `{ cpu, memoryMb, diskGb }`                     |
+| Network policy                 | No          | Machines always have outbound internet access                         |
+| Hard lifetime (`timeoutMs`)    | No          |                                                                       |
+| Idle timeout (`idleTimeoutMs`) | Yes         | Whole seconds; an idle machine sleeps, 15 minutes when unset          |
+| Keys                           | Best-effort | Stored in a marker file in the machine; concurrent creates race       |
+| Terminal                       | No          |                                                                       |
+
+## Run commands
+
+Await `box.run` for the result, or iterate it to read output while the command runs.
+
+```ts
+import { createSandbox } from "@opencoredev/sandbox-sdk";
+import { offbox } from "@opencoredev/sandbox-sdk/offbox";
+
+await using box = await createSandbox(offbox());
+const result = await box.run("ls -la", {
+  cwd: "/workspace",
+  timeoutMs: 30_000,
+});
+console.log(result.exitCode, result.stdout);
+
+for await (const chunk of box.run("for i in 1 2 3; do echo $i; sleep 1; done")) {
+  process.stdout.write(chunk.text);
+}
+```
+
+Machines run Ubuntu with git, Node.js and Python, and the command's user has passwordless `sudo`. The command's environment and stdin travel in the request body, not in the command line. Offbox stops a command at its `timeoutMs`, which is capped at one hour, so start longer work with `box.start` and wait on it. A timeout or an abort closes the request, which ends the command on the machine; the adapter then kills what the command left running, as best it can, before `run()` returns.
+
+A command is never sent twice. If the connection is lost after the request left, or the answer ends without an exit code, `run()` fails with `outcome_unknown`, because the command may have run.
+
+## Background processes and previews
+
+`box.preview(port)` makes a share link for the port and trades it for a cookie. It returns the port's own origin and a `Cookie` header to send with each request. Nothing needs to be declared at creation, and asking again for the same port returns the same preview.
+
+```ts
+import { createSandbox } from "@opencoredev/sandbox-sdk";
+import { offbox } from "@opencoredev/sandbox-sdk/offbox";
+
+await using box = await createSandbox(offbox());
+await box.start("python3 -m http.server 8000", {
+  name: "web",
+  ready: { port: 8000 },
+});
+const preview = await box.preview(8000);
+const page = await fetch(preview.url, { headers: preview.headers });
+console.log(page.status);
+```
+
+A share link lasts 24 hours. Previews are forwarded only to `localhost` inside the machine, so a server that listens on `127.0.0.1` is reachable.
+
+## Pause and resume
+
+`box.pause()` puts the machine to sleep with its memory and disk, and it stops billing. `box.resume()` wakes it where it left off, so running processes carry on. An idle machine also sleeps by itself, and the next command wakes it.
+
+## Size and lifetime
+
+| Preset   | Offbox size | vCPUs | Memory    | Disk  |
+| -------- | ----------- | ----- | --------- | ----- |
+| `small`  | `small`     | 1     | 4096 MiB  | 40 GB |
+| `medium` | `standard`  | 2     | 8192 MiB  | 40 GB |
+| `large`  | `large`     | 4     | 16384 MiB | 40 GB |
+
+An exact size, such as `{ cpu: 4, memoryMb: 8192 }` or `{ cpu: 8, memoryMb: 32768, diskGb: 80 }`, asks for a machine of that shape. Offbox bills a custom shape as the smallest of its sizes that holds it, so 4 vCPUs with 8 GiB is billed as `large`. Without `size`, a machine is `standard`. Your plan sets the largest size and how many machines may be on at once; a create beyond either fails.
+
+There is no hard lifetime, so `timeoutMs` fails with `unsupported`. `idleTimeoutMs` sets how long the machine may be idle before it sleeps, rounded up to whole seconds. `network` other than `"all"` fails with `unsupported`.
+
+## Configuration
+
+| Option           | Type     | Default                  | Env var          |
+| ---------------- | -------- | ------------------------ | ---------------- |
+| `token`          | `string` |                          | `OFFBOX_TOKEN`   |
+| `apiUrl`         | `string` | `https://app.offbox.sh`  | `OFFBOX_API_URL` |
+| `project`        | `string` | `sandbox-sdk`            | `OFFBOX_PROJECT` |
+| `pool`           | `string` | Offbox's shared hosts    | `OFFBOX_POOL`    |
+| `image`          | `string` | Offbox's workspace image | `OFFBOX_IMAGE`   |
+| `readyTimeoutMs` | `number` | 3 minutes                |                  |
+
+`project` is the Offbox project the adapter keeps its sandboxes in, and the only one it lists. `pool` names a pool of your organisation's own hosts.
+
+## Limitations
+
+- No network policy, hard lifetime, terminal or template builds.
+- A snapshot holds the machine's disk, not its memory: a machine started from one boots cold, with the source's files. `deleteSnapshot()` deletes it; machines already started from it keep running.
+- A command runs for at most one hour.
+- Keys are best-effort: two clients creating with one key at once can make two sandboxes.
+- The key and labels live in a marker file in the machine, which code in the machine can rewrite. A sleeping machine another process made is left out of `listSandboxes()` and `reapSandboxes()`, because its marker can't be read until it wakes.
+- Machines in a sealed pool refuse commands and files over the API, so they can't be used as sandboxes.
+
+## How it works
+
+- The adapter calls `https://app.offbox.sh/v1` with your token as `Authorization: Bearer`, only on endpoints in Offbox's public API.
+- It creates a workspace with `POST /v1/workspaces` and polls `GET /v1/workspaces/{id}` until the machine is running and its guest is connected.
+- Each command is one `POST /v1/workspaces/{id}/exec`, answered as a stream of lines: output as it is written, then the exit code. Files move as raw bytes with `PUT` and `GET /v1/workspaces/{id}/files`; a write lands beside its target and is renamed over it.
+- At create, the adapter makes `/workspace` and writes a marker with the sandbox's key and labels. If that fails, it destroys the machine before it throws.
+- `connectSandbox` reads the workspace with a `GET` and never wakes a sleeping machine. `listSandboxes` reads the marker of each awake machine in the project.
+- Errors keep Offbox's HTTP status. A create answered with `429` or `402` is `quota`: the plan's cap on machines on at once, or its usage, was reached.
+- `box.native` is `{ workspaceId, name }`, the workspace's ID and its Offbox name, for calls to Offbox's API or `offbox`.
+
+## Next steps
+
+- [Machine size and network](/guides/machine-size-and-network)
+- [Dev servers and previews](/guides/dev-servers-and-previews)

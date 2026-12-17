@@ -2,7 +2,7 @@
 title: Compare providers
 sidebar:
   label: Compare providers
-description: Compare Local with Docker or agentOS, E2B, Vercel Sandbox, Modal, Baseten, Beam, Daytona, Upstash Box, Railway, Boat, Sandboxer, Luxor, Superserve, boxd, Freestyle, Instabox, Archil, Maritime, Styne, Microsandbox, Buddy, Agent 37, and Memory side by side. Factories, credentials, and what each one is best for.
+description: Compare Local with Docker or agentOS, E2B, Vercel Sandbox, Modal, Baseten, Beam, Daytona, Upstash Box, Railway, Boat, Sandboxer, Luxor, Superserve, boxd, Freestyle, Instabox, Archil, Maritime, Styne, Microsandbox, Buddy, Agent 37, Offbox, and Memory side by side. Factories, credentials, and what each one is best for.
 ---
 
 A provider is where sandboxes actually run. You pick one by importing its factory from a subpath and passing it to `createSandbox`. The rest of your code stays the same when you switch.
@@ -16,7 +16,7 @@ await using box = await createSandbox(e2b());
 
 The provider is the first argument to `createSandbox`, not an option. To move this code to Daytona, import `{ daytona }` from `"@opencoredev/sandbox-sdk/daytona"` and pass `daytona()` instead.
 
-E2B, Daytona, Freestyle, Superserve, Instabox, Maritime, Styne, Buddy, Agent 37, Boat, and Sandboxer call the provider's HTTP API directly, so they need no package besides Sandbox SDK. The other cloud providers use the provider's own SDK, which you install next to Sandbox SDK; [Peer packages](/reference/capabilities#peer-packages) names the package and version range for each one. It loads on the provider's first operation, so unused providers cost nothing. Either way, calls use your credentials.
+E2B, Daytona, Freestyle, Superserve, Instabox, Maritime, Styne, Buddy, Agent 37, Offbox, Boat, and Sandboxer call the provider's HTTP API directly, so they need no package besides Sandbox SDK. The other cloud providers use the provider's own SDK, which you install next to Sandbox SDK; [Peer packages](/reference/capabilities#peer-packages) names the package and version range for each one. It loads on the provider's first operation, so unused providers cost nothing. Either way, calls use your credentials.
 
 Not sure where to start? [Choose a provider](/getting-started/choose-a-provider) maps common needs to a provider. Adapters that other people publish and maintain are on [Community providers](/providers/community).
 
@@ -36,6 +36,7 @@ Not sure where to start? [Choose a provider](/getting-started/choose-a-provider)
 | <img src="/integrations/maritime.svg" alt="" /> [Maritime](/providers/maritime)             | `maritime()` from `/maritime`         | `MARITIME_API_KEY`                                             | Per-second VMs, private previews by URL token, snapshots            |
 | <img src="/integrations/buddy.svg" alt="" /> [Buddy](/providers/buddy)                      | `buddy()` from `/buddy`               | `BUDDY_TOKEN`, `BUDDY_WORKSPACE`                               | Exact keys, persistent VMs, Basic-auth previews, snapshots          |
 | <img src="/integrations/agent37.svg" alt="" /> [Agent 37](/providers/agent37)               | `agent37()` from `/agent37`           | `AGENT37_API_KEY`                                              | Per-minute instances that sleep with memory, signed previews, forks |
+| <img src="/integrations/offbox.svg" alt="" /> [Offbox](/providers/offbox)                   | `offbox()` from `/offbox`             | `OFFBOX_TOKEN`                                                 | Per-second Firecracker microVMs that sleep with memory, exact sizes |
 | <img src="/integrations/styne.svg" alt="" /> [Styne](/providers/styne)                      | `styne()` from `/styne`               | `STYNE_API_KEY`                                                | Fast microVM starts, memory pause, named snapshots                  |
 | <img src="/integrations/microsandbox.svg" alt="" /> [Microsandbox](/providers/microsandbox) | `microsandbox()` from `/microsandbox` | `MSB_API_KEY`                                                  | Standard or shared microVMs, root disk sizes, disk snapshots        |
 | <img src="/integrations/daytona.svg" alt="" /> [Daytona](/providers/daytona)                | `daytona()` from `/daytona`           | `DAYTONA_API_KEY`                                              | Custom sizes, idle auto-stop                                        |
@@ -49,7 +50,7 @@ Not sure where to start? [Choose a provider](/getting-started/choose-a-provider)
 | <img src="/integrations/freestyle.svg" alt="" /> [Freestyle](/providers/freestyle)          | `freestyle()` from `/freestyle`       | `FREESTYLE_API_KEY`                                            | Persistent VMs, default-deny firewall, memory snapshots             |
 | <img src="/integrations/memory.svg" alt="" /> [Memory](/providers/memory)                   | `memory()` from `/memory`             | None                                                           | Unit tests                                                          |
 
-The latest npm release, 1.5.0, ships every provider above.
+The latest npm release, 1.5.0, ships every provider above except Offbox, which is not in a published release yet.
 
 ## What each provider supports
 
@@ -106,6 +107,10 @@ Exact providers guarantee that concurrent `createSandbox` calls with the same `k
   <Card title="Agent 37" href="/providers/agent37" icon="/integrations/agent37.svg">
     Debian instances billed per minute that sleep with their memory, signed preview URLs, network
     policies, and forks as snapshots.
+  </Card>
+  <Card title="Offbox" href="/providers/offbox" icon="/integrations/offbox.svg">
+    Firecracker microVMs billed per second that sleep with their memory and wake on the next call,
+    exact sizes, and previews behind a share link.
   </Card>
   <Card title="Daytona" href="/providers/daytona" icon="/integrations/daytona.svg">
     Exact machine sizes, idle auto-stop, and previews protected by a token header.
