@@ -187,6 +187,22 @@ export const providerSetups: readonly ProviderSetup[] = [
     },
   },
   {
+    name: "offbox",
+    adapter: "offbox",
+    product: null,
+    lifetime: false,
+    pricingKey: "offbox",
+    tracks: {
+      "same-machine": {
+        size: { cpu: 4, memoryMb: 8_192 },
+        vcpu: 4,
+        provisioned: size(4, 8, 40),
+        tooSmall: {},
+      },
+      default: { vcpu: 2, provisioned: size(2, 8, 40), tooSmall: {} },
+    },
+  },
+  {
     name: "boxd",
     adapter: "boxd",
     product: null,

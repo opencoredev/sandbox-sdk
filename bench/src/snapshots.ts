@@ -1038,6 +1038,25 @@ export async function snapshotCleaner(
     };
   }
 
+  if (name === "offbox") {
+    // A fresh request, also after the source machine is gone. A deleted snapshot reads 404 at once.
+    return async (id, signal) => {
+      const { apiUrl, token } = connectionOf(provider, "offbox");
+
+      const response = await fetch(new URL(`/v1/snapshots/${encodeURIComponent(id)}`, apiUrl), {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${token}` },
+        redirect: "error",
+        signal,
+      });
+
+      await response.body?.cancel().catch(() => {});
+
+      if (!response.ok && response.status !== 404)
+        throw httpError("Offbox snapshot delete failed", response.status);
+    };
+  }
+
   if (name === "superserve") {
     return async (id, signal) => {
       const response = await superserveFetch(provider, `/snapshots/${encodeURIComponent(id)}`, {
@@ -1764,6 +1783,29 @@ export async function inspectSnapshot(
         break;
       }
 
+      case "offbox": {
+        // A snapshot being deleted already reads 404: it is gone for new machines.
+        const { apiUrl, token } = connectionOf(provider, "offbox");
+
+        const response = await fetch(new URL(`/v1/snapshots/${encodeURIComponent(id)}`, apiUrl), {
+          headers: { Authorization: `Bearer ${token}` },
+          redirect: "error",
+          signal,
+        });
+
+        if (!response.ok) {
+          await response.body?.cancel();
+          throw httpError("Snapshot metadata unavailable", response.status);
+        }
+
+        const snapshot = z
+          .object({ id: z.string(), name: z.string(), workspace_id: z.string() })
+          .parse(await response.json());
+
+        info = { id: snapshot.id, name: snapshot.name, sourceSandboxId: snapshot.workspace_id };
+        break;
+      }
+
       case "instabox": {
         const { apiKey, baseUrl } = connectionOf(provider, "instabox");
 
@@ -1956,9 +1998,16 @@ export async function inspectSnapshot(
 
     // These APIs expose provenance: unreadable or cleared source fields cannot authorize deletion.
     if (
-      ["daytona", "superserve", "tenki", "freestyle", "upstash", "instabox", "styne"].includes(
-        name,
-      ) &&
+      [
+        "daytona",
+        "superserve",
+        "tenki",
+        "freestyle",
+        "upstash",
+        "instabox",
+        "styne",
+        "offbox",
+      ].includes(name) &&
       !parent
     )
       throw new Error("Snapshot source metadata unavailable");

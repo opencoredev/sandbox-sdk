@@ -212,6 +212,30 @@ export const pricing: PriceTable = {
     notes:
       "PAYG ACTIVE CPU billing: Small $0.10, Medium $0.20, Large $0.40 per active box-hour; tier price × wall time is an upper-bound estimate, not metered usage. Disk allocated capacity is an upper bound for written data. 30-day month. No RAM fee listed. Increment/minimum unspecified.",
   },
+  offbox: {
+    ...base,
+    cpuSecond: 0,
+    memoryGiBSecond: 0,
+    diskGiBSecond: 0,
+    retrieved: "2026-12-15",
+    source: "https://offbox.sh/docs/billing",
+    // Offbox bills the machine's size, not what the guest reports; without a size it is standard.
+    requestBilled: { minimum: { cpu: 2, memoryGiB: 8 }, defaultBound: "exact" },
+    tiers: [
+      { cpu: 1, memoryGiB: 4, hourly: 0.045 },
+      { cpu: 2, memoryGiB: 8, hourly: 0.08 },
+      { cpu: 4, memoryGiB: 16, hourly: 0.15 },
+      { cpu: 8, memoryGiB: 32, hourly: 0.29 },
+    ],
+    offeredSizes: [
+      { cpu: 1, memoryGiB: 4 },
+      { cpu: 2, memoryGiB: 8 },
+      { cpu: 4, memoryGiB: 16 },
+      { cpu: 8, memoryGiB: 32 },
+    ],
+    notes:
+      "Published per-size rates: small (1 vCPU, 4 GiB) $0.045/hour, standard (2, 8) $0.08, large (4, 16) $0.15, xlarge (8, 32) $0.29, billed per second while awake and nothing while asleep; each includes a 40 GB disk. A custom shape is billed as the smallest size it fits, so 4 vCPU / 8 GiB is billed as large. Estimates only: GET /v1/usage has the organisation's month, with no per-machine read. Plan fees ($20 Team, $100 Scale a month) and the usage they include are excluded.",
+  },
   boat: {
     ...base,
     cpuSecond: 0,
@@ -404,6 +428,7 @@ export const defaultCompute: ComputeTable = {
   daytona: { cpu: 1, memoryGiB: 1 },
   upstash: { cpu: 2, memoryGiB: 4 },
   boat: { cpu: 4, memoryGiB: 8 },
+  offbox: { cpu: 2, memoryGiB: 8 },
   boxd: { cpu: 2, memoryGiB: 8 },
   freestyle: { cpu: 4, memoryGiB: 8 },
   superserve: { cpu: 1, memoryGiB: 1 },

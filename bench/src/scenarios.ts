@@ -154,6 +154,8 @@ const defaultAccountCaps = new Map([
   // Agent 37's tier 2 (top-ups of $50 or more): 50 instances (GET /v1/billing, 2026-11-28), and
   // memory below (accountMemory).
   ["agent37", 50],
+  // Offbox's Team plan allows 10 machines on at once (Free 3, Scale 50): offbox.sh/docs/plans.
+  ["offbox", 10],
 ]);
 
 /**

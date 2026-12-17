@@ -238,6 +238,15 @@ const sources = new Map<string, BillingSource>(
         "GET /v1/run/usage reports the account's running seconds and cost per day and product, not per sandbox, so no sandbox gets a cost from it. Estimates use the published per-size rates. No fabricated cost.",
       ],
     },
+    offbox: {
+      source: "No per-machine billing endpoint (GET /v1/usage is the organisation's month)",
+      granularity: "not available per sandbox",
+      delay: "unknown",
+      key: "OFFBOX_TOKEN",
+      notes: [
+        "Offbox bills each machine by the second while it is on, at its size's rate, but GET /v1/usage reports the organisation's month, not a machine, so no sandbox gets a cost from it. Estimates use the published per-size rates. No fabricated cost.",
+      ],
+    },
     beam: {
       source: "No verified public billing endpoint",
       granularity: "not available",

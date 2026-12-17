@@ -31,6 +31,7 @@ import {
   type SuperserveConfig,
 } from "@opencoredev/sandbox-sdk/superserve";
 import { resolveConfig as tenkiConfig, type TenkiConfig } from "@opencoredev/sandbox-sdk/tenki";
+import { resolveConfig as offboxConfig } from "@opencoredev/sandbox-sdk/offbox";
 import {
   resolveConfig as upstashConfig,
   type UpstashConfig,
@@ -57,6 +58,7 @@ export interface Connections {
   daytona: DaytonaConfig;
   e2b: E2BConfig;
   freestyle: FreestyleConfig;
+  offbox: OffboxConnection;
   instabox: InstaboxConfig;
   local: LocalConfig;
   maritime: MaritimeConfig;
@@ -68,6 +70,14 @@ export interface Connections {
   tenki: TenkiConfig;
   upstash: UpstashConfig;
   vercel: VercelConfig;
+}
+
+/** Where `offbox()` connects: the control plane and the project it keeps sandboxes in. */
+export interface OffboxConnection {
+  readonly apiUrl: string;
+  readonly token: string | undefined;
+  readonly project: string;
+  readonly pool: string | undefined;
 }
 
 /**
@@ -248,6 +258,13 @@ function styneConfig(options: ConnectionOptions): StyneConfig {
   };
 }
 
+/** As the Offbox adapter resolves it: options, then OFFBOX_TOKEN, OFFBOX_API_URL, OFFBOX_PROJECT, OFFBOX_POOL. */
+function offboxConnection(options: ConnectionOptions): OffboxConnection {
+  const { apiUrl, token, project, pool } = offboxConfig(options);
+
+  return { apiUrl, token, project, pool };
+}
+
 /** Buddy's API host for each region, as the adapter maps BUDDY_REGION (default US). */
 const buddyRegions: ReadonlyMap<string, string> = new Map([
   ["US", "https://api.buddy.works"],
@@ -340,6 +357,8 @@ function resolve(name: string, options: ConnectionOptions): Connection {
       return { name, config: e2bConfig(options) };
     case "freestyle":
       return { name, config: freestyleConfig(options) };
+    case "offbox":
+      return { name, config: offboxConnection(options) };
     case "instabox":
       return { name, config: instaboxConfig(options) };
     case "local":
@@ -408,6 +427,8 @@ function byName(connection: Connection): Partial<Connections> {
       return { e2b: connection.config };
     case "freestyle":
       return { freestyle: connection.config };
+    case "offbox":
+      return { offbox: connection.config };
     case "instabox":
       return { instabox: connection.config };
     case "local":

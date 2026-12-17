@@ -679,6 +679,10 @@ const nativeInfo = z.object({
 
 const memoryNotFound = z.object({ code: z.literal("not_found") });
 
+/** Offbox's workspace answer and its RFC 9457 problem body (api/openapi.yaml): `code` is the kind. */
+const offboxWorkspace = z.object({ id: z.string(), status: z.string() });
+const offboxProblem = z.object({ code: z.string() });
+
 /** Maritime's error body: `{ code }`, such as `sandbox_not_found`. */
 const maritimeErrorBody = z.object({ code: z.string() });
 
@@ -860,6 +864,36 @@ export async function lookupSandbox(
           const body = styneSandbox.parse(await response.json());
 
           return { sandboxId: body.sandboxID, state: body.state };
+        }
+
+        case "offbox": {
+          // GET only: it never wakes a machine that is asleep. A destroyed workspace reads
+          // `destroying`, then `destroyed` until Offbox forgets it, then `404 not_found`; a 404
+          // without that code is a route error.
+          const { apiUrl, token } = connectionOf(provider, "offbox");
+
+          if (!token)
+            throw Object.assign(new Error("Offbox API token is missing"), { code: "auth" });
+
+          const response = await fetch(
+            new URL(`/v1/workspaces/${encodeURIComponent(id)}`, apiUrl),
+            { headers: { Authorization: `Bearer ${token}` }, signal, redirect: "error" },
+          );
+
+          if (response.status === 404) {
+            const body = offboxProblem.safeParse(await response.json().catch(() => null));
+
+            if (body.success && body.data.code === "not_found")
+              throw Object.assign(new Error("Native sandbox not found"), { status: 404 });
+
+            throw new Error("Offbox lookup answered a route or unknown error");
+          }
+
+          if (!response.ok)
+            throw Object.assign(new Error("Native lookup failed"), { status: response.status });
+          const workspace = offboxWorkspace.parse(await response.json());
+
+          return { id: workspace.id, state: workspace.status };
         }
 
         case "agent37": {

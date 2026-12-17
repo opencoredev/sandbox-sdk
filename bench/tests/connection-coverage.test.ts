@@ -336,6 +336,7 @@ describe("no provider the bench builds skips the fingerprint check", () => {
       "DAYTONA_API_KEY",
       "E2B_API_KEY",
       "FREESTYLE_API_KEY",
+      "OFFBOX_TOKEN",
       "INSTABOX_API_KEY",
       "MARITIME_API_KEY",
       "MSB_API_KEY",
