@@ -99,6 +99,10 @@ const registry = {
     env: [["AGENT37_API_KEY"]],
     load: async () => (await import("../src/providers/agent37/index.js")).agent37(),
   },
+  offbox: {
+    env: [["OFFBOX_TOKEN"]],
+    load: async () => (await import("../src/providers/offbox/index.js")).offbox(),
+  },
   boxd: {
     env: [["BOXD_API_KEY"]],
     load: async () => (await import("../src/providers/boxd/index.js")).boxd(),

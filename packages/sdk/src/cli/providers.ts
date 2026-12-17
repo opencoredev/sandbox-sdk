@@ -262,6 +262,14 @@ export const CLI_PROVIDERS: readonly CliProviderSpec[] = [
     load: async () => (await import("../providers/railway/index.js")).railway(),
   },
   {
+    name: "offbox",
+    label: "Offbox",
+    subpath: "@opencoredev/sandbox-sdk/offbox",
+    credentialGroups: [["OFFBOX_TOKEN"]],
+    optionalEnv: ["OFFBOX_API_URL", "OFFBOX_IMAGE", "OFFBOX_POOL", "OFFBOX_PROJECT"],
+    load: async () => (await import("../providers/offbox/index.js")).offbox(),
+  },
+  {
     name: "boat",
     label: "Boat",
     subpath: "@opencoredev/sandbox-sdk/boat",

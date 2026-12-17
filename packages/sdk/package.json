@@ -102,6 +102,10 @@
       "types": "./dist/providers/upstash/index.d.ts",
       "default": "./dist/providers/upstash/index.js"
     },
+    "./offbox": {
+      "types": "./dist/providers/offbox/index.d.ts",
+      "default": "./dist/providers/offbox/index.js"
+    },
     "./railway": {
       "types": "./dist/providers/railway/index.d.ts",
       "default": "./dist/providers/railway/index.js"
