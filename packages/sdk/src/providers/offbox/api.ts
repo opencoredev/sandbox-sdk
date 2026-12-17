@@ -191,8 +191,21 @@ async function timed<T>(
   }
 }
 
+/** A token goes in the clear only to this machine itself. */
+function insecure(apiUrl: string): boolean {
+  const url = new URL(apiUrl);
+
+  return url.protocol !== "https:" && !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+}
+
 export function createApi(config: OffboxConfig) {
   function headers(extra: Record<string, string> = {}) {
+    if (insecure(config.apiUrl))
+      throw new SandboxError(
+        `Offbox API URL ${new URL(config.apiUrl).origin} is not HTTPS; the API token would be sent in the clear. Use https://, or http:// only to localhost.`,
+        { code: "invalid_argument", provider },
+      );
+
     if (!config.token)
       throw new SandboxError(
         "Offbox credentials are missing. Set OFFBOX_TOKEN to an API token (from `offbox login`, or made on the dashboard's Settings page).",
@@ -230,14 +243,28 @@ export function createApi(config: OffboxConfig) {
     if (response.status === 204) return undefined;
 
     if (!response.ok) throw await problem(response, id);
-    const text = await response.text();
 
-    // SAFETY: T is the response schema api/openapi.yaml declares for this path.
-    return text ? (JSON.parse(text) as T) : undefined;
+    // A body cut short after a success status is an answer lost, not a refusal: a create may
+    // have made the workspace all the same.
+    try {
+      const text = await response.text();
+
+      // SAFETY: T is the response schema api/openapi.yaml declares for this path.
+      return text ? (JSON.parse(text) as T) : undefined;
+    } catch (cause) {
+      throw unreached(method, path, cause, id);
+    }
   }
 
   return {
-    create: async (body: CreateBody) => (await request<Workspace>("POST", "/v1/workspaces", body))!,
+    async create(body: CreateBody): Promise<Workspace> {
+      const ws = await request<Workspace>("POST", "/v1/workspaces", body);
+
+      if (!ws?.id)
+        throw unreached("POST", "/v1/workspaces", new Error("the answer named no workspace"));
+
+      return ws;
+    },
     get: async (id: string) =>
       (await request<Workspace>("GET", `/v1/workspaces/${encodeURIComponent(id)}`, undefined, id))!,
     list: async () =>

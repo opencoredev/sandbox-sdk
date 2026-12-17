@@ -25,6 +25,11 @@ export interface Price {
   fixed: Resources | null;
   fixedHour: number | null;
   tiers: MachineTier[] | null;
+  /**
+   * How a request finds its tier: `cpu` (the default) needs the tier's exact vCPU count, `fit` bills
+   * the cheapest tier that holds both the vCPUs and the memory (a custom shape on Offbox).
+   */
+  tierMatch?: "cpu" | "fit";
   offeredSizes: Pick<Resources, "cpu" | "memoryGiB">[] | null;
   /**
    * Billed on the requested allocation, so the guest's own view is never priced. `minimum` is the
@@ -221,6 +226,7 @@ export const pricing: PriceTable = {
     source: "https://offbox.sh/docs/billing",
     // Offbox bills the machine's size, not what the guest reports; without a size it is standard.
     requestBilled: { minimum: { cpu: 2, memoryGiB: 8 }, defaultBound: "exact" },
+    tierMatch: "fit",
     tiers: [
       { cpu: 1, memoryGiB: 4, hourly: 0.045 },
       { cpu: 2, memoryGiB: 8, hourly: 0.08 },
@@ -394,6 +400,13 @@ export function regionMultiplier(provider: string, region: string | null | undef
 
 /** Compute only; measured RAM can be lower than a tier's provisioned RAM. */
 export function computeHourly(p: Price, r: Pick<Resources, "cpu" | "memoryGiB">): number | null {
+  if (p.tiers && p.tierMatch === "fit")
+    return (
+      p.tiers
+        .filter((t) => r.cpu <= t.cpu && r.memoryGiB <= t.memoryGiB)
+        .sort((a, b) => a.hourly - b.hourly)[0]?.hourly ?? null
+    );
+
   if (p.tiers)
     return p.tiers.find((t) => t.cpu === r.cpu && r.memoryGiB <= t.memoryGiB)?.hourly ?? null;
 

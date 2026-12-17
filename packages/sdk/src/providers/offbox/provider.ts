@@ -50,6 +50,7 @@ export function resolveConfig(options: OffboxOptions = {}, env = process.env): O
 
 const provider = "offbox";
 const marker = "/tmp/.sandbox-sdk/offbox.json";
+const secretNamesPath = "/tmp/.sandbox-sdk/secret-names.json";
 const execTag = "SANDBOX_SDK_EXEC_ID";
 
 /** The longest timeout Offbox takes for one command. */
@@ -57,6 +58,12 @@ const maxTimeoutMs = 3_600_000;
 
 /** How long after a command's own timeout the adapter still waits for Offbox to say so. */
 const localGraceMs = 30_000;
+
+/** The longest line of an exec answer the adapter holds while it waits for the newline. */
+const maxLineChars = 8 << 20;
+
+/** The most output the adapter's own commands keep (a directory listing is the largest). */
+const maxRunChars = 16 << 20;
 
 const reapCommand = (token: string) =>
   `for f in $(grep -lzx ${quote(`${execTag}=${token}`)} /proc/[0-9]*/environ 2>/dev/null); do p=\${f#/proc/}; kill -KILL "\${p%/environ}" 2>/dev/null; done; true`;
@@ -135,6 +142,8 @@ const workspaceName = (key: string | undefined) =>
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+const notFound = (cause: unknown) => cause instanceof SandboxError && cause.code === "not_found";
+
 const isUnknown = (cause: unknown) =>
   cause instanceof SandboxError && cause.code === "outcome_unknown";
 
@@ -175,6 +184,12 @@ function fileInfo(path: string, type: string, size: string, mtime: string, mode:
   };
 }
 
+/** A port's preview access, and when its share link (and so its cookie) stops working. */
+type Share = {
+  access: Promise<{ url: string; headers: Record<string, string> }>;
+  expiresAt?: number;
+};
+
 export type OffboxNative = { workspaceId: string; name: string };
 
 export type OffboxProvider = Provider<
@@ -187,7 +202,7 @@ export function createOffboxProvider(options: OffboxOptions = {}): OffboxProvide
   const api = createApi(config);
   const names = new Map<string, string>();
   const owned = new Map<string, Metadata>();
-  const shares = new Map<string, Promise<{ url: string; headers: Record<string, string> }>>();
+  const shares = new Map<string, Share>();
 
   async function waitFor(id: string, done: (ws: Workspace) => boolean, signal?: AbortSignal) {
     const deadline = Date.now() + config.readyTimeoutMs;
@@ -228,29 +243,38 @@ export function createOffboxProvider(options: OffboxOptions = {}): OffboxProvide
     }
   }
 
-  /** Read a streamed exec answer line by line. */
-  async function* events(response: Response): AsyncGenerator<ExecEvent> {
+  /** Read a streamed exec answer line by line. The reader is released however the caller stops,
+   * so a command's response never stays open. */
+  async function* events(id: string, response: Response): AsyncGenerator<ExecEvent> {
     const reader = response.body!.getReader();
     const text = new TextDecoder();
     let rest = "";
 
-    for (;;) {
-      const { done, value } = await reader.read();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
 
-      if (done) return;
-      rest += text.decode(value, { stream: true });
+        if (done) return;
+        rest += text.decode(value, { stream: true });
 
-      for (let end = rest.indexOf("\n"); end >= 0; end = rest.indexOf("\n")) {
-        const line = rest.slice(0, end);
-        rest = rest.slice(end + 1);
+        for (let end = rest.indexOf("\n"); end >= 0; end = rest.indexOf("\n")) {
+          const line = rest.slice(0, end);
+          rest = rest.slice(end + 1);
 
-        if (!line) continue;
+          if (!line) continue;
 
-        // SAFETY: each line of an exec answer is one ExecEvent (api/openapi.yaml, POST /exec).
-        const event = JSON.parse(line) as ExecEvent;
+          // SAFETY: each line of an exec answer is one ExecEvent (api/openapi.yaml, POST /exec).
+          const event = JSON.parse(line) as ExecEvent;
 
-        yield event;
+          yield event;
+        }
+
+        // Offbox splits output into small lines; one this long is not an answer to keep reading.
+        if (rest.length > maxLineChars)
+          throw unknown(id, `an answer line passed ${maxLineChars >> 20} MiB`);
       }
+    } finally {
+      await reader.cancel().catch(() => {});
     }
   }
 
@@ -297,7 +321,7 @@ export function createOffboxProvider(options: OffboxOptions = {}): OffboxProvide
 
       const response = await api.exec(id, body, stop.signal);
 
-      for await (const event of events(response)) {
+      for await (const event of events(id, response)) {
         if (event.type === "stdout" || event.type === "stderr") {
           if (event.data) input.onChunk({ stream: event.type, text: event.data });
         } else if (event.type === "exit") {
@@ -346,8 +370,9 @@ export function createOffboxProvider(options: OffboxOptions = {}): OffboxProvide
   async function run(
     id: string,
     command: string,
-  ): Promise<{ code: number | null; stdout: string }> {
+  ): Promise<{ code: number | null; stdout: string; overflow: boolean }> {
     let stdout = "";
+    let overflow = false;
 
     const result = await execute(id, {
       command,
@@ -355,12 +380,16 @@ export function createOffboxProvider(options: OffboxOptions = {}): OffboxProvide
       env: {},
       timeoutMs: 30_000,
       onChunk: (c) => {
-        // The adapter's own commands print little; a flood is guest code, not an answer.
-        if (c.stream === "stdout" && stdout.length < 1 << 20) stdout += c.text;
+        if (c.stream !== "stdout") return;
+
+        // The adapter's own commands print little; a flood is guest code, not an answer, and a
+        // caller that needs all of it is told it was cut.
+        if (stdout.length + c.text.length > maxRunChars) overflow = true;
+        else stdout += c.text;
       },
     });
 
-    return { code: result.exitCode, stdout };
+    return { code: result.exitCode, stdout, overflow };
   }
 
   /** Send a file request again when the control plane, not the file, was the problem. */
@@ -414,7 +443,16 @@ export function createOffboxProvider(options: OffboxOptions = {}): OffboxProvide
   async function wakeAndRead(ws: Workspace, key: string): Promise<SandboxInfo | undefined> {
     await api.start(ws.id);
     const ready = await waitFor(ws.id, awake);
-    const data = await readMarker(ws.id).catch(() => undefined);
+    let data: Metadata | undefined;
+
+    try {
+      data = await readMarker(ws.id);
+    } catch (cause) {
+      // Unread is not a mismatch: answering "absent" would let the caller make a second sandbox
+      // for the key. Put the machine back to sleep and report the failure.
+      await api.sleep(ws.id).catch(() => {});
+      throw cause;
+    }
 
     if (data?.key === key && data.labels["sandbox-sdk"] === "1") {
       owned.set(ws.id, data);
@@ -427,10 +465,14 @@ export function createOffboxProvider(options: OffboxOptions = {}): OffboxProvide
     return undefined;
   }
 
-  /** Wait until a destroyed workspace reads `destroyed`, for at most 30 s; a slower teardown is
-   * still under way and needs nothing more from the caller. */
+  /** Wait until a destroyed workspace reads `destroyed` or is gone, for at most 30 s (or the ready
+   * timeout, if shorter). Unconfirmed
+   * by then, the destroy is reported as failed and retryable: success would drop the caller's
+   * record of a machine that may still be on. */
   async function destroyed(id: string) {
-    const deadline = Date.now() + 30_000;
+    const window = Math.min(30_000, config.readyTimeoutMs);
+    const deadline = Date.now() + window;
+    let last = "not read";
 
     for (let delay = 100; Date.now() < deadline; delay = Math.min(1000, delay * 2)) {
       const ws = await api.get(id).catch((cause: unknown) => {
@@ -440,8 +482,15 @@ export function createOffboxProvider(options: OffboxOptions = {}): OffboxProvide
       });
 
       if (ws === undefined || ws?.status === "destroyed") return;
+
+      if (ws) last = ws.status;
       await sleep(delay);
     }
+
+    throw new SandboxError(
+      `Offbox accepted the destroy of ${id}, but it was not confirmed gone in ${Math.round(window / 1000)} s (${last}). Destroy it again.`,
+      { code: "unavailable", provider, sandboxId: id, retryable: true },
+    );
   }
 
   /** Create a workspace. Offbox has no idempotency key, so when the answer is lost the workspace is
@@ -485,6 +534,7 @@ export function createOffboxProvider(options: OffboxOptions = {}): OffboxProvide
     keyMode: "best-effort",
     capabilities: new Set(["pause", "size", "snapshot", "snapshot-delete"] as const),
     readsMetadataOnlyWhenRunning: true,
+    recordsSecretNames: true,
 
     async create(input) {
       if (input.network !== undefined && input.network !== "all")
@@ -533,9 +583,15 @@ export function createOffboxProvider(options: OffboxOptions = {}): OffboxProvide
           labels: { ...input.labels, "sandbox-sdk": "1" },
         };
 
+        // The secret names go first: once the marker is there another client can find the
+        // sandbox, and its first command must already know which values to redact. Each file is
+        // written beside its target and renamed over it, so neither is ever read half written.
+        const write = (path: string, text: string) =>
+          `printf %s ${quote(text)} > ${quote(`${path}.tmp`)} && mv -f ${quote(`${path}.tmp`)} ${quote(path)}`;
+
         const { code } = await run(
           ws.id,
-          `sudo install -d -o "$(id -u)" -g "$(id -g)" /workspace && mkdir -p /tmp/.sandbox-sdk && printf %s ${quote(JSON.stringify(data))} > ${quote(marker)}`,
+          `sudo install -d -o "$(id -u)" -g "$(id -g)" /workspace && mkdir -p /tmp/.sandbox-sdk && ${write(secretNamesPath, JSON.stringify(input.secretNames ?? []))} && ${write(marker, JSON.stringify(data))}`,
         );
 
         // The core's default working directory is /workspace, as on the other adapters.
@@ -682,7 +738,7 @@ export function createOffboxProvider(options: OffboxOptions = {}): OffboxProvide
       async list(id, path) {
         const p = quote(path);
 
-        const { code, stdout } = await run(
+        const { code, stdout, overflow } = await run(
           id,
           `[ -d ${p} ] || exit 44; find ${p}/ -mindepth 1 -maxdepth 1 -printf ${quote(findFormat)}`,
         );
@@ -690,6 +746,13 @@ export function createOffboxProvider(options: OffboxOptions = {}): OffboxProvide
         if (code === 44) throw missing(id, path);
 
         if (code !== 0) throw new Error(`Offbox list failed: ${path}`);
+
+        // A cut listing would be returned as complete, its last entry perhaps half a name.
+        if (overflow)
+          throw new SandboxError(
+            `Directory listing of ${path} is over ${maxRunChars >> 20} MiB. List it with a command (find) instead.`,
+            { code: "invalid_argument", provider, sandboxId: id },
+          );
         const dir = path.replace(/\/$/, "");
 
         return stdout
@@ -736,18 +799,31 @@ export function createOffboxProvider(options: OffboxOptions = {}): OffboxProvide
       },
     },
 
-    // Making a share link revokes the port's previous one, so one is made per port and reused.
+    // Making a share link revokes the port's previous one, so one is made per port and reused
+    // until a minute before it expires; callers waiting on one being made share it.
     previewUrl(id, port) {
       const k = `${id}:${port}`;
-      let share = shares.get(k);
+      const cached = shares.get(k);
 
-      if (!share) {
-        share = api.share(id, port).then((made) => redeemShare(made.url));
-        shares.set(k, share);
-        share.catch(() => shares.delete(k));
-      }
+      if (cached && (cached.expiresAt === undefined || Date.now() < cached.expiresAt - 60_000))
+        return cached.access;
 
-      return share;
+      const entry: Share = {
+        access: api.share(id, port).then(async (made) => {
+          const expiresAt = Date.parse(made.expires_at);
+
+          if (!Number.isNaN(expiresAt)) entry.expiresAt = expiresAt;
+
+          return redeemShare(made.url);
+        }),
+      };
+
+      shares.set(k, entry);
+      entry.access.catch(() => {
+        if (shares.get(k) === entry) shares.delete(k);
+      });
+
+      return entry.access;
     },
 
     async pause(id) {
@@ -778,15 +854,38 @@ export function createOffboxProvider(options: OffboxOptions = {}): OffboxProvide
         // The answer was lost, not the snapshot: it is found by the name this call gave it.
         if (!(cause instanceof SandboxError) || (!cause.retryable && !isUnknown(cause)))
           throw cause;
-        snap = await settle(() => api.snapshot(name), cause);
+
+        try {
+          snap = await settle(() => api.snapshot(name), cause);
+        } catch (lookup) {
+          // Not found means it was never made; anything else leaves it possibly made, under this name.
+          if (notFound(lookup)) throw cause;
+          throw new SandboxError(
+            `Offbox did not answer the snapshot of ${id}, and ${name} could not be looked up. It may exist; delete it with deleteSnapshot("${name}").`,
+            { code: "outcome_unknown", provider, sandboxId: id, cause: lookup },
+          );
+        }
       }
 
       // A copy longer than the server waits comes back pending: follow it, for at most ten minutes.
       const deadline = Date.now() + 600_000;
 
-      while (snap.state === "pending" && Date.now() < deadline) {
-        await sleep(500);
-        snap = await settle(() => api.snapshot(snap.id));
+      try {
+        while (snap.state === "pending" && Date.now() < deadline) {
+          await sleep(500);
+          snap = await settle(() => api.snapshot(snap.id));
+        }
+      } catch (cause) {
+        // Unfollowed, it may still become ready and be kept unseen: delete it, and if that can't
+        // be confirmed, name it so the caller can.
+        const removed = await api.deleteSnapshot(snap.id).then(() => true, notFound);
+
+        throw new SandboxError(
+          removed
+            ? `Offbox snapshot ${name} of ${id} could not be followed, and was deleted.`
+            : `Offbox snapshot ${name} (${snap.id}) of ${id} could not be followed or deleted. Delete it with deleteSnapshot("${snap.id}").`,
+          { code: "unavailable", provider, sandboxId: id, retryable: removed, cause },
+        );
       }
 
       if (snap.state !== "ready") {

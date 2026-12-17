@@ -18,8 +18,8 @@ function liveProvider() {
   return provider;
 }
 
-// Creates billable machines, and only with a Offbox API token. The adapter has no snapshot, so the
-// suite's snapshot expiry test skips itself.
+// Creates billable machines, and snapshots that are deleted after, only with an Offbox API token.
+// Offbox keeps snapshots until deleted, so the suite's snapshot expiry test skips itself.
 describe.skipIf(!credentials)("Offbox live (billable)", () => {
   runConformance(() => liveProvider(), { live: true, timeoutMs: 180_000 });
 });

@@ -5,7 +5,7 @@ import { cloudProviders } from "../src/attempts.js";
 import { reservationResources } from "../src/billed-resources.js";
 import { billingRule } from "../src/cost/billing-rules.js";
 import { failureOutcome, failureSignal } from "../src/failure.js";
-import { estimateCost } from "../src/pricing.js";
+import { computeHourly, estimateCost, pricing } from "../src/pricing.js";
 import { missingCredentials } from "../src/providers.js";
 import { provisionedAllocation } from "../src/provisioned-allocations.js";
 import { accountCaps, accountRefusal } from "../src/realistic/burst.js";
@@ -69,6 +69,15 @@ describe("Offbox bench registration", () => {
     expect(estimateCost("offbox", hour, reservationResources("offbox", null, "large"))).toBeCloseTo(
       0.15,
     );
+  });
+
+  it("prices a custom shape at the smallest size that holds it", () => {
+    const offbox = pricing.offbox!;
+
+    expect(computeHourly(offbox, { cpu: 2, memoryGiB: 16 })).toBe(0.15);
+    expect(computeHourly(offbox, { cpu: 3, memoryGiB: 8 })).toBe(0.15);
+    expect(computeHourly(offbox, { cpu: 1, memoryGiB: 8 })).toBe(0.08);
+    expect(computeHourly(offbox, { cpu: 16, memoryGiB: 8 })).toBeNull();
   });
 
   it("takes an exact size, with or without a disk", () => {

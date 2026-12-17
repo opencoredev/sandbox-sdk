@@ -554,3 +554,137 @@ describe("lifecycle", () => {
     expect(server.calls("POST /v1/workspaces/{id}/start")[0]!.url).toContain(id);
   });
 });
+
+describe("lost and partial answers", () => {
+  test("a line that never ends is an unknown outcome, and the command is reaped", async () => {
+    server.on(
+      execRoute,
+      { headers: ndjson, stream: ["x".repeat(9 << 20)], hold: true },
+      { headers: ndjson, stream: [exit()] },
+    );
+
+    expect(await rejection(offbox().exec(id, input()))).toMatchObject({ code: "outcome_unknown" });
+    expect(sent(execRoute, 1).command).toContain("kill -KILL");
+  });
+
+  test.each([
+    [
+      "cut short",
+      {
+        status: 201,
+        headers: { "content-type": "application/json" },
+        stream: ['{"id":"ws_'],
+        cut: true,
+      },
+    ],
+    ["without an id", { status: 201, json: {} }],
+  ])("a create answered %s finds the workspace by its name", async (_, reply) => {
+    server
+      .on("POST /v1/workspaces", reply)
+      .on("GET /v1/workspaces/{id}", { json: workspace() })
+      .on(execRoute, { headers: ndjson, stream: [exit()] });
+
+    expect((await offbox().create({ labels: {} })).id).toBe(id);
+    expect(server.calls("POST /v1/workspaces")).toHaveLength(1);
+    expect(server.calls("GET /v1/workspaces/{id}")[0]!.url).toContain(
+      sent("POST /v1/workspaces").name,
+    );
+  });
+
+  test("a listing too large to hold is refused, not returned cut", async () => {
+    const entry = "f\t1\t1797348000.0\t644\t" + "n".repeat(1000) + "\0";
+    const chunk = line({ type: "stdout", data: entry.repeat(1024) });
+
+    server.on(execRoute, { headers: ndjson, stream: [...Array(17).fill(chunk), exit()] });
+    expect(await rejection(offbox().files.list(id, "/big"))).toMatchObject({
+      code: "invalid_argument",
+    });
+  });
+
+  test("a destroy not confirmed in time fails as retryable", async () => {
+    server
+      .on("DELETE /v1/workspaces/{id}", { status: 202, json: workspace("destroying") })
+      .on("GET /v1/workspaces/{id}", { json: workspace("destroying") });
+
+    expect(await rejection(offbox().destroy(id))).toMatchObject({
+      code: "unavailable",
+      retryable: true,
+    });
+  });
+
+  test("a snapshot that can't be followed is deleted, not left behind", async () => {
+    server
+      .on("POST /v1/workspaces/{id}/snapshots", {
+        status: 202,
+        json: { id: "snap_1", name: "n", state: "pending" },
+      })
+      .on("GET /v1/snapshots/{id}", { status: 400, json: { detail: "bad" } })
+      .on("DELETE /v1/snapshots/{id}", { status: 204 });
+
+    expect(await rejection(offbox().snapshot!(id))).toMatchObject({ code: "unavailable" });
+    expect(server.calls("DELETE /v1/snapshots/{id}")[0]!.url).toContain("snap_1");
+  });
+
+  test("find reports a marker it can't read after waking, rather than answer absent", async () => {
+    server
+      .on("GET /v1/workspaces", {
+        json: { workspaces: [{ ...workspace("asleep"), name: await keyedName("k") }] },
+      })
+      .on("POST /v1/workspaces/{id}/start", { status: 202, json: {} })
+      .on("POST /v1/workspaces/{id}/sleep", { status: 202, json: {} })
+      .on("GET /v1/workspaces/{id}", { json: workspace() })
+      .on(execRoute, { headers: ndjson, stream: [exit(1)] });
+
+    expect(await rejection(offbox().find("k"))).toMatchObject({ code: "unavailable" });
+    expect(server.calls("POST /v1/workspaces/{id}/sleep")).toHaveLength(1);
+  });
+});
+
+describe("secrets and previews", () => {
+  test("create records the secret names before the marker that makes it findable", async () => {
+    server
+      .on("POST /v1/workspaces", { json: workspace() })
+      .on("GET /v1/workspaces/{id}", { json: workspace() })
+      .on(execRoute, { headers: ndjson, stream: [exit()] });
+
+    await offbox().create({ labels: {}, secretNames: ["API_KEY"] });
+    const command: string = sent(execRoute).command;
+
+    expect(offbox().recordsSecretNames).toBe(true);
+    expect(command).toContain('["API_KEY"]');
+    expect(command.indexOf("secret-names.json")).toBeGreaterThan(-1);
+    expect(command.indexOf("secret-names.json")).toBeLessThan(command.indexOf("offbox.json"));
+  });
+
+  test("a preview whose share is about to expire is made again", async () => {
+    const share = (expires: number) => ({
+      json: { url: `${server.url}/s/t`, expires_at: new Date(expires).toISOString() },
+    });
+
+    server
+      .on(
+        "POST /v1/workspaces/{id}/ports/{port}/shares",
+        share(Date.now() + 30_000),
+        share(Date.now() + 86_400_000),
+      )
+      .on("GET /s/t", {
+        status: 302,
+        headers: { location: "https://p.example/", "set-cookie": "ht_share=c; Path=/" },
+      });
+
+    const provider = offbox();
+
+    await provider.previewUrl!(id, 3000);
+    await provider.previewUrl!(id, 3000);
+    await provider.previewUrl!(id, 3000);
+    expect(server.calls("POST /v1/workspaces/{id}/ports/{port}/shares")).toHaveLength(2);
+  });
+
+  test("a token is never sent in the clear to another host", async () => {
+    const provider = createOffboxProvider({ apiUrl: "http://example.com", token: "htt_test" });
+
+    expect(await rejection(provider.create({ labels: {} }))).toMatchObject({
+      code: "invalid_argument",
+    });
+  });
+});

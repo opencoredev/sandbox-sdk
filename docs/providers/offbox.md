@@ -49,11 +49,12 @@ five tries) before the error is thrown.
   the machine.
 - After a timeout or an abort the adapter runs one more command that kills
   every process carrying the command's `SANDBOX_SDK_EXEC_ID` in its
-  environment, read from `/proc/*/environ`. It is best effort: a failure there
-  is not reported.
-- A command is never retried. A refused request (a 4xx or 5xx before any
-  line) keeps its status mapping; an `error` line, an answer that ends without
-  an `exit`, or a connection lost after the request left is `outcome_unknown`.
+  environment, read from `/proc/*/environ`. A timeout is reported only once
+  that kill ran; otherwise the command is `outcome_unknown`.
+- A command is never retried. A refused request (a 4xx before any line) keeps
+  its status mapping; a 5xx, an `error` line, an answer that ends without an
+  `exit`, a line over 8 MiB, or a connection lost after the request left is
+  `outcome_unknown`, and the command's processes are killed first.
 - An exec on a sleeping machine wakes it first; Offbox does that, not the
   adapter.
 - `files.write` is one `PUT` of the raw bytes, with `mode` as octal when
@@ -63,12 +64,15 @@ five tries) before the error is thrown.
   429), since neither changes anything half way.
 - `files.list`, `stat`, `mkdir` and `remove` are commands (`find -printf`,
   `stat --printf`, `mkdir -p`, `rm`), so they need GNU coreutils in the image.
+  A listing over 16 MiB is refused (`invalid_argument`) rather than returned
+  cut.
 
 ## Keys and labels
 
 Offbox has no labels on a workspace, so the marker
 `/tmp/.sandbox-sdk/offbox.json` holds the key and the labels, written last at
-create with `sandbox-sdk: 1` added. It is not signed: code in the machine can
+create with `sandbox-sdk: 1` added, after the secret-names record, so a client
+that finds the sandbox already knows what to redact. It is not signed: code in the machine can
 rewrite it. Every sandbox lives in one Offbox project (`sandbox-sdk` unless
 `project` or `OFFBOX_PROJECT` says otherwise), and `list` reads only that
 project.
@@ -77,12 +81,15 @@ A sleeping machine's marker cannot be read without waking it. The adapter
 sets `readsMetadataOnlyWhenRunning`, and:
 
 - `list` reads the marker of awake machines, and of sleeping ones this
-  process created. A machine whose marker is missing or unreadable is left
-  out, so it is never reaped.
+  process created. A machine without a marker is left out, so it is never
+  reaped; a marker that cannot be read fails the listing.
 - `connect` reports a sleeping machine as `paused` without waking it and
   without its key or labels, unless this process created it.
-- `find(key)` is `list` filtered by the key, so it never wakes a machine and
-  does not see a sleeping sandbox another process made.
+- A keyed sandbox's workspace is named for a hash of its key
+  (`sb-k<24 hex>-<random>`). `find(key)` reads the awake candidates' markers
+  first, then wakes the sleeping candidates one by one, keeps the one whose
+  marker holds the key and puts the others back to sleep. A marker it cannot
+  read fails the call rather than answer "absent".
 
 ## Errors
 
@@ -99,8 +106,11 @@ The message carries Offbox's `detail`, and the cause is `HTTP <status>` alone.
 A 429 on a create is the plan's cap on machines on at once, or a rate limit;
 a 402 is the plan's usage spent. A 5xx and a 429 are marked retryable; only
 polls and file transfers are sent again by the adapter. A lifecycle request
-that gets no answer is `unavailable`, except a create, which is
-`outcome_unknown`.
+that gets no answer, or whose answer is cut short, is `unavailable`, except a
+create, which is `outcome_unknown` and is settled by looking the workspace up
+by the name the adapter gave it. A destroy resolves once the workspace reads
+`destroyed`; unconfirmed after 30 seconds it fails as retryable. The token is
+sent only over HTTPS, or HTTP to localhost.
 
 ## Not supported
 

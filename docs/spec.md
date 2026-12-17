@@ -202,7 +202,7 @@ Provider-level capabilities gate root functions that need no sandbox:
 - `box.id`, `box.key`, `box.provider` (a name string), `box.created`, `box.labels`.
 - `box.usage()` returns `{ createdAt, runningMs, commands, bytesOut }`, plus the provider's newest metric sample under shared names (`cpuCount`, `cpuPercent`, `memoryBytes`, `memoryLimitBytes`, `diskBytes`, `diskLimitBytes`, `metricsAt`, each `undefined` without a sample), plus native cost fields if the provider exposes them. Core counters win over provider fields of the same name.
 - `box.ext` holds provider-specific features by name (`box.ext.e2b.metrics()`), typed from the provider's third type parameter. Features a second provider could offer with the same shape become capabilities instead. Each extension binds lazily, checks the handle is open on every call and redacts its errors; returned values are provider data, as with `box.native`.
-- `box.native` is the escape offbox for anything the SDK does not wrap. Its shape depends on the provider:
+- `box.native` is the escape hatch for anything the SDK does not wrap. Its shape depends on the provider:
   - **Direct-HTTP providers** give a `NativeApi<Plane>` (exported from the root as a type):
     - `request<T>(method, path, options?)` calls any endpoint with the adapter's base URL, credentials, retries, error mapping and redaction, and returns the JSON body (`undefined` when empty).
     - `fetch(method, path, options?)` returns the raw `Response` for bytes and streams.
