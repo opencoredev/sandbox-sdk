@@ -11,6 +11,8 @@ export interface CliProviderSpec {
   readonly subpath: string;
   /** Optional npm peer dependency required by this adapter, if any. */
   readonly peer?: string;
+  /** Legacy optional peer names accepted as fallbacks when `peer` is not installed. */
+  readonly fallbackPeers?: readonly string[];
   /** Alternative credential env var sets (any one satisfied group means configured). Empty = no credentials needed. */
   readonly credentialGroups: readonly (readonly string[])[];
   /** Custom readiness check when auth comes from more than env vars. */
@@ -216,6 +218,7 @@ export const CLI_PROVIDERS: readonly CliProviderSpec[] = [
     label: "microsandbox",
     subpath: "@opencoredev/sandbox-sdk/microsandbox",
     peer: "@microsandbox/remote",
+    fallbackPeers: ["microsandbox"],
     credentialGroups: [["MSB_API_KEY"]],
     optionalEnv: ["MSB_API_URL"],
     load: async () => (await import("../providers/microsandbox/index.js")).microsandbox(),

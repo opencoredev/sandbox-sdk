@@ -42,7 +42,7 @@ bun add @opencoredev/sandbox-sdk @microsandbox/remote
   </Tab>
 </Tabs>
 
-`@microsandbox/remote` loads a native addon from its platform optional dependency (`@microsandbox/remote-linux-x64-gnu`, `@microsandbox/remote-darwin-arm64`, and so on), so keep optional dependencies enabled and keep `@microsandbox/remote` external when you bundle.
+`@microsandbox/remote` loads a native addon from its platform optional dependency (`@microsandbox/remote-linux-x64-gnu`, `@microsandbox/remote-darwin-arm64`, and so on), so keep optional dependencies enabled and keep `@microsandbox/remote` external when you bundle. Existing setups that still have the legacy `microsandbox` package installed continue working as an automatic fallback until you switch to `@microsandbox/remote`.
 
 Create an organization API key (`msb_...`) in microsandbox and set `MSB_API_KEY`, or pass `microsandbox({ apiKey })`.
 
