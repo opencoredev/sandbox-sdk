@@ -131,7 +131,7 @@ See the [CLI reference](https://sandbox-sdk.app/docs/reference/cli) for all flag
 | [Buddy](https://sandbox-sdk.app/docs/providers/buddy)                  | `@opencoredev/sandbox-sdk/buddy`        | nothing                       |
 | [Agent 37](https://sandbox-sdk.app/docs/providers/agent37)             | `@opencoredev/sandbox-sdk/agent37`      | nothing                       |
 | [Styne](https://sandbox-sdk.app/docs/providers/styne)                  | `@opencoredev/sandbox-sdk/styne`        | nothing                       |
-| [Microsandbox](https://sandbox-sdk.app/docs/providers/microsandbox)    | `@opencoredev/sandbox-sdk/microsandbox` | `microsandbox`                |
+| [microsandbox](https://sandbox-sdk.app/docs/providers/microsandbox)    | `@opencoredev/sandbox-sdk/microsandbox` | `@microsandbox/remote`        |
 | [Upstash Box](https://sandbox-sdk.app/docs/providers/upstash)          | `@opencoredev/sandbox-sdk/upstash`      | `@upstash/box`                |
 | [Railway](https://sandbox-sdk.app/docs/providers/railway)              | `@opencoredev/sandbox-sdk/railway`      | `railway`                     |
 | [Luxor](https://sandbox-sdk.app/docs/providers/tenki)                  | `@opencoredev/sandbox-sdk/tenki`        | `@tenkicloud/sandbox`         |

@@ -3,7 +3,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
 import { tokenPattern } from "../src/providers/microsandbox/api.js";
 import { peerError } from "../src/providers/microsandbox/errors.js";
-import { microsandbox } from "../src/providers/microsandbox/index.js";
+import { loadMicrosandboxPeer, microsandbox } from "../src/providers/microsandbox/index.js";
 import type {
   MicrosandboxModule,
   PeerExecEvent,
@@ -170,14 +170,14 @@ class ScriptedHandle implements PeerExecHandle {
 describe("peer gate (fail before allocate)", () => {
   test("a missing peer is unavailable, names the install, and sends nothing", async () => {
     const p = createMicrosandboxProvider({ apiKey, baseUrl: fake.url }, async () => {
-      throw Object.assign(new Error("Cannot find package 'microsandbox' imported from x"), {
+      throw Object.assign(new Error("Cannot find package '@microsandbox/remote' imported from x"), {
         code: "ERR_MODULE_NOT_FOUND",
       });
     });
 
     await expect(p.create({ labels: {} })).rejects.toMatchObject({
       code: "unavailable",
-      message: expect.stringContaining("Install microsandbox"),
+      message: expect.stringContaining("Install @microsandbox/remote"),
     });
     expect(fake.requests).toEqual([]);
   });
@@ -197,7 +197,7 @@ describe("peer gate (fail before allocate)", () => {
 
     const error = await rejection(p.create({ labels: {} }));
     expect(error).toMatchObject({ code: "unavailable" });
-    expect(String(error.message)).toContain("Keep microsandbox external");
+    expect(String(error.message)).toContain("Keep @microsandbox/remote external");
     expect(JSON.stringify([String(error), error.cause])).not.toContain("msb_secret_in_path_123456");
     expect(fake.requests).toEqual([]);
   });
@@ -209,11 +209,11 @@ describe("peer gate (fail before allocate)", () => {
 
     const error = await rejection(p.create({ labels: {} }));
     expect(error).toMatchObject({ code: "unavailable" });
-    expect(error.message).toContain("Keep microsandbox external");
+    expect(error.message).toContain("Keep @microsandbox/remote external");
     expect(fake.requests).toEqual([]);
   });
 
-  test("the peer option replaces the default import of microsandbox", async () => {
+  test("the peer option replaces the default import of @microsandbox/remote", async () => {
     const loads: string[] = [];
 
     const p = microsandbox({
@@ -239,6 +239,76 @@ describe("peer gate (fail before allocate)", () => {
       { url: fake.url, apiKey, requestTimeoutMs: 12_345, computeType: "shared" },
     ]);
     await p.destroy(box.id);
+  });
+
+  test("falls back to legacy microsandbox when @microsandbox/remote is not installed", async () => {
+    const attempts: string[] = [];
+
+    const p = createMicrosandboxProvider({ apiKey, baseUrl: fake.url }, () =>
+      loadMicrosandboxPeer(
+        async () => {
+          attempts.push("@microsandbox/remote");
+          throw Object.assign(
+            new Error("Cannot find package '@microsandbox/remote' imported from x"),
+            { code: "ERR_MODULE_NOT_FOUND" },
+          );
+        },
+        async () => {
+          attempts.push("microsandbox");
+
+          return fake.peer;
+        },
+      ),
+    );
+
+    const box = await p.create({ labels: {} });
+    expect(attempts).toEqual(["@microsandbox/remote", "microsandbox"]);
+    await p.destroy(box.id);
+  });
+
+  test("still asks to install @microsandbox/remote when neither peer is installed", async () => {
+    const p = createMicrosandboxProvider({ apiKey, baseUrl: fake.url }, () =>
+      loadMicrosandboxPeer(
+        async () => {
+          throw Object.assign(
+            new Error("Cannot find package '@microsandbox/remote' imported from x"),
+            { code: "ERR_MODULE_NOT_FOUND" },
+          );
+        },
+        async () => {
+          throw Object.assign(new Error("Cannot find package 'microsandbox' imported from x"), {
+            code: "ERR_MODULE_NOT_FOUND",
+          });
+        },
+      ),
+    );
+
+    await expect(p.create({ labels: {} })).rejects.toMatchObject({
+      code: "unavailable",
+      message: expect.stringContaining("Install @microsandbox/remote"),
+    });
+    expect(fake.requests).toEqual([]);
+  });
+
+  test("surfaces a broken fallback peer instead of masking it as missing", async () => {
+    const p = createMicrosandboxProvider({ apiKey, baseUrl: fake.url }, () =>
+      loadMicrosandboxPeer(
+        async () => {
+          throw Object.assign(
+            new Error("Cannot find package '@microsandbox/remote' imported from x"),
+            { code: "ERR_MODULE_NOT_FOUND" },
+          );
+        },
+        async () => {
+          throw new Error("Cannot find native binding for legacy microsandbox");
+        },
+      ),
+    );
+
+    const error = await rejection(p.create({ labels: {} }));
+    expect(error).toMatchObject({ code: "unavailable" });
+    expect(error.message).toContain("Keep @microsandbox/remote external");
+    expect(fake.requests).toEqual([]);
   });
 });
 

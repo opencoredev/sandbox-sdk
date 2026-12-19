@@ -61,7 +61,7 @@ const fakes = {
 const beamCreatePort = 45931;
 const beamCreate = `{ token: "smoke-token", workspaceId: "smoke-workspace", requestTimeoutMs: 5000, gatewayUrl: "https://127.0.0.1:${beamCreatePort}" }`;
 
-// Microsandbox lists over fetch and creates only after its peer's RemoteContext starts: the create probe
+// microsandbox lists over fetch and creates only after its peer's RemoteContext starts: the create probe
 // reaches the peer's native addon, on a port of its own so only its own requests count.
 const microsandboxCreatePort = 45932;
 const microsandboxCreate = `{ apiKey: "msb_smoke_key", requestTimeoutMs: 5000, baseUrl: "https://127.0.0.1:${microsandboxCreatePort}" }`;
@@ -170,11 +170,11 @@ const requireBanner = {
 const needsRequire = ["vercel", "modal", "tenki", "boxd", "boxd files", "beam create"];
 
 // Peers a bundle that inlines them may not be able to run, each with the fix its adapter names: disk
-// loads undici with a computed import(), and microsandbox loads a native addon next to its own files.
+// loads undici with a computed import(), and @microsandbox/remote loads a native addon next to its own files.
 // They must reach the network, or fail as unavailable naming the fix, never as a generic provider error.
 const needsExternal = new Map([
   ["archil", "Keep disk external"],
-  ["microsandbox create", "Keep microsandbox external"],
+  ["microsandbox create", "Keep @microsandbox/remote external"],
 ]);
 
 const formats: { label: string; options: BuildOptions; source: string; noBanner?: true }[] = [

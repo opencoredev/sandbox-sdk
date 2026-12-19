@@ -465,7 +465,11 @@ function runtimeCheck() {
 
 function providerStatus(spec: CliProviderSpec, env: CliEnv, resolvePeer: (pkg: string) => boolean) {
   const configured = isProviderConfigured(spec, env);
-  const peerInstalled = spec.peer ? resolvePeer(spec.peer) : true;
+
+  const peerInstalled = spec.peer
+    ? resolvePeer(spec.peer) ||
+      (spec.fallbackPeers?.some((fallback) => resolvePeer(fallback)) ?? false)
+    : true;
 
   const status =
     configured && peerInstalled ? "ready" : !peerInstalled ? "missing-peer" : "unconfigured";

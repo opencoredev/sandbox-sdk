@@ -96,9 +96,9 @@ const nativePackages = {
   archil: "disk",
   // A direct-HTTP provider with no SDK of its own: the floor is fetch against its REST API.
   maritime: null,
-  // Both compute tiers run commands through the official microsandbox package.
-  microsandbox: "microsandbox",
-  "microsandbox-shared": "microsandbox",
+  // Both compute tiers run commands through the official @microsandbox/remote package.
+  microsandbox: "@microsandbox/remote",
+  "microsandbox-shared": "@microsandbox/remote",
   styne: null,
   // Direct HTTP too: the floor is fetch against Buddy's API, commands on its synchronous route.
   buddy: null,
@@ -537,7 +537,7 @@ const providers = {
 } satisfies Record<ProviderName, () => Promise<Loaded>>;
 
 /**
- * Microsandbox on one compute tier. The floor is the official microsandbox package's own sandbox handle,
+ * microsandbox on one compute tier. The floor is the official @microsandbox/remote package's own sandbox handle,
  * from a RemoteContext with the adapter's key and tier (`box.native.sdk`).
  */
 async function loadMicrosandbox(computeType: "standard" | "shared"): Promise<Loaded> {
@@ -553,7 +553,10 @@ async function loadMicrosandbox(computeType: "standard" | "shared"): Promise<Loa
       const handle = once(async () => {
         const { sandbox } = await provider
           .native(id)
-          .sdk((): Promise<typeof import("microsandbox")> => import(nativeUrl("microsandbox")));
+          .sdk(
+            (): Promise<typeof import("@microsandbox/remote")> =>
+              import(nativeUrl("@microsandbox/remote")),
+          );
 
         return sandbox;
       });
@@ -1116,7 +1119,7 @@ async function rawCreate(name: ProviderName, admit: (box: NativeBox) => void): P
     return createRawMaritime({ template: templates.get(name) ?? "base", labels: label, admit });
 
   if (name === "microsandbox" || name === "microsandbox-shared") {
-    const peer: RawPeer = await import(nativeUrl("microsandbox"));
+    const peer: RawPeer = await import(nativeUrl("@microsandbox/remote"));
 
     // Admitted for use and cleanup only once an answer carries this create's own owner marker.
     return createRawMicrosandbox({
@@ -1150,7 +1153,7 @@ async function rawCreate(name: ProviderName, admit: (box: NativeBox) => void): P
 
 async function initCost(name: ProviderName): Promise<OpResult> {
   const pkg = nativePackages[name];
-  // The adapter's subpath and factory, and options pinned for this name (Microsandbox's tier).
+  // The adapter's subpath and factory, and options pinned for this name (microsandbox's tier).
   const spec = adapterSpec(name);
   const factoryOptions = new Map(Object.entries(spec.pinned));
   const template = templates.get(name);
