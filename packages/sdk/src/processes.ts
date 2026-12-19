@@ -4,7 +4,7 @@ import type { Files } from "./files.js";
 import { encodeChunk, decodePage, decodePrefixWindow } from "./logs.js";
 import { parseLineCursor, parseProcessRecord, parseRestartRecord } from "./core/process-records.js";
 import { SandboxError, invalid, isNotFound, waitDeadlineErrors, type Redactor } from "./errors.js";
-import { setLongTimeout } from "./retry.js";
+import { setLongTimeout, withRetry } from "./retry.js";
 import { defaults, pathOf, chunkRedactor } from "./run.js";
 import { isObject } from "./shared/narrow.js";
 import { quote } from "./shared/shell.js";
@@ -51,7 +51,8 @@ export interface StartOptions {
   env?: Record<string, string>;
   ready?: Readiness;
   readyTimeoutMs?: number;
-  /** Abort startup or readiness wait. If this call already launched the process, it is stopped before rejecting with `aborted`. */
+  /** Abort startup or readiness wait. Stops this launch before rejecting with `aborted`.
+   * A failed stop rejects with `outcome_unknown` instead. */
   signal?: AbortSignal;
 }
 
@@ -116,6 +117,23 @@ function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
 
     if (signal?.aborted) done();
   });
+}
+
+// A delayed wait can arrive between launches, or its exit write can still be
+// in flight when a replacement starts. Serialize that write with record setup
+// across handles, without holding the lock while waiting for readiness or exit.
+const streamWrites = new Map<string, Promise<void>>();
+
+async function updateStreamRecord(key: string, write: () => Promise<void>) {
+  const previous = streamWrites.get(key) ?? Promise.resolve();
+  const current = previous.then(write, write);
+  streamWrites.set(key, current);
+
+  try {
+    await current;
+  } finally {
+    if (streamWrites.get(key) === current) streamWrites.delete(key);
+  }
 }
 
 // Stream providers lack an atomic guest lock, so handles in the same runtime share reservations
@@ -938,6 +956,7 @@ export function makeProcesses(
       }
 
       const dir = nameOf(options.name);
+      const recordKey = JSON.stringify([provider.name, id, dir]);
 
       if (
         streams &&
@@ -999,8 +1018,13 @@ export function makeProcesses(
 
         const isStillOwned = async (): Promise<boolean> => {
           try {
-            const raw = await files.read(`${dir}/spec.json`);
-            const parsed = JSON.parse(raw);
+            // A native exit is reported only once. Retry the read, never the exit writes.
+            const raw = await withRetry(() => files.read(`${dir}/spec.json`), {
+              baseDelayMs: 50,
+              maxDelayMs: 250,
+            });
+
+            const parsed: unknown = JSON.parse(raw);
 
             return isObject(parsed) && "launchId" in parsed && parsed.launchId === launchId;
           } catch {
@@ -1013,17 +1037,20 @@ export function makeProcesses(
           controller?.ready(false);
 
           try {
-            await files.write(`${dir}/spec.json`, spec);
-            await files.write(`${dir}/restart.json`, restart, { mode: 0o600 });
+            await updateStreamRecord(recordKey, async () => {
+              await files.write(`${dir}/spec.json`, spec);
+              await files.write(`${dir}/restart.json`, restart, { mode: 0o600 });
 
-            const priorBase = (await files.exists(`${dir}/base`))
-              ? Number(await files.read(`${dir}/base`)) + (await files.stat(`${dir}/out.log`)).size
-              : 0;
+              const priorBase = (await files.exists(`${dir}/base`))
+                ? Number(await files.read(`${dir}/base`)) +
+                  (await files.stat(`${dir}/out.log`)).size
+                : 0;
 
-            await files.write(`${dir}/out.log`, "");
-            await files.write(`${dir}/base`, String(priorBase));
+              await files.write(`${dir}/out.log`, "");
+              await files.write(`${dir}/base`, String(priorBase));
 
-            if (await files.exists(`${dir}/exit`)) await files.remove(`${dir}/exit`);
+              if (await files.exists(`${dir}/exit`)) await files.remove(`${dir}/exit`);
+            });
           } catch (error) {
             controller?.state("failed");
             controller?.ready(false);
@@ -1180,10 +1207,13 @@ export function makeProcesses(
           void exited
             .then(async (result) => {
               early = result.exitCode ?? 137;
-              filter.flush();
-              await drain();
-              await files.write(`${dir}/exit`, String(result.exitCode ?? 137));
-              controller?.state(result.exitCode === 0 ? "exited" : "failed");
+              await updateStreamRecord(recordKey, async () => {
+                if (!(await isStillOwned())) return;
+                filter.flush();
+                await drain();
+                await files.write(`${dir}/exit`, String(result.exitCode ?? 137));
+                controller?.state(result.exitCode === 0 ? "exited" : "failed");
+              });
             })
             .catch(() => {
               // Do not write a synthetic exit code on a watch/transport error: the process may
@@ -1322,9 +1352,21 @@ export function makeProcesses(
 
         // Stop what this call launched, unless a replacement start already owns the record.
         const abortOwned = async (): Promise<never> => {
-          if (launched && (await isStillOwned()))
-            await handle.stop({ graceMs: 1000 }).catch(() => {});
-          else if (ownedHook) await ownedHook.stop({ graceMs: 1000 }).catch(() => {});
+          try {
+            await withRetry(
+              async () => {
+                if (launched && (await isStillOwned())) await handle.stop({ graceMs: 1000 });
+                else if (ownedHook) await ownedHook.stop({ graceMs: 1000 });
+              },
+              // The stream name stays reserved throughout startup. A shell PID may be reused.
+              { attempts: streams ? 2 : 1 },
+            );
+          } catch (cause) {
+            throw new SandboxError(
+              `Process start cancelled. Could not confirm that ${options.name} stopped. Check processes() before retrying.`,
+              { code: "outcome_unknown", cause },
+            );
+          }
 
           throw new SandboxError("Process start aborted.", { code: "aborted" });
         };
@@ -1452,7 +1494,8 @@ export function makeProcesses(
                   ),
                 );
 
-                if (previewOutcome === "aborted" || startSignal?.aborted) return await abortOwned();
+                // Let cleanup errors escape the preview catch without stopping a second time.
+                if (previewOutcome === "aborted" || startSignal?.aborted) return abortOwned();
                 const access = previewOutcome;
                 controller?.access(access.url);
                 controller?.ready(true);

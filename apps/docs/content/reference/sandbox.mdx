@@ -200,7 +200,7 @@ Starts a background process and resolves when it is ready. Guide: [Processes and
 - `env?: Record<string, string>`
 - `ready?: { port } | { http: { port, path? } } | { log: RegExp }`
 - `readyTimeoutMs?: number`
-- `signal?: AbortSignal`: aborts startup or readiness wait. If this call already launched the process, it stops only that launch before rejecting with `aborted`.
+- `signal?: AbortSignal`: aborts startup or readiness wait. If this call already launched the process, it stops only that launch before rejecting with `aborted`. If the stop fails, `start()` rejects with `outcome_unknown`. Check `box.processes()` before retrying.
 
 `name` may use letters, numbers, `-`, and `_`, up to 128 characters. Throws `process_exited` if the process exits before it is ready.
 
