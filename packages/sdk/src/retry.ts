@@ -87,6 +87,7 @@ export function setLongTimeout(
 
   const schedule = (delay: number) => {
     timer = setTimeout(tick, Math.min(delay, maxTimerMs));
+
     if (options.unref) timer.unref?.();
   };
 

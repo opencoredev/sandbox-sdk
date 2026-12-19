@@ -1018,8 +1018,13 @@ export function makeProcesses(
 
         const isStillOwned = async (): Promise<boolean> => {
           try {
-            const raw = await files.read(`${dir}/spec.json`);
-            const parsed = JSON.parse(raw);
+            // A native exit is reported only once. Retry the read, never the exit writes.
+            const raw = await withRetry(() => files.read(`${dir}/spec.json`), {
+              baseDelayMs: 50,
+              maxDelayMs: 250,
+            });
+
+            const parsed: unknown = JSON.parse(raw);
 
             return isObject(parsed) && "launchId" in parsed && parsed.launchId === launchId;
           } catch {
@@ -1037,7 +1042,8 @@ export function makeProcesses(
               await files.write(`${dir}/restart.json`, restart, { mode: 0o600 });
 
               const priorBase = (await files.exists(`${dir}/base`))
-                ? Number(await files.read(`${dir}/base`)) + (await files.stat(`${dir}/out.log`)).size
+                ? Number(await files.read(`${dir}/base`)) +
+                  (await files.stat(`${dir}/out.log`)).size
                 : 0;
 
               await files.write(`${dir}/out.log`, "");

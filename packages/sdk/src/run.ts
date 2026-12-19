@@ -74,25 +74,29 @@ done
 [ "$(id -u)" = 0 ] && exit 11
 sudo -n sh -c 'for f; do grep -s -q -a -F -e "$0" -- "$f"; c=$?; [ "$c" = 0 ] && exit 10; [ "$c" = 2 ] && [ -d "\${f%/environ}" ] && exit 11; done; exit 0' "$t" $u </dev/null 2>/dev/null`;
 
-// Keep a generation only while a probe or command is in flight. A launch may
-// finish publishing its process after the probe already read an empty list.
-const activity = new Map<string, { active: number; scans: number; launches: number }>();
+// A launch can publish a process and a completed run can leave descendants
+// after an idle scan has already read an empty list.
+const activity = new Map<string, { active: number; scans: number; generation: number }>();
 
 export function trackActivity(provider: string, id: string, kind: "run" | "launch" | "scan") {
   const key = JSON.stringify([provider, id]);
-  const state = activity.get(key) ?? { active: 0, scans: 0, launches: 0 };
+  const state = activity.get(key) ?? { active: 0, scans: 0, generation: 0 };
   activity.set(key, state);
 
   if (kind === "scan") state.scans++;
-  else state.active++;
-  if (kind === "launch") state.launches++;
-  const generation = state.launches;
+  else {
+    state.active++;
+    state.generation++;
+  }
+
+  const generation = state.generation;
 
   return {
-    busy: () => state.active > 0 || state.launches !== generation,
+    busy: () => state.active > 0 || state.generation !== generation,
     finish() {
       if (kind === "scan") state.scans--;
       else state.active--;
+
       if (!state.active && !state.scans) activity.delete(key);
     },
   };

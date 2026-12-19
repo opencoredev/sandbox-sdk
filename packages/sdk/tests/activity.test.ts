@@ -3,9 +3,12 @@ import { expect, test } from "vitest";
 import { connectSandbox, createSandbox, reapSandboxes, SandboxError } from "../src/index.js";
 import { memory } from "../src/memory.js";
 import type { Provider } from "../src/provider.js";
+import { activityScanCommand } from "../src/run.js";
+import { shellProvider } from "./shell-provider.js";
 
 function gate() {
   let open = () => {};
+
   const pending = new Promise<void>((resolve) => {
     open = resolve;
   });
@@ -17,6 +20,7 @@ test("idleOnly skips a launch that completes after the process scan", async () =
   const base = memory();
   const scanned = gate();
   const markers = gate();
+
   const provider: Provider = {
     ...base,
     files: {
@@ -44,12 +48,68 @@ test("idleOnly skips a launch that completes after the process scan", async () =
   expect(await reapSandboxes(provider, { idleOnly: true })).toBe(1);
 });
 
+test("idleOnly discards a scan if a run finishes before its reply", async () => {
+  const base = await shellProvider();
+  const scanned = gate();
+  const reply = gate();
+
+  const provider: Provider = {
+    ...base,
+    procActivity: true,
+    async exec(id, input) {
+      if (input.command !== activityScanCommand) return base.exec(id, input);
+      scanned.open();
+      await reply.pending;
+
+      return { exitCode: 0, timedOut: false };
+    },
+  };
+
+  await using box = await createSandbox(provider);
+  const sweep = reapSandboxes(provider, { idleOnly: true });
+  await scanned.pending;
+  // The command shell can finish while a tagged descendant remains alive.
+  const result = await box.run("sleep .2 >/dev/null 2>&1 &");
+  reply.open();
+  expect(result.ok).toBe(true);
+  expect(await sweep).toBe(0);
+});
+
+test("a transient launch record read failure preserves the process exit and logs", async () => {
+  const base = memory();
+  let interrupted = false;
+
+  const provider: Provider = {
+    ...base,
+    files: {
+      ...base.files,
+      async read(id, path) {
+        if (!interrupted && path.endsWith("/spec.json")) {
+          interrupted = true;
+          throw new SandboxError("Read unavailable", { code: "unavailable", retryable: true });
+        }
+
+        return base.files.read(id, path);
+      },
+    },
+  };
+
+  await using box = await createSandbox(provider);
+  const task = await box.start("echo finished", { name: "task" });
+  await expect(task.wait({ timeoutMs: 1500 })).resolves.toMatchObject({ exitCode: 0 });
+  expect(interrupted).toBe(true);
+  expect((await task.logs()).text).toContain("finished");
+  const next = await box.start("true", { name: "task" });
+  await expect(next.wait({ timeoutMs: 1500 })).resolves.toMatchObject({ exitCode: 0 });
+});
+
 for (const reconnect of [false, true]) {
   test(`a delayed exit cannot stop a replacement (reconnect=${reconnect})`, async () => {
     const base = memory();
     const reply = gate();
     let launches = 0;
     let stops = 0;
+
     const provider: Provider = {
       ...base,
       async startProcess(id, input) {
@@ -99,6 +159,7 @@ for (const persistent of [false, true]) {
     const base = memory();
     const controller = new AbortController();
     let attempts = 0;
+
     const provider: Provider = {
       ...base,
       async startProcess(id, input) {
@@ -110,6 +171,7 @@ for (const persistent of [false, true]) {
           ...hook,
           async stop(options) {
             attempts++;
+
             if (persistent || attempts === 1)
               throw new SandboxError("Stop unavailable", { code: "unavailable", retryable: true });
             await hook.stop(options);
@@ -128,6 +190,7 @@ for (const persistent of [false, true]) {
 
 test("usage counts streamed output once even when the command rejects", async () => {
   const received = gate();
+
   const provider: Provider = {
     ...memory(),
     async exec(_id, input) {
@@ -154,6 +217,7 @@ test("replacement cannot race an old exit write already in flight", async () => 
   const notify = gate();
   const write = gate();
   let delaying = false;
+
   const provider: Provider = {
     ...base,
     files: {
@@ -197,6 +261,7 @@ test("cancelling preview readiness does not retry a non-retryable stop", async (
   const base = memory();
   const controller = new AbortController();
   let attempts = 0;
+
   const provider: Provider = {
     ...base,
     async previewUrl(id, port) {
