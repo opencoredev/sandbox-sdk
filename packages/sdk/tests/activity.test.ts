@@ -1,0 +1,225 @@
+import { setImmediate } from "node:timers/promises";
+import { expect, test } from "vitest";
+import { connectSandbox, createSandbox, reapSandboxes, SandboxError } from "../src/index.js";
+import { memory } from "../src/memory.js";
+import type { Provider } from "../src/provider.js";
+
+function gate() {
+  let open = () => {};
+  const pending = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+
+  return { pending, open };
+}
+
+test("idleOnly skips a launch that completes after the process scan", async () => {
+  const base = memory();
+  const scanned = gate();
+  const markers = gate();
+  const provider: Provider = {
+    ...base,
+    files: {
+      ...base.files,
+      async list(id, path) {
+        if (path.endsWith("/runs")) await markers.pending;
+
+        try {
+          return await base.files.list(id, path);
+        } finally {
+          if (path.endsWith("/procs")) scanned.open();
+        }
+      },
+    },
+  };
+
+  await using box = await createSandbox(provider);
+  const sweep = reapSandboxes(provider, { idleOnly: true });
+  await scanned.pending;
+  const task = await box.start("sleep 30", { name: "busy" });
+  markers.open();
+  expect(await sweep).toBe(0);
+  expect(await box.processes()).toMatchObject([{ name: "busy", status: "running" }]);
+  await task.stop();
+  expect(await reapSandboxes(provider, { idleOnly: true })).toBe(1);
+});
+
+for (const reconnect of [false, true]) {
+  test(`a delayed exit cannot stop a replacement (reconnect=${reconnect})`, async () => {
+    const base = memory();
+    const reply = gate();
+    let launches = 0;
+    let stops = 0;
+    const provider: Provider = {
+      ...base,
+      async startProcess(id, input) {
+        if (!base.startProcess) throw new Error("Expected a native process");
+        const hook = await base.startProcess(id, input);
+        const first = ++launches === 1;
+
+        return {
+          ...hook,
+          async wait() {
+            const result = await hook.wait();
+
+            if (first) await reply.pending;
+
+            return result;
+          },
+          async stop(options) {
+            stops++;
+            await hook.stop(options);
+          },
+        };
+      },
+    };
+
+    await using box = await createSandbox(provider);
+    const first = await box.start("sleep 30", { name: "task" });
+    await first.stop();
+    const client = reconnect ? await connectSandbox(provider, box.id) : box;
+
+    try {
+      const next = await client.start("sleep 30", { name: "task" });
+      reply.open();
+      // Allow the in-memory wait continuation and its file operations to settle.
+      await setImmediate();
+      const after = await client.processes();
+      await next.stop();
+      expect(stops).toBe(2);
+      expect(after).toMatchObject([{ name: "task", status: "running" }]);
+    } finally {
+      if (reconnect) await client.close();
+    }
+  });
+}
+
+for (const persistent of [false, true]) {
+  test(`aborted launch retries a transient stop and reports uncertainty (persistent=${persistent})`, async () => {
+    const base = memory();
+    const controller = new AbortController();
+    let attempts = 0;
+    const provider: Provider = {
+      ...base,
+      async startProcess(id, input) {
+        if (!base.startProcess) throw new Error("Expected a native process");
+        const hook = await base.startProcess(id, input);
+        controller.abort();
+
+        return {
+          ...hook,
+          async stop(options) {
+            attempts++;
+            if (persistent || attempts === 1)
+              throw new SandboxError("Stop unavailable", { code: "unavailable", retryable: true });
+            await hook.stop(options);
+          },
+        };
+      },
+    };
+
+    await using box = await createSandbox(provider);
+    const start = box.start("sleep 30", { name: "task", signal: controller.signal });
+    await expect(start).rejects.toMatchObject({ code: persistent ? "outcome_unknown" : "aborted" });
+    expect(attempts).toBe(2);
+    expect(await box.processes()).toMatchObject([{ status: persistent ? "running" : "failed" }]);
+  });
+}
+
+test("usage counts streamed output once even when the command rejects", async () => {
+  const received = gate();
+  const provider: Provider = {
+    ...memory(),
+    async exec(_id, input) {
+      input.onChunk({ stream: "stdout", text: "hi\n" });
+      input.onChunk({ stream: "stderr", text: "€" });
+      await received.pending;
+      throw new SandboxError("Stream dropped", { code: "unavailable" });
+    },
+  };
+
+  await using box = await createSandbox(provider);
+  const run = box.run("example");
+  const output = run[Symbol.asyncIterator]();
+  expect((await output.next()).value).toEqual({ stream: "stdout", text: "hi\n" });
+  expect((await output.next()).value).toEqual({ stream: "stderr", text: "€" });
+  received.open();
+  await expect(Promise.resolve(run)).rejects.toMatchObject({ code: "unavailable" });
+  await expect(output.next()).rejects.toMatchObject({ code: "unavailable" });
+  expect((await box.usage()).bytesOut).toBe(6);
+});
+
+test("replacement cannot race an old exit write already in flight", async () => {
+  const base = memory();
+  const notify = gate();
+  const write = gate();
+  let delaying = false;
+  const provider: Provider = {
+    ...base,
+    files: {
+      ...base.files,
+      async write(id, path, data, options) {
+        if (delaying && path.endsWith("/exit")) await write.pending;
+        await base.files.write(id, path, data, options);
+      },
+    },
+    async startProcess(id, input) {
+      if (!base.startProcess) throw new Error("Expected a native process");
+      const hook = await base.startProcess(id, input);
+
+      return {
+        ...hook,
+        async wait() {
+          const result = await hook.wait();
+          await notify.pending;
+
+          return result;
+        },
+      };
+    },
+  };
+
+  await using box = await createSandbox(provider);
+  const task = await box.start("sleep 30", { name: "task" });
+  await task.stop();
+  delaying = true;
+  notify.open();
+  await setImmediate();
+  const replacement = box.start("sleep 30", { name: "task" });
+  await setImmediate();
+  write.open();
+  const next = await replacement;
+  expect(await box.processes()).toMatchObject([{ status: "running" }]);
+  await next.stop();
+});
+
+test("cancelling preview readiness does not retry a non-retryable stop", async () => {
+  const base = memory();
+  const controller = new AbortController();
+  let attempts = 0;
+  const provider: Provider = {
+    ...base,
+    async previewUrl(id, port) {
+      controller.abort();
+
+      return base.previewUrl(id, port);
+    },
+    async startProcess(id, input) {
+      if (!base.startProcess) throw new Error("Expected a native process");
+      const hook = await base.startProcess(id, input);
+
+      return {
+        ...hook,
+        async stop() {
+          attempts++;
+          throw new SandboxError("Stop refused", { code: "auth" });
+        },
+      };
+    },
+  };
+
+  await using box = await createSandbox(provider);
+  const start = box.start("sleep 30", { ready: { port: 8080 }, signal: controller.signal });
+  await expect(start).rejects.toMatchObject({ code: "outcome_unknown" });
+  expect(attempts).toBe(1);
+});
