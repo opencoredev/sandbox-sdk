@@ -104,7 +104,7 @@ export function peerCause(cause: unknown, redact: (text: string) => string) {
 }
 
 /**
- * Every `MicrosandboxErrorCode` the `@microsandbox/remote` 0.8.6 peer declares (`@microsandbox/core/dist/errors.d.ts`). Only these
+ * Every `MicrosandboxErrorCode` the `@microsandbox/remote` 0.8.7 peer declares (`@microsandbox/core/dist/errors.d.ts`). Only these
  * reach a message: a `code` is read off whatever the peer threw, so any other string is untrusted text.
  */
 const knownPeerCodes: ReadonlySet<string> = new Set([

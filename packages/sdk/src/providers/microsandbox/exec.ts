@@ -6,7 +6,7 @@
 import type { ExecInput, ExecResult } from "../../provider.js";
 import { fail, peerCause, peerCode, peerError } from "./errors.js";
 
-/** `ExecOptionsBuilder` (`@microsandbox/remote` 0.8.6), as far as the adapter configures it. */
+/** `ExecOptionsBuilder` (`@microsandbox/remote` 0.8.7), as far as the adapter configures it. */
 export interface PeerExecOptions {
   args(args: string[]): this;
   cwd(cwd: string): this;
