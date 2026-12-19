@@ -75,11 +75,20 @@ const maxTimerMs = 2_147_483_647;
  * Schedules `fn` after `ms` without overflowing 32-bit signed Node/Bun timers (which would clamp
  * delays >= 2^31 ms to 1 ms). Returns a cancel function.
  */
-export function setLongTimeout(fn: () => void, ms: number): () => void {
+export function setLongTimeout(
+  fn: () => void,
+  ms: number,
+  options: { unref?: boolean } = {},
+): () => void {
   const safeMs = Number.isFinite(ms) && ms > 0 ? ms : 0;
   const deadline = Date.now() + safeMs;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let cancelled = false;
+
+  const schedule = (delay: number) => {
+    timer = setTimeout(tick, Math.min(delay, maxTimerMs));
+    if (options.unref) timer.unref?.();
+  };
 
   const tick = () => {
     if (cancelled) return;
@@ -92,10 +101,10 @@ export function setLongTimeout(fn: () => void, ms: number): () => void {
       return;
     }
 
-    timer = setTimeout(tick, Math.min(left, maxTimerMs));
+    schedule(left);
   };
 
-  timer = setTimeout(tick, Math.min(safeMs, maxTimerMs));
+  schedule(safeMs);
 
   return () => {
     cancelled = true;

@@ -74,31 +74,27 @@ done
 [ "$(id -u)" = 0 ] && exit 11
 sudo -n sh -c 'for f; do grep -s -q -a -F -e "$0" -- "$f"; c=$?; [ "$c" = 0 ] && exit 10; [ "$c" = 2 ] && [ -d "\${f%/environ}" ] && exit 11; done; exit 0' "$t" $u </dev/null 2>/dev/null`;
 
-// Guest markers cover independent SDK clients after launch. This registry also
-// covers transport setup/queueing before the guest can publish its marker.
-const activeRuns = new Map<string, Map<string, number>>();
+// Keep a generation only while a probe or command is in flight. A launch may
+// finish publishing its process after the probe already read an empty list.
+const activity = new Map<string, { active: number; scans: number; launches: number }>();
 
-export const isRunActive = (provider: string, id: string) =>
-  (activeRuns.get(provider)?.get(id) ?? 0) > 0;
+export function trackActivity(provider: string, id: string, kind: "run" | "launch" | "scan") {
+  const key = JSON.stringify([provider, id]);
+  const state = activity.get(key) ?? { active: 0, scans: 0, launches: 0 };
+  activity.set(key, state);
 
-function trackRun(provider: string, id: string) {
-  let runs = activeRuns.get(provider);
+  if (kind === "scan") state.scans++;
+  else state.active++;
+  if (kind === "launch") state.launches++;
+  const generation = state.launches;
 
-  if (!runs) {
-    runs = new Map();
-    activeRuns.set(provider, runs);
-  }
-
-  const counts = runs;
-  counts.set(id, (counts.get(id) ?? 0) + 1);
-
-  return () => {
-    const count = (counts.get(id) ?? 1) - 1;
-
-    if (count) counts.set(id, count);
-    else counts.delete(id);
-
-    if (!counts.size) activeRuns.delete(provider);
+  return {
+    busy: () => state.active > 0 || state.launches !== generation,
+    finish() {
+      if (kind === "scan") state.scans--;
+      else state.active--;
+      if (!state.active && !state.scans) activity.delete(key);
+    },
   };
 }
 
@@ -300,7 +296,7 @@ export function makeRun(
   id: string,
   redactor: Redactor,
   baseEnv: Record<string, string>,
-  count: (bytes: number) => void,
+  count: (bytes: number, resolved: boolean) => void,
   guard: () => void | Promise<void> = () => {},
   onFinish?: (observation: RunObservation) => void,
 ) {
@@ -344,7 +340,7 @@ export function makeRun(
         const cancelTimer = setLongTimeout(abort, timeoutMs);
         const activePath = `/tmp/.sandbox-sdk/runs/${crypto.randomUUID()}`;
         let completed = false;
-        const finish = trackRun(provider.name, id);
+        const { finish } = trackActivity(provider.name, id, "run");
 
         const interleaved = chunkRedactor(
           redactor,
@@ -360,7 +356,7 @@ export function makeRun(
           interleaved.push(chunk);
         });
 
-        let outcome: RunResult;
+        let outcome: RunResult | undefined;
 
         try {
           if (timedOut) controller.abort();
@@ -398,7 +394,6 @@ export function makeRun(
           timedOut ||= result.timedOut;
           filter.flush();
           interleaved.flush();
-          count(stdout.total + stderr.total);
 
           outcome = {
             ok: !timedOut && result.exitCode === 0,
@@ -424,6 +419,7 @@ export function makeRun(
           bus.fail(mapped);
           throw mapped;
         } finally {
+          count(stdout.total + stderr.total, outcome !== undefined);
           cancelTimer();
           options.signal?.removeEventListener("abort", abort);
 

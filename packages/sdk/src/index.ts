@@ -528,7 +528,7 @@ export async function reapSandboxes(
     (!Number.isFinite(options.olderThanMs) || options.olderThanMs < 0)
   )
     invalid("olderThanMs must be non-negative");
-  const isActive = options.idleOnly ? (await import("./run.js")).isRunActive : () => false;
+  const track = options.idleOnly ? (await import("./run.js")).trackActivity : undefined;
   const checkActivity = options.idleOnly ? (await import("./reap.js")).sandboxActivity : undefined;
   const minAge = options.olderThanMs ?? 0;
   let count = 0;
@@ -537,21 +537,25 @@ export async function reapSandboxes(
     for (const info of await listSandboxes(provider, options)) {
       if (Date.now() - info.createdAt < minAge) continue;
 
-      if (checkActivity) {
-        if (isActive(provider.name, info.id)) continue;
-        const activity = await checkActivity(provider, info.id);
+      if (checkActivity && track) {
+        const scan = track(provider.name, info.id, "scan");
 
-        // Already gone counts as reaped.
-        if (activity === "gone") {
-          count++;
-          continue;
+        try {
+          if (scan.busy()) continue;
+          const activity = await checkActivity(provider, info.id);
+
+          // Already gone counts as reaped.
+          if (activity === "gone") {
+            count++;
+            continue;
+          }
+
+          if (activity === "busy" || scan.busy()) continue;
+        } finally {
+          scan.finish();
         }
-
-        if (activity === "busy") continue;
       }
 
-      // A run from this realm may have started while the sandbox was inspected.
-      if (isActive(provider.name, info.id)) continue;
       forgetSandbox(provider, info.id);
 
       try {

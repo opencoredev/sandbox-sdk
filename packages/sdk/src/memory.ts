@@ -43,8 +43,8 @@ interface Machine {
   nextPid: number;
   active: Set<AbortController>;
   idleTimeoutMs?: number;
-  idleTimer?: ReturnType<typeof setTimeout>;
-  lifetimeTimer?: ReturnType<typeof setTimeout>;
+  cancelIdleTimer?: () => void;
+  cancelLifetimeTimer?: () => void;
 }
 
 export interface MemoryOptions {
@@ -78,12 +78,15 @@ export function memory(options: MemoryOptions = {}): Provider<MemoryNative, "net
     if (!value) throw fail(`Sandbox ${id} not found`, "not_found");
 
     if (value.idleTimeoutMs) {
-      clearTimeout(value.idleTimer);
-      value.idleTimer = setTimeout(() => {
-        if (value.active.size) machine(id);
-        else void provider.destroy(id);
-      }, value.idleTimeoutMs);
-      value.idleTimer.unref?.();
+      value.cancelIdleTimer?.();
+      value.cancelIdleTimer = setLongTimeout(
+        () => {
+          if (value.active.size) machine(id);
+          else void provider.destroy(id);
+        },
+        value.idleTimeoutMs,
+        { unref: true },
+      );
     }
 
     return value;
@@ -653,10 +656,9 @@ export function memory(options: MemoryOptions = {}): Provider<MemoryNative, "net
 
       if (input.timeoutMs) {
         const m = machine(id);
-        m.lifetimeTimer = setTimeout(() => {
-          void provider.destroy(id);
-        }, input.timeoutMs);
-        m.lifetimeTimer.unref?.();
+        m.cancelLifetimeTimer = setLongTimeout(() => void provider.destroy(id), input.timeoutMs, {
+          unref: true,
+        });
       }
 
       mkdir(id, "/workspace");
@@ -683,8 +685,8 @@ export function memory(options: MemoryOptions = {}): Provider<MemoryNative, "net
       const m = machines.get(id);
 
       if (!m) return;
-      clearTimeout(m.idleTimer);
-      clearTimeout(m.lifetimeTimer);
+      m.cancelIdleTimer?.();
+      m.cancelLifetimeTimer?.();
 
       for (const controller of m.active) controller.abort();
 
