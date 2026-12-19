@@ -1,0 +1,5 @@
+---
+"@opencoredev/sandbox-sdk": minor
+---
+
+Switch the microsandbox provider adapter's optional peer dependency from `microsandbox` to `@microsandbox/remote` (`^0.8.6`), which drops the local hypervisor binary and properly declares platform `optionalDependencies` across all five targets so no manual platform-package workaround is required.

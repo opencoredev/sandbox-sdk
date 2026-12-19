@@ -2,7 +2,7 @@
 title: Compare providers
 sidebar:
   label: Compare providers
-description: Compare Local with Docker or agentOS, E2B, Vercel Sandbox, Modal, Baseten, Beam, Daytona, Upstash Box, Railway, Boat, Sandboxer, Luxor, Superserve, boxd, Freestyle, Instabox, Archil, Maritime, Styne, Microsandbox, Buddy, Agent 37, and Memory side by side. Factories, credentials, and what each one is best for.
+description: Compare Local with Docker or agentOS, E2B, Vercel Sandbox, Modal, Baseten, Beam, Daytona, Upstash Box, Railway, Boat, Sandboxer, Luxor, Superserve, boxd, Freestyle, Instabox, Archil, Maritime, Styne, microsandbox, Buddy, Agent 37, and Memory side by side. Factories, credentials, and what each one is best for.
 ---
 
 A provider is where sandboxes actually run. You pick one by importing its factory from a subpath and passing it to `createSandbox`. The rest of your code stays the same when you switch.
@@ -37,7 +37,7 @@ Not sure where to start? [Choose a provider](/getting-started/choose-a-provider)
 | <img src="/integrations/buddy.svg" alt="" /> [Buddy](/providers/buddy)                      | `buddy()` from `/buddy`               | `BUDDY_TOKEN`, `BUDDY_WORKSPACE`                               | Exact keys, persistent VMs, Basic-auth previews, snapshots          |
 | <img src="/integrations/agent37.svg" alt="" /> [Agent 37](/providers/agent37)               | `agent37()` from `/agent37`           | `AGENT37_API_KEY`                                              | Per-minute instances that sleep with memory, signed previews, forks |
 | <img src="/integrations/styne.svg" alt="" /> [Styne](/providers/styne)                      | `styne()` from `/styne`               | `STYNE_API_KEY`                                                | Fast microVM starts, memory pause, named snapshots                  |
-| <img src="/integrations/microsandbox.svg" alt="" /> [Microsandbox](/providers/microsandbox) | `microsandbox()` from `/microsandbox` | `MSB_API_KEY`                                                  | Standard or shared microVMs, root disk sizes, disk snapshots        |
+| <img src="/integrations/microsandbox.svg" alt="" /> [microsandbox](/providers/microsandbox) | `microsandbox()` from `/microsandbox` | `MSB_API_KEY`                                                  | Standard or shared microVMs, root disk sizes, disk snapshots        |
 | <img src="/integrations/daytona.svg" alt="" /> [Daytona](/providers/daytona)                | `daytona()` from `/daytona`           | `DAYTONA_API_KEY`                                              | Custom sizes, idle auto-stop                                        |
 | <img src="/integrations/upstash.svg" alt="" /> [Upstash Box](/providers/upstash)            | `upstash()` from `/upstash`           | `UPSTASH_BOX_API_KEY`                                          | Durable state, filesystem snapshots                                 |
 | <img src="/integrations/railway.svg" alt="" /> [Railway](/providers/railway)                | `railway()` from `/railway`           | `RAILWAY_API_TOKEN`, `RAILWAY_ENVIRONMENT_ID`                  | Ephemeral VMs, filesystem checkpoints                               |
@@ -95,7 +95,7 @@ Exact providers guarantee that concurrent `createSandbox` calls with the same `k
   <Card title="Styne" href="/providers/styne" icon="/integrations/styne.svg">
     MicroVMs that start in a fraction of a second, pause with memory, and save named snapshots.
   </Card>
-  <Card title="Microsandbox" href="/providers/microsandbox" icon="/integrations/microsandbox.svg">
+  <Card title="microsandbox" href="/providers/microsandbox" icon="/integrations/microsandbox.svg">
     MicroVMs on standard or shared compute, with root disk sizes, host allow lists, public preview
     URLs, and disk snapshots.
   </Card>

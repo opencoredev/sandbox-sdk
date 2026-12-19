@@ -1,5 +1,5 @@
 /**
- * Microsandbox Cloud (https://microsandbox.dev) microVM sandboxes. Sources, retrieved 2026-11-24:
+ * microsandbox Cloud (https://microsandbox.dev) microVM sandboxes. Sources, retrieved 2026-11-24:
  * https://api.microsandbox.dev/docs/openapi.json, https://docs.microsandbox.dev/llms-full.txt, and the
  * official SDK's cloud client and wire types (github.com/superradcompany/microsandbox,
  * `sdk/rust/lib/context/cloud/*.rs`, `packages/microsandbox-types/rust/lib/cloud/services.rs`).
@@ -7,7 +7,7 @@
  * Two paths. The control plane (`https://api.microsandbox.dev/v1`, `Authorization: Bearer <key>`) creates,
  * reads, lists, starts, stops, snapshots and deletes sandboxes and owns Services (public port URLs), all
  * over `fetch`. Commands and files go through the guest agent, whose protocol only the optional peer
- * `microsandbox` speaks (a native addon): the adapter reaches it through a `RemoteContext` it builds with
+ * `@microsandbox/remote` speaks (a native addon): the adapter reaches it through a `RemoteContext` it builds with
  * its own key and URL, never the peer's process-wide defaults.
  */
 import { randomUUID } from "node:crypto";
@@ -85,7 +85,7 @@ export type {
   PeerSandbox as MicrosandboxPeerSandbox,
 } from "./exec.js";
 
-/** Microsandbox's API surface on `box.native` and `provider.api`: the control plane, `/v1` on the API host. */
+/** microsandbox's API surface on `box.native` and `provider.api`: the control plane, `/v1` on the API host. */
 export type MicrosandboxPlane = "control";
 
 export type MicrosandboxCapability = "size" | "snapshot" | "snapshot-delete" | "network-policy";
@@ -144,7 +144,7 @@ export interface MicrosandboxOptions {
   baseUrl?: string;
   /**
    * Compute tier of new sandboxes and snapshot restores: `"standard"` (dedicated CPU, which
-   * Microsandbox Cloud now calls `"performance"`; both names are accepted and the provider reports
+   * microsandbox Cloud now calls `"performance"`; both names are accepted and the provider reports
    * `"standard"`) or `"shared"`. When set, a create whose sandbox comes back on another tier is deleted
    * and refused, and `list()` and `find()` see only sandboxes on this tier. Default: the account's
    * default.
@@ -159,7 +159,7 @@ export interface MicrosandboxOptions {
   /** See {@link MicrosandboxHooks}. Also settable later with `provider.setAttemptHooks`. */
   hooks?: MicrosandboxHooks;
   /**
-   * How to load the `microsandbox` package. Default: `() => import("microsandbox")`. Pass your own
+   * How to load the `@microsandbox/remote` package. Default: `() => import("@microsandbox/remote")`. Pass your own
    * import when a bundler needs it spelled out, or a stand-in for tests.
    */
   peer?: () => Promise<MicrosandboxModule>;
@@ -168,16 +168,16 @@ export interface MicrosandboxOptions {
 }
 
 /** The npm package the adapter loads for commands and files, and that `native.sdk()` binds. */
-const sdkPackage = "microsandbox";
+const sdkPackage = "@microsandbox/remote";
 
-/** What `native.sdk()` needs from `microsandbox`: its `RemoteContext`. */
+/** What `native.sdk()` needs from `@microsandbox/remote`: its `RemoteContext`. */
 export interface MicrosandboxSdkModule {
   RemoteContext: new (options: PeerContextOptions) => {
     readonly sandboxes: { get(name: string): Promise<object> };
   };
 }
 
-/** `box.native.sdk(() => import("microsandbox"))`: a `RemoteContext` with this adapter's key, and the sandbox from `context.sandboxes.get`. */
+/** `box.native.sdk(() => import("@microsandbox/remote"))`: a `RemoteContext` with this adapter's key, and the sandbox from `context.sandboxes.get`. */
 export type MicrosandboxSandboxSdk = <M extends MicrosandboxSdkModule>(
   load: () => Promise<M>,
 ) => Promise<{
@@ -185,12 +185,12 @@ export type MicrosandboxSandboxSdk = <M extends MicrosandboxSdkModule>(
   sandbox: Awaited<ReturnType<InstanceType<M["RemoteContext"]>["sandboxes"]["get"]>>;
 }>;
 
-/** `provider.api.sdk(() => import("microsandbox"))`: a `RemoteContext` with this adapter's key. */
+/** `provider.api.sdk(() => import("@microsandbox/remote"))`: a `RemoteContext` with this adapter's key. */
 export type MicrosandboxClientSdk = <M extends MicrosandboxSdkModule>(
   load: () => Promise<M>,
 ) => Promise<InstanceType<M["RemoteContext"]>>;
 
-/** `box.native`: Microsandbox's control plane with this adapter's key, `{id}` bound to the sandbox. */
+/** `box.native`: microsandbox's control plane with this adapter's key, `{id}` bound to the sandbox. */
 export type MicrosandboxNative = NativeApi<MicrosandboxPlane, MicrosandboxSandboxSdk>;
 
 export type MicrosandboxProvider = Provider<MicrosandboxNative, MicrosandboxCapability> & {
@@ -382,7 +382,7 @@ function seconds(ms: number, option: string, min: number) {
 /** Run once in a new sandbox, also one restored from a snapshot: the SDK works in /workspace. */
 const setupCommand = "mkdir -p /workspace";
 
-/** @internal The adapter behind `microsandbox()`. `load` imports `microsandbox`; tests pass a fixture. */
+/** @internal The adapter behind `microsandbox()`. `load` imports `@microsandbox/remote`; tests pass a fixture. */
 export function createMicrosandboxProvider(
   options: MicrosandboxOptions,
   load: () => Promise<MicrosandboxModule>,
@@ -458,7 +458,7 @@ export function createMicrosandboxProvider(
 
   const http = createHttpClient<MicrosandboxPlane>({
     provider: name,
-    label: "Microsandbox",
+    label: "microsandbox",
     planes: {
       // The cloud never redirects a write; following one could send it twice.
       control: {
@@ -472,7 +472,7 @@ export function createMicrosandboxProvider(
     timeoutMs: requestTimeoutMs,
     secrets,
     credentialPatterns: leakPatterns,
-    authHint: "Set MSB_API_KEY to a valid Microsandbox organization API key.",
+    authHint: "Set MSB_API_KEY to a valid microsandbox organization API key.",
     mapError,
   });
 
@@ -497,7 +497,7 @@ export function createMicrosandboxProvider(
   let peerContext: Promise<PeerContext> | undefined;
 
   /**
-   * The `microsandbox` `RemoteContext` for this adapter's key, URL and tier, built once. A missing peer, or
+   * The `@microsandbox/remote` `RemoteContext` for this adapter's key, URL and tier, built once. A missing peer, or
    * one whose native addon cannot load (a bundle that inlined it, optional dependencies omitted), fails
    * here with `unavailable` naming the fix. `create` calls this before sending anything.
    */
@@ -513,7 +513,7 @@ export function createMicrosandboxProvider(
         // failing to load where it was put (a CommonJS bundle that inlined it has no import.meta.url).
         if (error instanceof SandboxError) throw error;
 
-        throw fail(`microsandbox could not load. ${nativeHint}`, "unavailable", {
+        throw fail(`${sdkPackage} could not load. ${nativeHint}`, "unavailable", {
           hint: nativeHint,
           cause: peerCause(error, peerRedact),
         });
@@ -525,7 +525,7 @@ export function createMicrosandboxProvider(
         if (error instanceof SandboxError) throw error;
 
         throw fail(
-          `microsandbox loaded, but its RemoteContext could not start. ${nativeHint}`,
+          `${sdkPackage} loaded, but its RemoteContext could not start. ${nativeHint}`,
           "unavailable",
           { hint: nativeHint, cause: peerCause(error, peerRedact) },
         );
@@ -537,7 +537,7 @@ export function createMicrosandboxProvider(
     try {
       const loaded = await orStop(pending, createDeadline(requestTimeoutMs).signal);
 
-      if (loaded === "stop") throw fail("microsandbox did not load in time", "timeout");
+      if (loaded === "stop") throw fail(`${sdkPackage} did not load in time`, "timeout");
 
       return loaded;
     } catch (error) {
@@ -721,7 +721,7 @@ export function createMicrosandboxProvider(
   }
 
   /**
-   * Reads sandbox `id` until it answers 404: Microsandbox accepts a DELETE before it finishes, and the
+   * Reads sandbox `id` until it answers 404: microsandbox accepts a DELETE before it finishes, and the
    * sandbox stays readable, and findable by key, until then. `outcome_unknown` when it still reads at
    * `deadline`.
    */
@@ -1168,7 +1168,7 @@ export function createMicrosandboxProvider(
       await destroy(id);
     } catch {
       const why =
-        cause instanceof SandboxError ? ` (${cause.message.replace(/^Microsandbox: /, "")})` : "";
+        cause instanceof SandboxError ? ` (${cause.message.replace(/^microsandbox: /, "")})` : "";
 
       throw fail(
         `the sandbox was created but did not finish setting up${why}, and it could not be confirmed deleted. Delete it before retrying`,

@@ -213,9 +213,9 @@ export const CLI_PROVIDERS: readonly CliProviderSpec[] = [
   },
   {
     name: "microsandbox",
-    label: "Microsandbox",
+    label: "microsandbox",
     subpath: "@opencoredev/sandbox-sdk/microsandbox",
-    peer: "microsandbox",
+    peer: "@microsandbox/remote",
     credentialGroups: [["MSB_API_KEY"]],
     optionalEnv: ["MSB_API_URL"],
     load: async () => (await import("../providers/microsandbox/index.js")).microsandbox(),

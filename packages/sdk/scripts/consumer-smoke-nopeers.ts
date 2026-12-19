@@ -274,10 +274,10 @@ try {
   assert.ok((await api.sdk(async () => ({ FakeClient }))) instanceof FakeClient);
   await assert.rejects(native.sdk(async () => ({ Other: FakeClient })), error => error instanceof SandboxError && error.code === "invalid_argument");
 
-  // Microsandbox runs commands through its peer: without it, create refuses before sending anything.
+  // microsandbox runs commands through its peer: without it, create refuses before sending anything.
   const { microsandbox } = await import("${pkg.name}/microsandbox");
   const sent = seen.length;
-  await assert.rejects(createSandbox(microsandbox({ apiKey: "msb_smoke_key_0123456789", baseUrl: base })), error => error instanceof SandboxError && error.code === "unavailable" && error.message.includes("Install microsandbox") && !JSON.stringify([error.message, error.hint, String(error.cause)]).includes("msb_smoke_key_0123456789"));
+  await assert.rejects(createSandbox(microsandbox({ apiKey: "msb_smoke_key_0123456789", baseUrl: base })), error => error instanceof SandboxError && error.code === "unavailable" && error.message.includes("Install @microsandbox/remote") && !JSON.stringify([error.message, error.hint, String(error.cause)]).includes("msb_smoke_key_0123456789"));
   assert.equal(seen.length, sent, "microsandbox sends nothing without its peer");
   console.log("microsandbox refuses without its peer");
 
@@ -371,7 +371,7 @@ await build({
   outdir: bundleDir,
   logLevel: "error",
   // Peers stay external, as a consumer that installs one keeps it; none is installed here.
-  external: ["microsandbox"],
+  external: ["@microsandbox/remote"],
   banner: {
     js: 'import { createRequire } from "node:module"; const require = createRequire(import.meta.url);',
   },

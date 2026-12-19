@@ -26,9 +26,12 @@ export type {
 } from "./provider.js";
 
 /**
- * Microsandbox Cloud (https://microsandbox.dev) microVM sandboxes. The control plane is plain REST; commands
- * and files go through the optional peer `microsandbox`, which `create` loads before allocating anything.
+ * microsandbox Cloud (https://microsandbox.dev) microVM sandboxes. The control plane is plain REST; commands
+ * and files go through the optional peer `@microsandbox/remote`, which `create` loads before allocating anything.
  */
 export function microsandbox(options: MicrosandboxOptions = {}): MicrosandboxProvider {
-  return createMicrosandboxProvider(options, options.peer ?? (() => import("microsandbox")));
+  return createMicrosandboxProvider(
+    options,
+    options.peer ?? (() => import("@microsandbox/remote")),
+  );
 }

@@ -170,14 +170,14 @@ class ScriptedHandle implements PeerExecHandle {
 describe("peer gate (fail before allocate)", () => {
   test("a missing peer is unavailable, names the install, and sends nothing", async () => {
     const p = createMicrosandboxProvider({ apiKey, baseUrl: fake.url }, async () => {
-      throw Object.assign(new Error("Cannot find package 'microsandbox' imported from x"), {
+      throw Object.assign(new Error("Cannot find package '@microsandbox/remote' imported from x"), {
         code: "ERR_MODULE_NOT_FOUND",
       });
     });
 
     await expect(p.create({ labels: {} })).rejects.toMatchObject({
       code: "unavailable",
-      message: expect.stringContaining("Install microsandbox"),
+      message: expect.stringContaining("Install @microsandbox/remote"),
     });
     expect(fake.requests).toEqual([]);
   });
@@ -197,7 +197,7 @@ describe("peer gate (fail before allocate)", () => {
 
     const error = await rejection(p.create({ labels: {} }));
     expect(error).toMatchObject({ code: "unavailable" });
-    expect(String(error.message)).toContain("Keep microsandbox external");
+    expect(String(error.message)).toContain("Keep @microsandbox/remote external");
     expect(JSON.stringify([String(error), error.cause])).not.toContain("msb_secret_in_path_123456");
     expect(fake.requests).toEqual([]);
   });
@@ -209,11 +209,11 @@ describe("peer gate (fail before allocate)", () => {
 
     const error = await rejection(p.create({ labels: {} }));
     expect(error).toMatchObject({ code: "unavailable" });
-    expect(error.message).toContain("Keep microsandbox external");
+    expect(error.message).toContain("Keep @microsandbox/remote external");
     expect(fake.requests).toEqual([]);
   });
 
-  test("the peer option replaces the default import of microsandbox", async () => {
+  test("the peer option replaces the default import of @microsandbox/remote", async () => {
     const loads: string[] = [];
 
     const p = microsandbox({

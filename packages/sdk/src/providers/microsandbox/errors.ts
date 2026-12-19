@@ -71,7 +71,7 @@ export function mapError(failure: HttpFailure, request: FailedRequest): ErrorCod
 }
 
 /**
- * The `microsandbox` peer's error codes (`MicrosandboxError.code`) the adapter maps, grouped by what
+ * The `@microsandbox/remote` peer's error codes (`MicrosandboxError.code`) the adapter maps, grouped by what
  * the SDK reports. Any other code is `provider`.
  */
 const peerCodes: ReadonlyMap<string, ErrorCode> = new Map<string, ErrorCode>([
@@ -104,7 +104,7 @@ export function peerCause(cause: unknown, redact: (text: string) => string) {
 }
 
 /**
- * Every `MicrosandboxErrorCode` the `microsandbox` 0.8.1 peer declares (`dist/errors.d.ts`). Only these
+ * Every `MicrosandboxErrorCode` the `@microsandbox/remote` 0.8.6 peer declares (`@microsandbox/core/dist/errors.d.ts`). Only these
  * reach a message: a `code` is read off whatever the peer threw, so any other string is untrusted text.
  */
 const knownPeerCodes: ReadonlySet<string> = new Set([
@@ -169,7 +169,7 @@ const knownPeerCodes: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * The `microsandbox` peer's `MicrosandboxError.code`, read structurally (minifiers rename classes). Only
+ * The `@microsandbox/remote` peer's `MicrosandboxError.code`, read structurally (minifiers rename classes). Only
  * a code the peer declares is returned; anything else could be any text and is undefined.
  */
 export function peerCode(cause: unknown): string | undefined {
@@ -182,7 +182,7 @@ export function peerCode(cause: unknown): string | undefined {
 }
 
 /**
- * A SandboxError for a failure the `microsandbox` peer threw during `operation`. A filesystem error that
+ * A SandboxError for a failure the `@microsandbox/remote` peer threw during `operation`. A filesystem error that
  * reads as a missing path is `file_not_found`; the peer's message stays in `cause`, redacted.
  */
 export function peerError(
@@ -211,4 +211,4 @@ export function peerError(
 
 /** The fix for a peer that loaded but could not start its native addon, as `create` and the smoke checks name it. */
 export const nativeHint =
-  "Install microsandbox with optional dependencies enabled, so its platform package (@superradcompany/microsandbox-<platform>) is present; microsandbox 0.8.1 does not list it, so on that version install it yourself at the same version. Keep microsandbox external when bundling: it loads a native addon next to its own files.";
+  "Install @microsandbox/remote with optional dependencies enabled, so its platform package (@microsandbox/remote-<platform>) is present. Keep @microsandbox/remote external when bundling: it loads a native addon next to its own files.";

@@ -1,12 +1,12 @@
 /**
- * Commands through the `microsandbox` peer's guest agent: `sandbox.execStreamWith("sh", ...)` streams
+ * Commands through the `@microsandbox/remote` peer's guest agent: `sandbox.execStreamWith("sh", ...)` streams
  * stdout and stderr as bytes and reports the exit code. The adapter names its own view of the peer here,
- * structurally, so its published types never import `microsandbox`.
+ * structurally, so its published types never import `@microsandbox/remote`.
  */
 import type { ExecInput, ExecResult } from "../../provider.js";
 import { fail, peerCause, peerCode, peerError } from "./errors.js";
 
-/** `ExecOptionsBuilder` (microsandbox 0.8.1), as far as the adapter configures it. */
+/** `ExecOptionsBuilder` (`@microsandbox/remote` 0.8.6), as far as the adapter configures it. */
 export interface PeerExecOptions {
   args(args: string[]): this;
   cwd(cwd: string): this;
@@ -60,7 +60,7 @@ export interface PeerContextOptions {
   computeType?: "standard" | "shared";
 }
 
-/** What the adapter needs from the `microsandbox` package. */
+/** What the adapter needs from the `@microsandbox/remote` package. */
 export interface MicrosandboxModule {
   RemoteContext: new (options: PeerContextOptions) => PeerContext;
 }
