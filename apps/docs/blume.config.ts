@@ -115,6 +115,7 @@ export default defineConfig({
               icon: "/integrations/agentos.svg",
             },
             { label: "E2B", root: "/providers/e2b", icon: "/integrations/e2b.svg" },
+            { label: "bead", root: "/providers/bead", icon: "server" },
             {
               label: "Vercel Sandbox",
               root: "/providers/vercel",

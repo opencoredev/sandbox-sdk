@@ -134,6 +134,14 @@ export const CLI_PROVIDERS: readonly CliProviderSpec[] = [
     load: async () => (await import("../providers/agentos/index.js")).agentos(),
   },
   {
+    name: "bead",
+    label: "bead",
+    subpath: "@opencoredev/sandbox-sdk/bead",
+    peer: "@beadrun/sdk",
+    credentialGroups: [["BEAD_API_KEY"]],
+    load: async () => (await import("../providers/bead/index.js")).bead(),
+  },
+  {
     name: "e2b",
     label: "E2B",
     subpath: "@opencoredev/sandbox-sdk/e2b",

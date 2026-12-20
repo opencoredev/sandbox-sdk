@@ -1,0 +1,19 @@
+---
+title: bead
+description: "Run commands and manage files in bead sandboxes with the Sandbox SDK."
+---
+
+[bead](https://bead.run) runs each sandbox in its own Linux VM. Install `@opencoredev/sandbox-sdk` and `@beadrun/sdk` and set `BEAD_API_KEY` to your bead organization API key.
+
+```ts
+import { createSandbox } from "@opencoredev/sandbox-sdk";
+import { bead } from "@opencoredev/sandbox-sdk/bead";
+
+await using box = await createSandbox(bead(), { timeoutMs: 60_000 });
+const result = await box.run("echo hello");
+console.log(result.stdout);
+```
+
+Use `box.pause()` and `box.resume()` to keep files and processes between sessions. You can take a snapshot with `box.snapshot()` and use its returned ID as `from` when creating another sandbox. Use the URL returned by `box.preview(port)` to access a service. Anyone with the URL can open it.
+
+Pass `apiKey` to supply the key directly. The default template is `base`. To pause at the deadline, pass `autoPause: true` to `bead()`.

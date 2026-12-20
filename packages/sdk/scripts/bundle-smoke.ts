@@ -35,6 +35,7 @@ const sdkDir = resolve(import.meta.dir, "..");
 const fakes = {
   boat: `{ apiKey: "smoke-key", requestTimeoutMs: 5000 }`,
   sandboxer: `{ apiKey: "smoke-key", requestTimeoutMs: 5000 }`,
+  bead: `{ apiKey: "smoke-key" }`,
   e2b: `{ apiKey: "smoke-key" }`,
   vercel: `{ token: "smoke-token", teamId: "team_smoke", projectId: "prj_smoke" }`,
   modal: `{ tokenId: "ak-smoke", tokenSecret: "as-smoke", client: { maxRetries: 0, timeoutMs: 5000 } }`,
