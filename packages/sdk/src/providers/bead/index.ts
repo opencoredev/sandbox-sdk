@@ -1,6 +1,8 @@
 import type { ClientOptions, Sandbox, SandboxInfo as BeadInfo } from "@beadrun/sdk";
 import {
   SandboxError,
+  describeNative,
+  redacting,
   type ErrorCode,
   type Labels,
   type Provider,
@@ -22,8 +24,18 @@ const source = "sandbox-sdk";
 const keyTag = "opencore.key";
 const metadataKey = "opencore.sdk";
 
-function failure(message: string, code: ErrorCode, sandboxId?: string) {
-  return new SandboxError(message, { code, provider: "bead", sandboxId });
+interface FailureOptions {
+  retryable?: boolean;
+  cause?: unknown;
+}
+
+function failure(
+  message: string,
+  code: ErrorCode,
+  sandboxId?: string,
+  options: FailureOptions = {},
+) {
+  return new SandboxError(message, { code, provider: "bead", sandboxId, ...options });
 }
 
 function info(raw: BeadInfo): SandboxInfo {
@@ -58,28 +70,57 @@ export function bead(
       throw failure("Install @beadrun/sdk to use bead.", "unsupported");
     }));
 
-  const transport = sdk().then(
-    ({ Transport }) =>
-      new Transport({
-        apiKey,
-        apiUrl: options.apiUrl,
-        requestTimeout: options.requestTimeout,
-      }),
-  );
+  const transport = sdk().then(({ Transport }) => {
+    const apiOrigin = new URL(options.apiUrl ?? process.env.BEAD_API_URL ?? "https://api.bead.run")
+      .origin;
+
+    const fetcher: typeof fetch = (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : input.toString());
+
+      const headers = new Headers(
+        init?.headers ?? (input instanceof Request ? input.headers : undefined),
+      );
+
+      if (url.origin !== apiOrigin) headers.delete("X-API-Key");
+
+      return fetch(input, { ...init, headers, redirect: "error" });
+    };
+
+    return new Transport({
+      apiKey,
+      apiUrl: options.apiUrl,
+      requestTimeout: options.requestTimeout,
+      fetch: fetcher,
+    });
+  });
   // Construction is synchronous. Report loading failures on the first provider operation.
 
   void transport.catch(() => {});
 
-  async function safe<T>(id: string | undefined, action: () => Promise<T>): Promise<T> {
+  async function safe<T>(
+    id: string | undefined,
+    action: () => Promise<T>,
+    options: { mutation?: boolean; requestStarted?: () => boolean } = {},
+  ): Promise<T> {
     try {
       return await action();
     } catch (error) {
       if (error instanceof SandboxError) throw error;
       const { BeadError, TimeoutError } = await sdk();
-      const status = error instanceof BeadError ? error.status : undefined;
+      const status = error instanceof BeadError && error.status > 0 ? error.status : undefined;
+      const timedOut = error instanceof TimeoutError || status === 408 || status === 504;
+      // Transport retries a single idempotent POST with one key, but a caller retry starts a new
+      // JSON call and therefore gets a new key. Never invite that outer retry after a mutation
+      // could have reached the API; 4xx validation/auth responses are confirmed refusals.
 
-      const code: ErrorCode =
-        status === 401 || status === 403
+      const unknown =
+        options.mutation === true &&
+        options.requestStarted?.() !== false &&
+        (timedOut || status === undefined || status >= 500);
+
+      const code: ErrorCode = unknown
+        ? "outcome_unknown"
+        : status === 401 || status === 403
           ? "auth"
           : status === 404
             ? "not_found"
@@ -87,13 +128,25 @@ export function bead(
               ? "quota"
               : status === 400 || status === 422
                 ? "invalid_argument"
-                : error instanceof TimeoutError || status === 408 || status === 504
+                : timedOut
                   ? "timeout"
                   : !status || status >= 500
                     ? "unavailable"
                     : "provider";
 
-      throw failure(`bead request failed${status ? ` (HTTP ${status})` : ""}.`, code, id);
+      const native = describeNative(error, {
+        code,
+        known: status !== undefined,
+        status: status === undefined ? undefined : `HTTP ${status}`,
+        redact: redacting([apiKey]),
+      });
+
+      const detail = native.detail ? `: ${native.detail}` : "";
+
+      throw failure(`bead request failed${status ? ` (HTTP ${status})` : ""}${detail}.`, code, id, {
+        retryable: !unknown && (code === "unavailable" || code === "quota" || code === "timeout"),
+        cause: native.cause,
+      });
     }
   }
 
@@ -225,62 +278,78 @@ export function bead(
     name: "bead",
     keyMode: "best-effort",
     capabilities: new Set(["pause", "snapshot", "snapshot-delete"]),
-    create: (input) =>
-      safe(undefined, async () => {
-        if (input.signal?.aborted) throw failure("Sandbox creation was cancelled.", "aborted");
+    create: (input) => {
+      let requestStarted = false;
 
-        if (input.size || input.network || input.idleTimeoutMs !== undefined)
-          throw failure("This provider cannot apply the requested sandbox options.", "unsupported");
-        const client = await transport;
+      return safe(
+        undefined,
+        async () => {
+          if (input.signal?.aborted) throw failure("Sandbox creation was cancelled.", "aborted");
 
-        const metadata = {
-          [keyTag]: input.key,
-          [sourceKey]: source,
-          [metadataKey]: JSON.stringify({ key: input.key, labels: input.labels }),
-        };
+          if (
+            input.size ||
+            (input.network !== undefined && input.network !== "all") ||
+            input.idleTimeoutMs !== undefined
+          )
+            throw failure(
+              "This provider cannot apply the requested sandbox options.",
+              "unsupported",
+            );
+          const client = await transport;
 
-        const raw = await client.json<BeadInfo>(
-          "POST",
-          "/v2/sandboxes",
-          {
-            templateID: input.from ?? options.template ?? "base",
-            timeout: Math.max(1, Math.ceil((input.timeoutMs ?? 300_000) / 1000)),
-            autoPause: options.autoPause,
-            autoResume: options.autoResume,
-            envVars: input.env,
-            metadata,
-          },
-          true,
-        );
+          const metadata = {
+            [keyTag]: input.key,
+            [sourceKey]: source,
+            [metadataKey]: JSON.stringify({ key: input.key, labels: input.labels }),
+          };
 
-        const box = await remember(raw);
+          requestStarted = true;
 
-        try {
-          const result = await box.run(
-            'if [ ! -w /workspace ]; then sudo -n install -d -o "$(id -u)" -g "$(id -g)" /workspace; fi; test -w /workspace',
-            { cwd: "/" },
+          const raw = await client.json<BeadInfo>(
+            "POST",
+            "/v2/sandboxes",
+            {
+              templateID: input.from ?? options.template ?? "base",
+              timeout: Math.max(1, Math.ceil((input.timeoutMs ?? 300_000) / 1000)),
+              autoPause: options.autoPause,
+              autoResume: options.autoResume,
+              envVars: input.env,
+              metadata,
+            },
+            true,
           );
 
-          if (result.exitCode !== 0)
-            throw failure("Could not prepare /workspace.", "provider", box.id);
+          const box = await remember(raw);
 
-          if (input.signal?.aborted)
-            throw failure("Sandbox creation was cancelled.", "aborted", box.id);
-          // The create response can omit list metadata.
+          try {
+            const result = await box.run(
+              'if [ ! -w /workspace ]; then sudo -n install -d -o "$(id -u)" -g "$(id -g)" /workspace; fi; test -w /workspace',
+              { cwd: "/" },
+            );
 
-          return {
-            ...info(raw),
-            state: "running",
-            key: input.key,
-            labels: input.labels,
-            createdAt: Date.now(),
-          };
-        } catch (error) {
-          await box.kill();
-          boxes.delete(box.id);
-          throw error;
-        }
-      }),
+            if (result.exitCode !== 0)
+              throw failure("Could not prepare /workspace.", "provider", box.id);
+
+            if (input.signal?.aborted)
+              throw failure("Sandbox creation was cancelled.", "aborted", box.id);
+            // The create response can omit list metadata.
+
+            return {
+              ...info(raw),
+              state: "running",
+              key: input.key,
+              labels: input.labels,
+              createdAt: Date.now(),
+            };
+          } catch (error) {
+            await box.kill();
+            boxes.delete(box.id);
+            throw error;
+          }
+        },
+        { mutation: true, requestStarted: () => requestStarted },
+      );
+    },
     find: (key, opts) =>
       safe(undefined, async () => {
         const entries = await list({ [sourceKey]: source, [keyTag]: key }, opts?.signal);
