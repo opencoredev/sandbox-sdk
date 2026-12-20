@@ -400,13 +400,17 @@ export function bead(
     pause: (id) => safe(id, async () => (await get(id)).pause()),
     resume: (id) => safe(id, async () => (await get(id)).resume()),
     snapshot: (id, opts) =>
-      safe(id, async () => {
-        if (opts?.expiresInMs)
-          throw failure("bead snapshots do not support a custom expiry.", "unsupported", id);
-        const snapshot = await (await get(id)).snapshot();
+      safe(
+        id,
+        async () => {
+          if (opts?.expiresInMs)
+            throw failure("bead snapshots do not support a custom expiry.", "unsupported", id);
+          const snapshot = await (await get(id)).snapshot();
 
-        return { id: snapshot.id };
-      }),
+          return { id: snapshot.id };
+        },
+        { mutation: true },
+      ),
     async deleteSnapshot(id) {
       try {
         await safe(undefined, async () =>
