@@ -1168,7 +1168,7 @@ export function createMicrosandboxProvider(
       await destroy(id);
     } catch {
       const why =
-        cause instanceof SandboxError ? ` (${cause.message.replace(/^microsandbox: /, "")})` : "";
+        cause instanceof SandboxError ? ` (${cause.message.replace(/^microsandbox: /i, "")})` : "";
 
       throw fail(
         `the sandbox was created but did not finish setting up${why}, and it could not be confirmed deleted. Delete it before retrying`,
