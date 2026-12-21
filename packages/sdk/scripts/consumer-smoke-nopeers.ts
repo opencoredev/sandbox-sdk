@@ -370,8 +370,6 @@ await build({
   splitting: true,
   outdir: bundleDir,
   logLevel: "error",
-  // Peers stay external, as a consumer that installs one keeps it; none is installed here.
-  external: ["@microsandbox/remote"],
   banner: {
     js: 'import { createRequire } from "node:module"; const require = createRequire(import.meta.url);',
   },
