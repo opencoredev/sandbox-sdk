@@ -5,11 +5,31 @@ seo:
 description: Use microsandbox Cloud microVMs from TypeScript through one portable API. Shared or performance compute, exact sizes with a root disk, public preview URLs, disk snapshots and restores, and host allow lists.
 ---
 
-`microsandbox()` runs each sandbox as a [microsandbox Cloud](https://microsandbox.dev) microVM. The adapter calls microsandbox's REST API to create, list, snapshot and delete sandboxes, and runs commands and moves files through the official `@microsandbox/remote` package, which speaks the sandbox's guest agent.
+`microsandbox()` runs each sandbox as a [microsandbox Cloud](https://microsandbox.dev) microVM. The adapter calls microsandbox's REST API to create, list, snapshot and delete sandboxes, and runs commands and moves files through the microsandbox peer, which speaks to the sandbox's guest agent.
 
 With `@opencoredev/sandbox-sdk` you call `createSandbox(microsandbox())` and then `box.run`, `box.files`, `box.preview` and `box.snapshot`, and the same code runs on E2B or Daytona when you swap the factory. microsandbox has no pause and no terminal through this API. The [capability matrix](/reference/capabilities) lists what differs per provider, and [`box.native`](/reference/native) gives you an authenticated request to microsandbox's API when you need the rest.
 
 ## Install
+
+Check the SDK version with `npm ls @opencoredev/sandbox-sdk`, or run `npm view @opencoredev/sandbox-sdk version` to check what an unpinned install will get.
+
+### SDK 1.6.0
+
+SDK 1.6.0 loads the legacy `microsandbox` package. Keep `microsandbox` external when bundling.
+
+```bash
+npm install @opencoredev/sandbox-sdk@1.6.0 microsandbox@0.8.1
+```
+
+`microsandbox@0.8.1` omits its native platform packages from `optionalDependencies`. Install the matching `@superradcompany/microsandbox-<platform>` package at the same version. This example targets Linux x64 with glibc.
+
+```bash
+npm install @superradcompany/microsandbox-linux-x64-gnu@0.8.1
+```
+
+### SDK builds with `@microsandbox/remote` support
+
+Use these commands once `npm view @opencoredev/sandbox-sdk peerDependencies` lists `@microsandbox/remote`. These builds prefer `@microsandbox/remote` (`^0.8.7`) and fall back to `microsandbox` only when the new package is absent.
 
 <Tabs hash={false}>
   <Tab title="npm">
@@ -42,7 +62,9 @@ bun add @opencoredev/sandbox-sdk @microsandbox/remote
   </Tab>
 </Tabs>
 
-`@microsandbox/remote` loads a native addon from its platform optional dependency (`@microsandbox/remote-linux-x64-gnu`, `@microsandbox/remote-darwin-arm64`, and so on), so keep optional dependencies enabled and keep `@microsandbox/remote` external when you bundle. Existing setups that still have the legacy `microsandbox` package installed continue working as an automatic fallback until you switch to `@microsandbox/remote`.
+`@microsandbox/remote` loads a native addon from its platform optional dependency (`@microsandbox/remote-linux-x64-gnu`, `@microsandbox/remote-darwin-arm64`, and so on), so keep optional dependencies enabled and keep `@microsandbox/remote` external when you bundle.
+
+### Authentication
 
 Create an organization API key (`msb_...`) in microsandbox and set `MSB_API_KEY`, or pass `microsandbox({ apiKey })`.
 

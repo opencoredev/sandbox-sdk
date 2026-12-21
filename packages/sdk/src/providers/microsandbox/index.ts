@@ -34,17 +34,13 @@ function isMissingPackage(error: Error, packageName: string): boolean {
   return error.message.includes(`'${packageName}'`) || error.message.includes(`"${packageName}"`);
 }
 
-/**
- * Runtime specifier for the pre-0.8.6 `microsandbox` package, hidden from static bundler resolution so
- * apps bundling with only `@microsandbox/remote` installed never fail with `Could not resolve "microsandbox"`.
- */
-function legacyPeerSpecifier(): string {
-  return ["micro", "sandbox"].join("");
+// Resolve both optional peers at runtime so bundlers never require the one an app omitted.
+function importRemoteMicrosandbox(): Promise<typeof import("@microsandbox/remote")> {
+  return import(["@microsandbox", "remote"].join("/"));
 }
 
-async function importLegacyMicrosandbox(): Promise<MicrosandboxModule> {
-  // SAFETY: pre-0.8.6 `microsandbox` exports the same `RemoteContext` surface as `@microsandbox/remote`.
-  return (await import(legacyPeerSpecifier())) as MicrosandboxModule;
+function importLegacyMicrosandbox(): Promise<MicrosandboxModule> {
+  return import(["micro", "sandbox"].join(""));
 }
 
 /**
@@ -53,7 +49,7 @@ async function importLegacyMicrosandbox(): Promise<MicrosandboxModule> {
  * installed, rethrows the `@microsandbox/remote` error so callers see the recommended install.
  */
 export async function loadMicrosandboxPeer(
-  primary: () => Promise<MicrosandboxModule> = () => import("@microsandbox/remote"),
+  primary: () => Promise<MicrosandboxModule> = importRemoteMicrosandbox,
   fallback: () => Promise<MicrosandboxModule> = importLegacyMicrosandbox,
 ): Promise<MicrosandboxModule> {
   try {
