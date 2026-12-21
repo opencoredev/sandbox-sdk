@@ -1134,7 +1134,7 @@ describe("independent review reproductions", () => {
         admit: (box) => void admitted.push(box.id),
       }),
     ).rejects.toThrow(
-      "Microsandbox sandbox runs on shared compute, not standard; its delete failed: Microsandbox delete failed: HTTP 503",
+      "microsandbox sandbox runs on shared compute, not standard; its delete failed: microsandbox delete failed: HTTP 503",
     );
     expect(admitted).toHaveLength(1);
   });

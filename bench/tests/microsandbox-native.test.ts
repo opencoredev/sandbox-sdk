@@ -1,21 +1,21 @@
 import { readFileSync } from "node:fs";
-import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
 import { z } from "zod";
 
 type Manifest = {
-  devDependencies: Record<string, string>;
+  version?: string;
+  devDependencies?: Record<string, string>;
   optionalDependencies?: Record<string, string>;
 };
-
-const manifest: Manifest = JSON.parse(
-  readFileSync(new URL("../package.json", import.meta.url), "utf8"),
-);
 
 const triples = {
   "darwin-arm64": "darwin-arm64",
   "linux-arm64": "linux-arm64-gnu",
   "linux-x64": "linux-x64-gnu",
+  "win32-arm64": "win32-arm64-msvc",
+  "win32-x64": "win32-x64-msvc",
 } satisfies Record<string, string>;
 
 const report = z
@@ -27,18 +27,26 @@ const glibc = report.header.glibcVersionRuntime !== undefined;
 const published =
   `${process.platform}-${process.arch}` in triples && (process.platform !== "linux" || glibc);
 
-it("pins each Microsandbox platform package to the microsandbox version", () => {
-  const version = manifest.devDependencies.microsandbox;
+it("declares each microsandbox remote platform package in @microsandbox/remote", () => {
+  const entry = fileURLToPath(import.meta.resolve("@microsandbox/remote"));
+
+  const remoteManifest: Manifest = JSON.parse(
+    readFileSync(join(dirname(entry), "package.json"), "utf8"),
+  );
 
   for (const platform of Object.values(triples)) {
-    expect(manifest.optionalDependencies?.[`@superradcompany/microsandbox-${platform}`]).toBe(
-      version,
+    expect(remoteManifest.optionalDependencies?.[`@microsandbox/remote-${platform}`]).toBe(
+      remoteManifest.version,
     );
   }
 });
 
-it.runIf(published)("loads the Microsandbox native binding the adapter's create needs", () => {
-  const native: unknown = createRequire(import.meta.url)("microsandbox/native");
+it.runIf(published)(
+  "loads the microsandbox remote native binding the adapter's create needs",
+  async () => {
+    const { RemoteContext } = await import("@microsandbox/remote");
+    const context = new RemoteContext({ url: "https://api.microsandbox.dev", apiKey: "msb_test" });
 
-  expect(native).toBeTypeOf("object");
-});
+    expect(context).toBeTypeOf("object");
+  },
+);

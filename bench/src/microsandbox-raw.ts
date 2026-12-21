@@ -1,7 +1,7 @@
 /**
- * A Microsandbox sandbox made without the SDK adapter, for scripts/sdk-overhead.ts: the control plane
+ * A microsandbox sandbox made without the SDK adapter, for scripts/sdk-overhead.ts: the control plane
  * with plain `fetch` (the same `POST /v1/sandboxes?start=true&wait_for=running` the adapter sends), and
- * commands through the official `microsandbox` peer's own `RemoteContext`. A sandbox is admitted for use
+ * commands through the official `@microsandbox/remote` peer's own `RemoteContext`. A sandbox is admitted for use
  * and cleanup only once an answer carries this create's own owner marker in `spec.labels`.
  */
 import { z } from "zod";
@@ -9,7 +9,7 @@ import type { MicrosandboxConfig } from "./connections.js";
 import { microsandboxFetch, readMicrosandboxJson, sameMicrosandboxTier } from "./microsandbox.js";
 
 /**
- * `text` without the configured key or anything shaped like a Microsandbox credential (an organization
+ * `text` without the configured key or anything shaped like a microsandbox credential (an organization
  * key, `msb_...`, or a personal access token, `msb_pat_...`), so it can be shown or saved.
  */
 export function redactMicrosandbox(text: string, apiKey: string) {
@@ -50,7 +50,7 @@ const sandboxRecord = z.object({
   spec: z.object({ labels: z.record(z.string(), z.string()).default({}) }).nullish(),
 });
 
-/** What the raw path needs from `microsandbox`: a `RemoteContext` whose sandboxes run commands. */
+/** What the raw path needs from `@microsandbox/remote`: a `RemoteContext` whose sandboxes run commands. */
 export interface RawPeer {
   RemoteContext: new (options: {
     url: string;
@@ -85,7 +85,7 @@ async function byName(connection: MicrosandboxConfig, name: string) {
 
   if (!response.ok) {
     await response.body?.cancel();
-    throw new Error(`Microsandbox read failed: HTTP ${response.status}`);
+    throw new Error(`microsandbox read failed: HTTP ${response.status}`);
   }
 
   return await readMicrosandboxJson(response, sandboxRecord);
@@ -138,7 +138,7 @@ export async function createRawMicrosandbox(input: {
       await response.body?.cancel();
 
       if (!response.ok && response.status !== 404)
-        throw new Error(`Microsandbox delete failed: HTTP ${response.status}`);
+        throw new Error(`microsandbox delete failed: HTTP ${response.status}`);
     },
     exists: async () => {
       const response = await microsandboxFetch(connection, `/sandboxes/${encodeURIComponent(id)}`);
@@ -146,7 +146,7 @@ export async function createRawMicrosandbox(input: {
 
       if (response.status === 404) return false;
 
-      if (!response.ok) throw new Error(`Microsandbox read failed: HTTP ${response.status}`);
+      if (!response.ok) throw new Error(`microsandbox read failed: HTTP ${response.status}`);
 
       return true;
     },
@@ -176,10 +176,10 @@ export async function createRawMicrosandbox(input: {
       await response.body?.cancel();
 
       if (response.status < 500)
-        throw new Error(`Microsandbox create refused: HTTP ${response.status}`);
+        throw new Error(`microsandbox create refused: HTTP ${response.status}`);
     } else created = await readMicrosandboxJson(response, sandboxRecord);
   } catch (error) {
-    if (error instanceof Error && error.message.startsWith("Microsandbox create refused"))
+    if (error instanceof Error && error.message.startsWith("microsandbox create refused"))
       throw error;
   }
 
@@ -199,7 +199,7 @@ export async function createRawMicrosandbox(input: {
 
       // This create's sandbox on the other tier would time the wrong machine: it is deleted, never used.
       if (!sameMicrosandboxTier(record.compute?.type, input.computeType)) {
-        const mismatch = `Microsandbox sandbox runs on ${record.compute?.type ?? "an unknown"} compute, not ${input.computeType}`;
+        const mismatch = `microsandbox sandbox runs on ${record.compute?.type ?? "an unknown"} compute, not ${input.computeType}`;
 
         try {
           await admitted.destroy();
@@ -217,11 +217,11 @@ export async function createRawMicrosandbox(input: {
 
       if (!["created", "starting"].includes(record.status))
         throw new Error(
-          `Microsandbox sandbox did not start (${redactMicrosandbox(record.status, connection.apiKey)})`,
+          `microsandbox sandbox did not start (${redactMicrosandbox(record.status, connection.apiKey)})`,
         );
     }
 
-    if (Date.now() > deadline) throw new Error("Microsandbox sandbox did not start in time");
+    if (Date.now() > deadline) throw new Error("microsandbox sandbox did not start in time");
     await new Promise((resolve) => setTimeout(resolve, 500));
   }
 }

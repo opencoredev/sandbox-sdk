@@ -317,6 +317,41 @@ describe("sandbox-sdk CLI", () => {
     expect(isPeerResolvable("@upstash/box")).toBe(true);
     expect(isPeerResolvable("@nonexistent/definitely-missing-peer-xyz")).toBe(false);
 
+    // #16b: microsandbox CLI readiness accepts legacy `microsandbox` as fallback, and asks for `@microsandbox/remote` when neither is present.
+    const msbLegacy = makeIo({
+      env: { MSB_API_KEY: "msb_tok_123" },
+      resolvePeer: (pkg) => pkg === "microsandbox",
+    });
+
+    expect(await runCli(["doctor", "--provider", "microsandbox", "--json"], msbLegacy.io)).toBe(0);
+    expect(JSON.parse(msbLegacy.getStdout())).toMatchObject({
+      providers: [
+        {
+          name: "microsandbox",
+          peer: "@microsandbox/remote",
+          peerInstalled: true,
+          status: "ready",
+        },
+      ],
+    });
+
+    const msbMissing = makeIo({
+      env: { MSB_API_KEY: "msb_tok_123" },
+      resolvePeer: () => false,
+    });
+
+    expect(await runCli(["doctor", "--provider", "microsandbox", "--json"], msbMissing.io)).toBe(1);
+    expect(JSON.parse(msbMissing.getStdout())).toMatchObject({
+      providers: [
+        {
+          name: "microsandbox",
+          peer: "@microsandbox/remote",
+          peerInstalled: false,
+          status: "missing-peer",
+        },
+      ],
+    });
+
     // #17: Daytona JWT + organization ID counts as configured and ready in doctor.
     const daytonaJwt = makeIo({
       env: { DAYTONA_JWT_TOKEN: "jwt_tok_123", DAYTONA_ORGANIZATION_ID: "org_123" },

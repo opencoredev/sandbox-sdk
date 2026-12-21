@@ -5,7 +5,7 @@
 // dependency can require a Node builtin. Offline: each consumer blocks every TCP connection and counts the attempts,
 // so a provider passes when its native client is constructed and tries to connect, and its
 // failure is a SandboxError. A TypeError such as "m is not a constructor" fails the provider.
-// Each bundle runs from its own directory, with no node_modules in reach, like a deploy.
+// Each bundle runs outside the workspace. Only the external microsandbox peer is deployed with it.
 // Also checked: boxd file transfers in every format (they used to resolve a file through
 // import.meta.url), Beam's create, the hint an ESM bundle without the banner gets, and that the
 // error mappers still recognize native errors once a minifier has renamed every class.
@@ -15,9 +15,17 @@
 //   BUNDLE_SMOKE_LIVE=boat bun scripts/bundle-smoke.ts  also create, run `echo ok` in and destroy
 //                                                       a real sandbox from an esm + splitting bundle
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import {
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { build, type BuildOptions } from "esbuild";
 import { z } from "zod";
 import pkg from "../package.json" with { type: "json" };
@@ -61,7 +69,7 @@ const fakes = {
 const beamCreatePort = 45931;
 const beamCreate = `{ token: "smoke-token", workspaceId: "smoke-workspace", requestTimeoutMs: 5000, gatewayUrl: "https://127.0.0.1:${beamCreatePort}" }`;
 
-// Microsandbox lists over fetch and creates only after its peer's RemoteContext starts: the create probe
+// microsandbox lists over fetch and creates only after its peer's RemoteContext starts: the create probe
 // reaches the peer's native addon, on a port of its own so only its own requests count.
 const microsandboxCreatePort = 45932;
 const microsandboxCreate = `{ apiKey: "msb_smoke_key", requestTimeoutMs: 5000, baseUrl: "https://127.0.0.1:${microsandboxCreatePort}" }`;
@@ -169,13 +177,8 @@ const requireBanner = {
 // They must fail with a SandboxError that names the cause and the fix, not a generic provider error.
 const needsRequire = ["vercel", "modal", "tenki", "boxd", "boxd files", "beam create"];
 
-// Peers a bundle that inlines them may not be able to run, each with the fix its adapter names: disk
-// loads undici with a computed import(), and microsandbox loads a native addon next to its own files.
-// They must reach the network, or fail as unavailable naming the fix, never as a generic provider error.
-const needsExternal = new Map([
-  ["archil", "Keep disk external"],
-  ["microsandbox create", "Keep microsandbox external"],
-]);
+// An inlined disk loads undici with a computed import(). It must reach the network or name the fix.
+const needsExternal = new Map([["archil", "Keep disk external"]]);
 
 const formats: { label: string; options: BuildOptions; source: string; noBanner?: true }[] = [
   {
@@ -227,6 +230,49 @@ const bad =
 const work = mkdtempSync(join(tmpdir(), "sandbox-sdk-bundle-smoke-"));
 
 try {
+  // Copy dist instead of linking it so Bun cannot resolve the workspace's @microsandbox/remote.
+  // A legacy app should still bundle with only its original external flag and load that peer.
+  const legacy = join(work, "legacy");
+  const modules = join(legacy, "node_modules");
+  const sdk = join(modules, pkg.name);
+  mkdirSync(join(modules, "microsandbox"), { recursive: true });
+  cpSync(join(sdkDir, "dist"), join(sdk, "dist"), { recursive: true });
+  cpSync(join(sdkDir, "package.json"), join(sdk, "package.json"));
+  writeFileSync(join(modules, "microsandbox/index.js"), "exports.RemoteContext = class Legacy {};");
+  writeFileSync(
+    join(legacy, "app.mjs"),
+    `import assert from "node:assert/strict";
+import { loadMicrosandboxPeer } from "${pkg.name}/microsandbox";
+assert.equal((await loadMicrosandboxPeer()).RemoteContext.name, "Legacy");`,
+  );
+
+  const built = spawnSync(
+    "bun",
+    ["build", "app.mjs", "--target=node", "--external", "microsandbox", "--outfile", "bundle.mjs"],
+    { cwd: legacy, encoding: "utf8", timeout: 30_000 },
+  );
+
+  check("Bun bundles with only legacy microsandbox external", built.status === 0, built.stderr);
+
+  if (built.status === 0) {
+    const run = spawnSync("node", ["bundle.mjs"], {
+      cwd: legacy,
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+
+    check("the bundle loads legacy microsandbox", run.status === 0, run.stderr);
+  }
+
+  // Both peers resolve at runtime. Deploy only the current one beside the remaining bundles.
+  const scope = join(work, "node_modules", "@microsandbox");
+  mkdirSync(scope, { recursive: true });
+  symlinkSync(
+    dirname(Bun.resolveSync("@microsandbox/remote", sdkDir)),
+    join(scope, "remote"),
+    "junction",
+  );
+
   for (const { label, options, source, noBanner } of formats) {
     const outdir = join(work, label.replace(/\W+/g, "-"));
     const extension = options.format === "cjs" ? ".cjs" : ".mjs";
