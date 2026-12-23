@@ -38,6 +38,71 @@ describe("connectSandbox secret recovery", () => {
     expect(exec).not.toHaveBeenCalled();
   });
 
+  test("a pre-aborted run skips recovery and withholds its command and cwd", async () => {
+    const { provider, id, exec } = await stopped();
+    const onEvent = vi.fn();
+    await using box = await connectSandbox(provider, id, { onEvent });
+
+    const result = await box.run("echo private", { cwd: "private", signal: AbortSignal.abort() });
+    expect(result).toMatchObject({
+      timedOut: true,
+      ok: false,
+      exitCode: null,
+      stdout: "",
+      stderr: "",
+      output: "",
+      truncated: false,
+      command: "[REDACTED]",
+      cwd: "[REDACTED]",
+    });
+    expect(exec).not.toHaveBeenCalled();
+    expect(onEvent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "sandbox.run",
+        timedOut: true,
+        command: "[REDACTED]",
+        cwd: "[REDACTED]",
+      }),
+    );
+  });
+
+  test("an aborted run stops waiting while another run shares recovery", async () => {
+    const base = memory();
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const readSecretEnvironment = vi.fn(async (id: string) => {
+      await gate;
+      return base.readSecretEnvironment?.(id);
+    });
+    const exec = vi.fn(base.exec);
+    await using created = await createSandbox(base, { secrets: { TOKEN: "private-value" } });
+    await using box = await connectSandbox({ ...base, exec, readSecretEnvironment }, created.id);
+    const controller = new AbortController();
+    const run = box.run("echo private-value", { cwd: "private-value", signal: controller.signal });
+    const first = run[Symbol.asyncIterator]().next();
+    const other = box.run("printenv TOKEN").then((result) => result.stdout);
+
+    controller.abort();
+    const stopped = await Promise.race([
+      first,
+      new Promise<void>((resolve) => setImmediate(resolve)),
+    ]);
+    release();
+
+    expect(await other).toBe("[REDACTED]\n");
+    expect(stopped).toMatchObject({ done: true });
+    expect(await run).toMatchObject({
+      timedOut: true,
+      command: "[REDACTED]",
+      cwd: "[REDACTED]",
+      output: "",
+    });
+    expect(exec).toHaveBeenCalledTimes(1);
+    expect(readSecretEnvironment).toHaveBeenCalledTimes(1);
+  });
+
   test("lifecycle calls never run recovery; the first command does and names the escape hatch", async () => {
     const { provider, id, exec } = await stopped();
     const box = await connectSandbox(provider, id);
