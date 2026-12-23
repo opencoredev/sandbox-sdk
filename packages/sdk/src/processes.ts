@@ -66,6 +66,10 @@ export interface ProcessInfo {
   exitCode: number | null;
 }
 
+interface StreamLaunch {
+  exit?: Pick<ProcessInfo, "exitCode" | "status">;
+}
+
 export interface ProcessHandle {
   readonly name: string;
   readonly url?: string;
@@ -363,12 +367,13 @@ export function makeProcesses(
     let url: string | undefined;
     let ready = false;
     let launch: (() => Promise<void>) | undefined;
-    let streamExit: Pick<ProcessInfo, "exitCode" | "status"> | undefined;
+    // A restart reuses the handle. Keep pending operations bound to the launch they observed.
+    let streamLaunch: StreamLaunch = {};
 
     // A fresh lookup keeps the last known status but must resolve the current launch by name.
     function finishStream(code: number) {
       status = code === 0 ? "exited" : "failed";
-      streamExit = { exitCode: code, status };
+      streamLaunch.exit = { exitCode: code, status };
 
       if (handles.get(name) !== handle) return;
       native.delete(name);
@@ -613,12 +618,13 @@ export function makeProcesses(
       },
       stop: (options = {}) =>
         safe(async () => {
-          if (streamExit) {
+          if (streamLaunch.exit) {
             ready = false;
 
             return;
           }
 
+          const stopping = streamLaunch;
           let { current, launchId } = await readProcess(name);
 
           // pid 0 with no exit: a start is between setup and launch. Give its launcher a moment to
@@ -632,7 +638,7 @@ export function makeProcesses(
             ({ current, launchId } = await readProcess(name));
           }
 
-          if (streamExit) return;
+          if (streamLaunch !== stopping || streamLaunch.exit) return;
           status = current.status;
 
           if (current.exitCode !== null) {
@@ -643,7 +649,8 @@ export function makeProcesses(
             await provider.files
               .remove(id, `${dir}/redact.txt`, { recursive: false })
               .catch(() => {});
-            ready = false;
+
+            if (streamLaunch === stopping) ready = false;
 
             return;
           }
@@ -694,8 +701,10 @@ export function makeProcesses(
           await provider.files
             .remove(id, `${dir}/redact.txt`, { recursive: false })
             .catch(() => {});
-          status = "exited";
-          ready = false;
+
+          if (!streams) status = "exited";
+
+          if (streamLaunch === stopping) ready = false;
         }),
       restart: () =>
         safe(async () => {
@@ -706,7 +715,7 @@ export function makeProcesses(
             const record = parseRestartRecord(await files.read(`${dir}/restart.json`), name);
 
             // A reattached handle must follow its own explicit restart.
-            if (streamExit && current.exitCode !== null) handles.set(name, handle);
+            if (streamLaunch.exit && current.exitCode !== null) handles.set(name, handle);
             await start(record.command ?? current.command, record.options);
           } else if (streams && provider.startProcess) {
             const release = reserveStreamName(provider, id, name);
@@ -785,9 +794,10 @@ export function makeProcesses(
           void (async () => {
             try {
               const result = await safe(async () => {
+                const waiting = streamLaunch;
                 let pollMs = waitPollMs.first;
 
-                while (!settled && !streamExit && !(await files.exists(`${dir}/exit`))) {
+                while (!settled && !waiting.exit && !(await files.exists(`${dir}/exit`))) {
                   if (settled) return null;
 
                   const left = deadline - Date.now();
@@ -804,13 +814,14 @@ export function makeProcesses(
 
                 if (settled) return null;
 
-                const current = streamExit ?? (await info(name));
+                const current = waiting.exit ?? (await info(name));
 
                 if (settled) return null;
-                status = current.status;
 
-                if (streams && !streamExit && current.exitCode !== null)
-                  finishStream(current.exitCode);
+                if (streamLaunch === waiting && !waiting.exit) {
+                  if (streams && current.exitCode !== null) finishStream(current.exitCode);
+                  else status = current.status;
+                }
 
                 return {
                   exitCode: current.exitCode,
@@ -847,10 +858,9 @@ export function makeProcesses(
       launch(value) {
         launch = value;
 
-        if (streamExit) {
-          streamExit = undefined;
-          handles.set(name, handle);
-        }
+        if (streamLaunch.exit) handles.set(name, handle);
+
+        if (streams) streamLaunch = {};
       },
       finishStream,
     });
