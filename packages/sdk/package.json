@@ -184,7 +184,8 @@
     "check:size": "bun scripts/size.ts",
     "smoke:consumer": "timeout 900s bun scripts/consumer-smoke.ts",
     "smoke:consumer:nopeers": "timeout 900s bun scripts/consumer-smoke-nopeers.ts",
-    "smoke:bundle": "timeout 600s bun scripts/bundle-smoke.ts"
+    "smoke:bundle": "timeout 600s bun scripts/bundle-smoke.ts",
+    "smoke:workers": "timeout 600s bun scripts/workers-smoke.ts"
   },
   "devDependencies": {
     "@basetenlabs/sandbox": "0.5.0",
@@ -209,6 +210,7 @@
     "modal": "0.11.1",
     "railway": "3.16.0",
     "vitest": "^4.1.12",
+    "workerd": "1.20261217.1",
     "zod": "^4.6.7"
   },
   "peerDependencies": {

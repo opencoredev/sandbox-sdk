@@ -1,11 +1,8 @@
 import { posix, resolve, relative } from "node:path";
-import { tmpdir } from "node:os";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
-import { promises as local } from "node:fs";
 import type { Provider, FileEvent, FileInfo, WriteOptions } from "./provider.js";
 import { SandboxError, invalid, isNotFound, type ErrorCode, type Redactor } from "./errors.js";
 import type { FileOperation } from "./events.js";
+import { hostExec as execHost, hostFiles } from "./host.js";
 import { neverSent } from "./http.js";
 import { pathOf, defaults } from "./run.js";
 import { quote } from "./shared/shell.js";
@@ -589,7 +586,6 @@ export function makeFiles(
 ): Files & Disposable {
   const fs = provider.files;
   const watchers = new Set<() => void>();
-  const execHost = promisify(execFile);
 
   // Directory transfers shell out to the host's tar; a missing binary or local permission denial
   // is a host problem, not a provider failure.
@@ -1509,6 +1505,7 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
     upload: (source, target, options) =>
       track("upload", pathOf(target), () =>
         safe(async () => {
+          const { local, tmpdir } = await hostFiles();
           const root = resolve(source);
 
           const rootStat = await onHost(root, () => local.lstat(root));
@@ -1568,6 +1565,8 @@ ${mark ? `mkdir -p ${quote(posix.dirname(mark))} && printf '%s' "$tree" > ${quot
     download: (source, target) =>
       track("download", pathOf(source), () =>
         safe(async () => {
+          const { local, tmpdir } = await hostFiles();
+
           if (fs.transfer !== "files" && (await fs.stat(id, pathOf(source))).type === "directory") {
             const temporary = await local.mkdtemp(resolve(tmpdir(), "sandbox-sdk-download-"));
             const archive = `/tmp/.sandbox-sdk/download-${crypto.randomUUID()}.tar`;

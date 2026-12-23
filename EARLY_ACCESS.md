@@ -14,7 +14,7 @@ npm install @opencoredev/sandbox-sdk
 
 The docs are at https://sandbox-sdk.app/docs.
 
-That is the whole install for E2B, Daytona, Freestyle, Superserve, Instabox, Maritime, Styne, Buddy, Agent 37, Boat, and Sandboxer, which call the provider's HTTP API directly. Vercel, Modal, Baseten, Microsandbox, Upstash Box, Railway, Luxor, boxd, agentOS and Beam also need a peer package; the [peer packages table](https://sandbox-sdk.app/docs/reference/capabilities#peer-packages) names each one and the version range the SDK accepts. They are optional peers, so npm will not add them for you. Node.js 22+ or Bun 1.3+, ESM only. Edge runtimes such as Cloudflare Workers are not supported.
+That is the whole install for E2B, Daytona, Freestyle, Superserve, Instabox, Maritime, Styne, Buddy, Agent 37, Boat, and Sandboxer, which call the provider's HTTP API directly. Vercel, Modal, Baseten, Microsandbox, Upstash Box, Railway, Luxor, boxd, agentOS and Beam also need a peer package; the [peer packages table](https://sandbox-sdk.app/docs/reference/capabilities#peer-packages) names each one and the version range the SDK accepts. They are optional peers, so npm will not add them for you. Node.js 22+ or Bun 1.3+, ESM only. It also runs in [Cloudflare Workers](https://sandbox-sdk.app/docs/integrations/cloudflare-workers) with E2B. Other edge runtimes are not supported.
 
 Check it works with no account and no Docker:
 

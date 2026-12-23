@@ -22,7 +22,7 @@ An agent sandbox splits the work three ways:
 
 With a cloud provider, the model's commands never run on your server. The exceptions are `local()`, a Docker container on the machine that runs your code, and two backends that run inside your app's process: agentOS and the `memory()` test fake.
 
-The SDK runs on the server only. Provider keys must stay out of browser bundles, and the SDK needs Node.js or Bun, so it doesn't run in the browser or in edge runtimes such as Cloudflare Workers.
+The SDK runs on the server only. Provider keys must stay out of browser bundles, so it doesn't run in the browser. It needs Node.js, Bun, or [Cloudflare Workers with E2B](https://sandbox-sdk.app/docs/integrations/cloudflare-workers).
 
 ## 1. Install the SDK
 

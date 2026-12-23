@@ -235,7 +235,7 @@ These are optional peer dependencies. Importing the package root never loads the
 - ESM only. Use `import`, not `require`.
 - TypeScript is optional. Types ship with the package.
 - A server. Provider keys must never reach a browser bundle, so call the SDK from a route handler, a server action, a background job, or a script.
-- A Node.js runtime, not an edge runtime. The core imports `node:fs`, `node:child_process`, `node:os`, and `node:path`, so Cloudflare Workers, Vercel Edge Functions, and Deno Deploy are not supported, even with a provider that only calls an HTTP API. On Vercel and Netlify, use the Node.js runtime for the route that creates sandboxes.
+- Or [Cloudflare Workers](/integrations/cloudflare-workers), with E2B. Other edge runtimes, such as Vercel Edge Functions and Deno Deploy, aren't supported. On Vercel and Netlify, use the Node.js runtime for the route that creates sandboxes.
 
 ## Bundling
 

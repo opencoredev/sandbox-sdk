@@ -23,7 +23,7 @@ Sandbox SDK gives your server-side TypeScript one API for creating sandboxes, ru
 npm install @opencoredev/sandbox-sdk
 ```
 
-It needs Node.js 22+ or Bun 1.3+ on a server; edge runtimes such as Cloudflare Workers are not supported. E2B, Daytona, Freestyle, Superserve, Instabox, Maritime, Styne, Buddy, Agent 37, Boat and Sandboxer call their HTTP API directly and need nothing else. The other providers load their own SDK as an optional peer, so you install only the ones you use, such as `npm install @vercel/sandbox`.
+It needs Node.js 22+ or Bun 1.3+ on a server, or [Cloudflare Workers](https://sandbox-sdk.app/docs/integrations/cloudflare-workers) with E2B; other edge runtimes are not supported. E2B, Daytona, Freestyle, Superserve, Instabox, Maritime, Styne, Buddy, Agent 37, Boat and Sandboxer call their HTTP API directly and need nothing else. The other providers load their own SDK as an optional peer, so you install only the ones you use, such as `npm install @vercel/sandbox`.
 
 ## Quickstart
 

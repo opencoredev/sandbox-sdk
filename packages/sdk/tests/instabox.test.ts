@@ -271,14 +271,46 @@ describe("instabox transport review cases", () => {
     expect(server.calls("POST /v1/machines/{id}/exec")).toHaveLength(1);
   });
 
-  test("a redirect is refused, so the key never leaves the API", async () => {
+  test.each(["the same origin", "another origin"])(
+    "a redirect to %s is refused, so the key never follows it",
+    async (target) => {
+      const other = await fakeServer();
+
+      try {
+        const destination = target === "the same origin" ? server : other;
+        destination.on("GET /elsewhere", { json: machine() }).on("POST /elsewhere", { json: {} });
+        const headers = { location: `${destination.url}/elsewhere` };
+        server
+          .on("GET /v1/machines/{id}", { status: 302, headers })
+          .on("POST /v1/machines", { status: 307, headers });
+
+        const read = await rejection(provider().connect("m_abc123"));
+        expect(read.code).toBe("unavailable");
+        expect(read.message).toContain("redirect");
+
+        // The server may have acted on the POST before it redirected.
+        const write = await rejection(provider().create({ labels: {}, timeoutMs: 120_000 }));
+        expect(write.code).toBe("outcome_unknown");
+        expect(server.calls("GET /v1/machines/{id}")).toHaveLength(1);
+        expect(server.calls("POST /v1/machines")).toHaveLength(1);
+        expect(destination.calls("GET /elsewhere")).toEqual([]);
+        expect(destination.calls("POST /elsewhere")).toEqual([]);
+      } finally {
+        await other.close();
+      }
+    },
+  );
+
+  test("a refused redirect releases its response body", async () => {
     server.on("GET /v1/machines/{id}", {
       status: 302,
-      headers: { location: "https://example.invalid/steal" },
+      headers: { location: "/elsewhere" },
+      stream: ["still sending"],
+      hold: true,
     });
 
-    // fetch refuses the redirect instead of following it with the key; the read then fails.
     expect((await rejection(provider().connect("m_abc123"))).code).toBe("unavailable");
+    await server.closed();
   });
 
   test("/workspace, the SDK's link to /data/workspace, stats as its directory", async () => {
