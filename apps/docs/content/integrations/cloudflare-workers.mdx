@@ -1,0 +1,196 @@
+---
+title: Cloudflare Workers
+description: Use Sandbox SDK inside a Cloudflare Worker with E2B. Keep work alive after a disconnect, share one sandbox per project with a Durable Object, and see what Workers can't do.
+---
+
+Your Worker can create an E2B sandbox, run commands in it, and return the result. The sandbox runs at E2B. To run sandboxes on Cloudflare Containers, use Cloudflare's own SDK instead: [how they differ](/concepts/how-it-works#faq).
+
+[E2B](/providers/e2b) is the provider tested on Workers, from create to destroy. [Memory](/providers/memory) works too. Other providers aren't supported on Workers yet.
+
+## Install
+
+```bash
+npm install @opencoredev/sandbox-sdk
+npm install --save-dev wrangler
+```
+
+## One sandbox per request
+
+Add the Worker's settings. On this compatibility date, Workers includes the Node.js APIs the SDK needs.
+
+```json title="wrangler.jsonc"
+{
+  "name": "sandbox-worker",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-08-04"
+}
+```
+
+Put your key in `.dev.vars` for local runs, and keep that file out of Git. For a deployed Worker, run `npx wrangler secret put E2B_API_KEY`.
+
+```bash title=".dev.vars"
+E2B_API_KEY=your-key
+```
+
+```ts title="src/index.ts"
+import { createSandbox, SandboxError } from "@opencoredev/sandbox-sdk";
+import { e2b } from "@opencoredev/sandbox-sdk/e2b";
+
+interface Env {
+  E2B_API_KEY: string;
+}
+
+async function runOnce(env: Env): Promise<Response> {
+  try {
+    // E2B deletes the sandbox after five minutes, even if this Worker is stopped first.
+    await using box = await createSandbox(e2b({ apiKey: env.E2B_API_KEY }), {
+      timeoutMs: 5 * 60_000,
+    });
+    const result = await box.run("uname -sm", { timeoutMs: 10_000 });
+    return Response.json({ ok: result.ok, output: result.output });
+  } catch (error) {
+    if (!(error instanceof SandboxError)) throw error;
+    return Response.json(
+      { code: error.code, message: error.message },
+      { status: error.retryable ? 503 : 500 },
+    );
+  }
+}
+
+export default {
+  async fetch(_request, env, ctx) {
+    const work = runOnce(env);
+    ctx.waitUntil(work);
+    return work;
+  },
+} satisfies ExportedHandler<Env>;
+```
+
+Run `npx wrangler dev` and open the printed URL. You see `{"ok":true,"output":"Linux x86_64\n"}`. Anyone who can reach this route can create sandboxes on your account, so authenticate the request before you deploy.
+
+### Keep the whole operation in `waitUntil`
+
+When a client disconnects, Workers cancels that request's work. If E2B is still creating the sandbox, the Worker never learns its ID and can't delete it. `ctx.waitUntil(work)` lets the work continue. Pass it the promise that covers creation, commands and cleanup, not only `createSandbox`.
+
+Cloudflare gives `waitUntil` [up to 30 seconds](https://developers.cloudflare.com/workers/runtime-apis/context/#waituntil) after the client is gone, so keep command timeouts short and always set `timeoutMs` on the sandbox. For longer work, use a Durable Object.
+
+## One sandbox per project
+
+E2B doesn't enforce unique keys, and two requests can run in different Worker isolates. With `key` alone, both can create a sandbox. Give each project a Durable Object instead: Cloudflare routes every request for that project to one object, which holds the lock and stores the sandbox ID. Its work also continues when a client disconnects. Cloudflare can still restart an object, so keep `timeoutMs` set.
+
+```json title="wrangler.jsonc"
+{
+  "name": "sandbox-worker",
+  "main": "src/project.ts",
+  "compatibility_date": "2026-08-04",
+  "durable_objects": {
+    "bindings": [{ "name": "PROJECTS", "class_name": "ProjectSandbox" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ProjectSandbox"] }]
+}
+```
+
+```ts title="src/project.ts"
+import { DurableObject } from "cloudflare:workers";
+import { createSandbox, SandboxError } from "@opencoredev/sandbox-sdk";
+import { e2b } from "@opencoredev/sandbox-sdk/e2b";
+
+interface Env {
+  E2B_API_KEY: string;
+  PROJECTS: DurableObjectNamespace<ProjectSandbox>;
+}
+
+type RunReply =
+  | { kind: "result"; sandboxId: string; ok: boolean; output: string }
+  | { kind: "error"; code: string; message: string };
+
+export class ProjectSandbox extends DurableObject<Env> {
+  #provider = e2b({ apiKey: this.env.E2B_API_KEY });
+  #lock: Promise<unknown> = Promise.resolve();
+
+  run(project: string, command: string): Promise<RunReply> {
+    const work = this.#run(project, command);
+    this.ctx.waitUntil(work);
+    return work;
+  }
+
+  async #run(project: string, command: string): Promise<RunReply> {
+    // Bounds the wait for the lock. It is cleared once this call holds the lock, so it never
+    // aborts a create that E2B may already be working on.
+    const waiting = new AbortController();
+    const timer = setTimeout(() => waiting.abort(), 10_000);
+
+    try {
+      await using box = await createSandbox(this.#provider, {
+        key: `project:${project}`,
+        keyMode: "exact",
+        timeoutMs: 60 * 60_000,
+        signal: waiting.signal,
+        locator: {
+          get: () => this.ctx.storage.get<string>("sandboxId"),
+          set: (_key, id) => this.ctx.storage.put("sandboxId", id),
+          delete: async () => {
+            await this.ctx.storage.delete("sandboxId");
+          },
+          withLock: (_key, action) =>
+            this.#withLock(() => {
+              clearTimeout(timer);
+              return action();
+            }),
+        },
+      });
+      const result = await box.run(command, { timeoutMs: 60_000 });
+      return { kind: "result", sandboxId: box.id, ok: result.ok, output: result.output };
+    } catch (error) {
+      if (!(error instanceof SandboxError)) throw error;
+      return { kind: "error", code: error.code, message: error.message };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  #withLock<T>(action: () => Promise<T>): Promise<T> {
+    const turn = this.#lock.then(action);
+    this.#lock = turn.catch(() => {});
+    return turn;
+  }
+}
+
+export default {
+  async fetch(request, env, ctx) {
+    const project = /^\/projects\/([\w-]+)\/run$/.exec(new URL(request.url).pathname)?.[1];
+    if (request.method !== "POST" || !project) return new Response("Not found", { status: 404 });
+
+    const { command }: { command: string } = await request.json();
+    const object = env.PROJECTS.get(env.PROJECTS.idFromName(project));
+    const work = object.run(project, command);
+    ctx.waitUntil(work);
+    const reply = await work;
+    return Response.json(reply, { status: reply.kind === "result" ? 200 : 503 });
+  },
+} satisfies ExportedHandler<Env>;
+```
+
+```bash
+curl -X POST http://localhost:8787/projects/demo/run \
+  -H "content-type: application/json" -d '{"command":"echo hi >> log.txt && cat log.txt"}'
+```
+
+Send it twice. The second reply has the same `sandboxId` and two lines of output. `await using` closes the handle and leaves the project's sandbox running, because it has a `key`. A request that waits more than 10 seconds for the lock gets an `aborted` error without creating anything.
+
+This route runs any command it's sent. Authenticate the request and check that the user owns the project before you call `object.run`.
+
+## Compatibility dates
+
+| `compatibility_date`  | `compatibility_flags` |
+| --------------------- | --------------------- |
+| `2026-08-04` or later | none                  |
+| `2024-09-23` or later | `["nodejs_compat"]`   |
+
+Pass `apiKey` from `env`, as the examples do. On `2024-09-23`, `process.env` doesn't contain your secrets.
+
+## Limits
+
+- **No local directories.** `box.files.upload` and `box.files.download` throw `unsupported` for a directory, because a Worker can't run `tar`. Before `2025-09-15` they throw it for single files too. Use `box.files.write` and `box.files.read`, which work on every date above.
+- **No Docker or CLI.** [Local](/providers/local), [agentOS](/providers/agentos) and the `sandbox-sdk` command need a machine that can start processes.
+- **Subrequests.** Every SDK call makes at least one request to E2B, and `box.start` makes several. They count toward your [Workers limits](https://developers.cloudflare.com/workers/platform/limits/#subrequests).
