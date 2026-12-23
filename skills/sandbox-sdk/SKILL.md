@@ -5,7 +5,7 @@ description: Use when implementing isolated code execution with @opencoredev/san
 
 # Sandbox SDK
 
-`@opencoredev/sandbox-sdk` 1.x is one TypeScript API for sandboxes on Docker (`local`), agentOS, E2B, Vercel Sandbox, Modal, Baseten, Daytona, Upstash Box, Railway, Boat, Sandboxer, Luxor (`tenki`), Superserve, boxd, Freestyle, Instabox, Archil, Maritime, microsandbox, Styne, Buddy, Agent 37, Beam, and an in-process fake for tests (`memory`). Each provider is a factory imported from its own subpath, such as `@opencoredev/sandbox-sdk/e2b`. It runs server-side on Node.js 22+ or Bun 1.3+, not in browsers or edge runtimes.
+`@opencoredev/sandbox-sdk` 1.x is one TypeScript API for sandboxes on Docker (`local`), agentOS, E2B, Vercel Sandbox, Modal, Baseten, Daytona, Upstash Box, Railway, Boat, Sandboxer, Luxor (`tenki`), Superserve, boxd, Freestyle, Instabox, Archil, Maritime, microsandbox, Styne, Buddy, Agent 37, Beam, and an in-process fake for tests (`memory`). Each provider is a factory imported from its own subpath, such as `@opencoredev/sandbox-sdk/e2b`. It runs server-side on Node.js 22+ or Bun 1.3+, and in Cloudflare Workers with E2B (https://sandbox-sdk.app/docs/integrations/cloudflare-workers), not in browsers or other edge runtimes.
 
 ## Start here
 
