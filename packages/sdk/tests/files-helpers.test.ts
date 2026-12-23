@@ -260,13 +260,16 @@ describe("files.append, files.copy, files.move, files.chmod", () => {
   test("search stops listing directories at the last requested match in depth-first order", async () => {
     const base = memory();
     const listed: string[] = [];
+
     const files = {
       ...base.files,
       list(id: string, path: string) {
         listed.push(path);
+
         return base.files.list(id, path);
       },
     };
+
     await using box = await createSandbox({ ...base, files });
     await box.files.write({
       "a/file.txt": "hit",

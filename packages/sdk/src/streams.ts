@@ -257,6 +257,8 @@ export async function* ndjson(
       end >= 0;
       end = buffer.find((byte) => byte === 10)
     ) {
+      if (options.signal?.aborted) throw aborted(options);
+
       if (end > max) throw fault("frame_too_large", `A JSON line exceeds ${max} bytes`, options);
       const line = buffer.take(end + 1).subarray(0, end);
 
@@ -352,6 +354,8 @@ export async function* sse(
     buffer.push(chunk);
 
     for (;;) {
+      if (options.signal?.aborted) throw aborted(options);
+
       if (skipLf && buffer.length) {
         if (buffer.at(0) === 10) buffer.take(1);
         skipLf = false;
@@ -429,7 +433,11 @@ export async function* connectEnvelopes(
 
   try {
     for (let ended = false; ;) {
-      if (!(await fill(5))) {
+      const hasHeader = await fill(5);
+
+      if (options.signal?.aborted) throw aborted(options);
+
+      if (!hasHeader) {
         if (buffer.length)
           throw fault("truncated", "The stream ended inside a Connect frame header", options);
 
@@ -461,8 +469,11 @@ export async function* connectEnvelopes(
       if (size > max)
         throw fault("frame_too_large", `A Connect frame exceeds ${max} bytes`, options);
 
-      if (!(await fill(size)))
-        throw fault("truncated", "The stream ended inside a Connect frame", options);
+      const hasPayload = await fill(size);
+
+      if (options.signal?.aborted) throw aborted(options);
+
+      if (!hasPayload) throw fault("truncated", "The stream ended inside a Connect frame", options);
       const payload = json(buffer.take(size));
 
       if (flags & 0x02) {

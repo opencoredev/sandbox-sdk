@@ -69,13 +69,17 @@ describe("connectSandbox secret recovery", () => {
   test("an aborted run stops waiting while another run shares recovery", async () => {
     const base = memory();
     let release = () => {};
+
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
+
     const readSecretEnvironment = vi.fn(async (id: string) => {
       await gate;
+
       return base.readSecretEnvironment?.(id);
     });
+
     const exec = vi.fn(base.exec);
     await using created = await createSandbox(base, { secrets: { TOKEN: "private-value" } });
     await using box = await connectSandbox({ ...base, exec, readSecretEnvironment }, created.id);
@@ -85,10 +89,12 @@ describe("connectSandbox secret recovery", () => {
     const other = box.run("printenv TOKEN").then((result) => result.stdout);
 
     controller.abort();
+
     const stopped = await Promise.race([
       first,
       new Promise<void>((resolve) => setImmediate(resolve)),
     ]);
+
     release();
 
     expect(await other).toBe("[REDACTED]\n");
