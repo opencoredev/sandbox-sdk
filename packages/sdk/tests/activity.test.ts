@@ -103,6 +103,188 @@ test("a transient launch record read failure preserves the process exit and logs
   await expect(next.wait({ timeoutMs: 1500 })).resolves.toMatchObject({ exitCode: 0 });
 });
 
+for (const code of [0, 1]) {
+  test(`a fresh lookup reports a worker's terminal status (exit=${code})`, async () => {
+    const provider = memory();
+    const finish = gate();
+    let runs = 0;
+
+    provider.register("worker", async () => {
+      runs++;
+      await finish.pending;
+
+      return code;
+    });
+
+    await using box = await createSandbox(provider);
+    const name = "worker";
+    await box.start("worker", { name });
+    finish.open();
+    await setImmediate();
+    expect(box.process(name).status).toBe(code === 0 ? "exited" : "failed");
+
+    if (box.process(name).status === "failed") await box.process(name).restart();
+    expect(runs).toBe(code === 0 ? 1 : 2);
+  });
+}
+
+for (const reuseName of [false, true]) {
+  test(`a second client stops the current worker by name (reuseName=${reuseName})`, async () => {
+    const provider = memory();
+    const nextJob = gate();
+    const finished = gate();
+
+    provider.register("watch-builds", async ({ signal, files }) => {
+      try {
+        const cancelled = gate();
+        signal.addEventListener("abort", cancelled.open, { once: true });
+        await Promise.race([nextJob.pending, cancelled.pending]);
+
+        if (signal.aborted) return 143;
+        await files.write("published.txt", "new build");
+
+        return 0;
+      } finally {
+        finished.open();
+      }
+    });
+
+    await using client = await createSandbox(provider);
+    await using deploy = await connectSandbox(provider, client.id);
+    const name = "builder";
+
+    try {
+      if (reuseName) {
+        const old = await client.start("true", { name });
+        expect(await old.wait({ timeoutMs: 1000 })).toEqual({ exitCode: 0, signal: null });
+      }
+
+      const active = await deploy.start("watch-builds", { name });
+      expect(await client.processes()).toMatchObject([
+        { command: "watch-builds", status: "running" },
+      ]);
+      await client.process(name).stop({ graceMs: 10 });
+      expect(await active.wait({ timeoutMs: 1000 })).toEqual({ exitCode: 143, signal: "SIGTERM" });
+      nextJob.open();
+      await finished.pending;
+      expect(await deploy.files.exists("published.txt")).toBe(false);
+    } finally {
+      nextJob.open();
+    }
+  });
+}
+
+for (const reattach of [false, true]) {
+  test(`stopping a finished handle leaves its replacement running (reattach=${reattach})`, async () => {
+    const provider = memory();
+    await using client = await createSandbox(provider);
+    await using deploy = await connectSandbox(provider, client.id);
+    const name = "builder";
+    const first = await client.start("true", { name });
+    const old = reattach ? deploy.process(name) : first;
+    await old.wait({ timeoutMs: 1000 });
+    const active = await deploy.start("sleep 30", { name });
+
+    try {
+      await old.stop({ graceMs: 0 });
+      expect(await deploy.processes()).toMatchObject([{ status: "running", exitCode: null }]);
+      expect(await old.wait({ timeoutMs: 1000 })).toEqual({ exitCode: 0, signal: null });
+    } finally {
+      await active.stop({ graceMs: 0 });
+    }
+  });
+}
+
+for (const action of ["wait", "stop"] as const) {
+  test(`a delayed ${action} reply cannot finish a restarted worker on the same handle`, async () => {
+    const base = memory();
+    const captured = gate();
+    const reply = gate();
+    let delay = true;
+    let runs = 0;
+    let stopped = false;
+
+    base.register("worker", async ({ signal }) => {
+      if (++runs === 1) return 0;
+      const cancelled = gate();
+      signal.addEventListener("abort", cancelled.open, { once: true });
+      await cancelled.pending;
+      stopped = true;
+
+      return 143;
+    });
+
+    await using owner = await createSandbox(base);
+    const name = "builder";
+    const first = await owner.start("worker", { name });
+    await first.wait({ timeoutMs: 1500 });
+
+    const provider: Provider = {
+      ...base,
+      files: {
+        ...base.files,
+        async read(id, path) {
+          const bytes = await base.files.read(id, path);
+
+          if (delay && path.endsWith("/exit")) {
+            delay = false;
+            captured.open();
+            await reply.pending;
+          }
+
+          return bytes;
+        },
+      },
+    };
+
+    await using client = await connectSandbox(provider, owner.id);
+    const handle = client.process(name);
+    const pending = action === "wait" ? handle.wait({ timeoutMs: 3000 }) : handle.stop();
+
+    try {
+      await captured.pending;
+      await handle.restart();
+    } finally {
+      reply.open();
+    }
+
+    const previous = await pending;
+
+    if (action === "wait") expect(previous).toEqual({ exitCode: 0, signal: null });
+    const status = handle.status;
+    await handle.stop({ graceMs: 0 });
+    expect({ status, runs, stopped }).toEqual({ status: "running", runs: 2, stopped: true });
+    expect(await handle.wait({ timeoutMs: 1500 })).toEqual({ exitCode: 143, signal: "SIGTERM" });
+    expect(await owner.processes()).toMatchObject([{ status: "failed", exitCode: 143 }]);
+  });
+}
+
+test("a stopped stream worker reports the same status after a fresh lookup", async () => {
+  await using box = await createSandbox(memory());
+  const handle = await box.start("sleep 30", { name: "worker" });
+  await handle.stop({ graceMs: 0 });
+  expect([handle.status, box.process("worker").status]).toEqual(["failed", "failed"]);
+  expect(await handle.wait({ timeoutMs: 1500 })).toEqual({ exitCode: 143, signal: "SIGTERM" });
+});
+
+test("a stop finishing during name reuse cannot record an exit for the replacement", async () => {
+  const provider = memory();
+  await using owner = await createSandbox(provider);
+  await using client = await connectSandbox(provider, owner.id);
+  const name = "builder";
+  const old = await owner.start("sleep 30", { name });
+  const stopping = client.process(name).stop({ graceMs: 250 });
+  await old.wait({ timeoutMs: 1000 });
+  const active = await owner.start("sleep 30", { name });
+
+  try {
+    await stopping;
+    expect(await owner.processes()).toMatchObject([{ status: "running", exitCode: null }]);
+  } finally {
+    await active.stop({ graceMs: 0 });
+  }
+});
+
 for (const reconnect of [false, true]) {
   test(`a delayed exit cannot stop a replacement (reconnect=${reconnect})`, async () => {
     const base = memory();

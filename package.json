@@ -21,6 +21,7 @@
     "format": "oxfmt --write .",
     "format:check": "oxfmt --check .",
     "check": "bun run format && bun run lint && bun run typecheck && bun run test",
+    "pack:check": "bun run smoke:package",
     "bench": "bun run --cwd bench bench",
     "changeset": "changeset",
     "version-packages": "changeset version && bun packages/sdk/scripts/sync-version.ts && oxfmt --write packages/sdk/CHANGELOG.md && bun install --lockfile-only",

@@ -247,6 +247,44 @@ describe("files.append, files.copy, files.move, files.chmod", () => {
     expect((await box.run("stat -c %a /workspace/sgid")).stdout.trim()).toBe("755");
   });
 
+  test("search handles a large log and preserves line numbers across a multiline secret", async () => {
+    await using box = await createSandbox(memory(), { secrets: { TOKEN: "hidden\nvalue" } });
+    await box.files.write("log", "hit\n" + "x\n".repeat(150_000) + "hidden\nvalue hit");
+
+    expect(await box.files.search("hit")).toEqual([
+      { path: "/workspace/log", line: 1, text: "hit" },
+      { path: "/workspace/log", line: 150_003, text: "[REDACTED] hit" },
+    ]);
+  });
+
+  test("search stops listing directories at the last requested match in depth-first order", async () => {
+    const base = memory();
+    const listed: string[] = [];
+
+    const files = {
+      ...base.files,
+      list(id: string, path: string) {
+        listed.push(path);
+
+        return base.files.list(id, path);
+      },
+    };
+
+    await using box = await createSandbox({ ...base, files });
+    await box.files.write({
+      "a/file.txt": "hit",
+      "a/ignore.log": "hit",
+      "b.txt": "hit",
+      "c/file.txt": "hit",
+    });
+
+    expect(await box.files.search("hit", { glob: "*.txt", maxMatches: 2 })).toEqual([
+      { path: "/workspace/a/file.txt", line: 1, text: "hit" },
+      { path: "/workspace/b.txt", line: 1, text: "hit" },
+    ]);
+    expect(listed).toEqual(["/workspace", "/workspace/a"]);
+  });
+
   test("search never reveals secrets, including multiline ones and matches inside a secret", async () => {
     await using box = await createSandbox(memory(), {
       secrets: {

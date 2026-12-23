@@ -68,6 +68,8 @@ console.log(result.timedOut, result.exitCode);
 
 This prints `true null` after five seconds, and the `sleep` process in the sandbox is gone.
 
+If you cancel a run before a reconnected sandbox finishes recovering its secrets, the command never starts. The result has empty output and shows `[REDACTED]` for both `command` and `cwd`. Other calls can still use the same recovery.
+
 ## Stream output
 
 The value `run` returns is both a promise and an async iterable. Iterate it to get output as it arrives.

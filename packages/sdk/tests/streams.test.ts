@@ -41,6 +41,25 @@ const concat = (...parts: Uint8Array[]) => {
   return out;
 };
 
+test.each([
+  {
+    name: "Connect",
+    read: connectEnvelopes,
+    data: concat(connectEnvelope(1), connectEnvelope(2), connectEnvelope({}, true)),
+  },
+  { name: "NDJSON", read: ndjson, data: "1\n2\n" },
+  { name: "SSE", read: sse, data: "data: 1\n\ndata: 2\n\n" },
+])("$name discards buffered frames on abort and releases the reader", async ({ read, data }) => {
+  const body = chunked([data]);
+  const controller = new AbortController();
+  const frames = read(body, { ...options, signal: controller.signal });
+  expect((await frames.next()).done).toBe(false);
+  controller.abort();
+  await expect(frames.next()).rejects.toMatchObject({ code: "aborted" });
+  expect(body.cancelled()).toBe(true);
+  expect(body.locked).toBe(false);
+});
+
 describe("ndjson", () => {
   const text = '{"out":"héllo 🌍"}\r\n\n{"out":"ok"}\n{"exit":0}\n';
   test.each([1, 2, 3, 5, 7])("splits lines and UTF-8 across %i-byte chunks", async (size) => {

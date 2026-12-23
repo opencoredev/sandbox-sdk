@@ -236,9 +236,22 @@ export async function makeHandle<N>(
   }
 
   // Recovery can be slow, and close or destroy can land while it runs, so check again once it settles, even if it failed.
-  const guard = async () => {
+  const guard = async (signal?: AbortSignal) => {
     check();
-    await ready().finally(check);
+
+    if (signal?.aborted) return recovered;
+
+    // A cancelled run can stop waiting without cancelling recovery for other callers.
+    try {
+      if (signal && !recovered) await untilAborted(ready(), signal, "Run aborted.");
+      else await ready();
+    } catch (error) {
+      if (!signal?.aborted) throw error;
+    } finally {
+      check();
+    }
+
+    return recovered;
   };
 
   const onEvent = options.onEvent;

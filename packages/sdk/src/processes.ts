@@ -6,7 +6,7 @@ import { parseLineCursor, parseProcessRecord, parseRestartRecord } from "./core/
 import { SandboxError, invalid, isNotFound, waitDeadlineErrors, type Redactor } from "./errors.js";
 import { setLongTimeout, withRetry } from "./retry.js";
 import { defaults, pathOf, chunkRedactor } from "./run.js";
-import { isObject } from "./shared/narrow.js";
+import { isString } from "./shared/narrow.js";
 import { quote } from "./shared/shell.js";
 import {
   detachedLaunchScript,
@@ -64,6 +64,10 @@ export interface ProcessInfo {
   ports: number[];
   startedAt: number;
   exitCode: number | null;
+}
+
+interface StreamLaunch {
+  exit?: Pick<ProcessInfo, "exitCode" | "status">;
 }
 
 export interface ProcessHandle {
@@ -177,8 +181,8 @@ export function makeProcesses(
   env: Record<string, string>,
 ) {
   const root = provider.processRecordRoot ?? "/tmp/.sandbox-sdk/procs";
-  const native = new Map<string, NativeProcess>();
-  const handles = new Map<string, ProcessHandle>();
+  const native = new Map<string, { launchId: string; hook: NativeProcess }>();
+  const handles = new Map<string, ProcessHandle | "exited" | "failed">();
   // Stream providers run commands without a guest shell, so the core keeps their records with file calls.
   const streams = provider.processMode === "stream";
 
@@ -239,6 +243,10 @@ export function makeProcesses(
   }
 
   async function info(name: string): Promise<ProcessInfo> {
+    return (await readProcess(name)).current;
+  }
+
+  async function readProcess(name: string) {
     const dir = nameOf(name);
 
     const [record, exit, pid] = await Promise.all([
@@ -249,7 +257,7 @@ export function makeProcesses(
 
     const spec = parseProcessRecord(record);
 
-    return {
+    const current: ProcessInfo = {
       name,
       command: redactor.text(spec.command),
       status: exit === null ? "running" : exit === 0 ? "exited" : "failed",
@@ -258,6 +266,8 @@ export function makeProcesses(
       startedAt: spec.startedAt,
       exitCode: exit,
     };
+
+    return { current, launchId: spec.launchId };
   }
 
   async function preview(
@@ -352,11 +362,23 @@ export function makeProcesses(
     const dir = nameOf(name);
     const existing = handles.get(name);
 
-    if (existing) return existing;
-    let status: ProcessInfo["status"] = "starting";
+    if (existing && !isString(existing)) return existing;
+    let status: ProcessInfo["status"] = existing ?? "starting";
     let url: string | undefined;
     let ready = false;
     let launch: (() => Promise<void>) | undefined;
+    // A restart reuses the handle. Keep pending operations bound to the launch they observed.
+    let streamLaunch: StreamLaunch = {};
+
+    // A fresh lookup keeps the last known status but must resolve the current launch by name.
+    function finishStream(code: number) {
+      status = code === 0 ? "exited" : "failed";
+      streamLaunch.exit = { exitCode: code, status };
+
+      if (handles.get(name) !== handle) return;
+      native.delete(name);
+      handles.set(name, status);
+    }
 
     async function readEvents(options: { after?: string; maxBytes?: number } = {}) {
       const position = parseLineCursor(options.after).offset;
@@ -596,7 +618,14 @@ export function makeProcesses(
       },
       stop: (options = {}) =>
         safe(async () => {
-          let current = await info(name);
+          if (streamLaunch.exit) {
+            ready = false;
+
+            return;
+          }
+
+          const stopping = streamLaunch;
+          let { current, launchId } = await readProcess(name);
 
           // pid 0 with no exit: a start is between setup and launch. Give its launcher a moment to
           // record the pid so the kill below reaches it; a launcher that runs later sees the exit.
@@ -606,24 +635,32 @@ export function makeProcesses(
             waited += 100
           ) {
             await delay(100);
-            current = await info(name);
+            ({ current, launchId } = await readProcess(name));
           }
 
+          if (streamLaunch !== stopping || streamLaunch.exit) return;
           status = current.status;
 
           if (current.exitCode !== null) {
+            if (streams) finishStream(current.exitCode);
             await provider.files
               .remove(id, `${dir}/redact.sed`, { recursive: false })
               .catch(() => {});
             await provider.files
               .remove(id, `${dir}/redact.txt`, { recursive: false })
               .catch(() => {});
-            ready = false;
+
+            if (streamLaunch === stopping) ready = false;
 
             return;
           }
 
-          const hook = native.get(name);
+          const cached = native.get(name);
+          const hook = cached && cached.launchId === launchId ? cached.hook : undefined;
+
+          // A replacement can start during the grace period, even with the same command and pid.
+          const replaced = async () =>
+            parseProcessRecord(await files.read(`${dir}/spec.json`)).launchId !== launchId;
 
           if (hook) await hook.stop({ graceMs: options.graceMs ?? 1000 });
           // pid 0: no launcher recorded a process, so there is no group to signal.
@@ -637,6 +674,8 @@ export function makeProcesses(
               );
 
             await delay(options.graceMs ?? 1000);
+
+            if (streams && (await replaced())) return;
             const killed = await exec(`kill -KILL -${current.pid} || true`);
 
             if (killed.timedOut || killed.exitCode !== 0)
@@ -646,15 +685,26 @@ export function makeProcesses(
               );
           }
 
-          if (!(await files.exists(`${dir}/exit`))) await files.write(`${dir}/exit`, "143");
+          if (streams) {
+            await updateStreamRecord(JSON.stringify([provider.name, id, dir]), async () => {
+              if (await replaced()) return;
+              const code = await exitCode(dir);
+
+              if (code === null) await files.write(`${dir}/exit`, "143");
+
+              finishStream(code ?? 143);
+            });
+          } else if (!(await files.exists(`${dir}/exit`))) await files.write(`${dir}/exit`, "143");
           await provider.files
             .remove(id, `${dir}/redact.sed`, { recursive: false })
             .catch(() => {});
           await provider.files
             .remove(id, `${dir}/redact.txt`, { recursive: false })
             .catch(() => {});
-          status = "exited";
-          ready = false;
+
+          if (!streams) status = "exited";
+
+          if (streamLaunch === stopping) ready = false;
         }),
       restart: () =>
         safe(async () => {
@@ -663,6 +713,9 @@ export function makeProcesses(
           if (!launch) {
             const current = await info(name);
             const record = parseRestartRecord(await files.read(`${dir}/restart.json`), name);
+
+            // A reattached handle must follow its own explicit restart.
+            if (streamLaunch.exit && current.exitCode !== null) handles.set(name, handle);
             await start(record.command ?? current.command, record.options);
           } else if (streams && provider.startProcess) {
             const release = reserveStreamName(provider, id, name);
@@ -741,9 +794,10 @@ export function makeProcesses(
           void (async () => {
             try {
               const result = await safe(async () => {
+                const waiting = streamLaunch;
                 let pollMs = waitPollMs.first;
 
-                while (!settled && !(await files.exists(`${dir}/exit`))) {
+                while (!settled && !waiting.exit && !(await files.exists(`${dir}/exit`))) {
                   if (settled) return null;
 
                   const left = deadline - Date.now();
@@ -760,10 +814,14 @@ export function makeProcesses(
 
                 if (settled) return null;
 
-                const current = await info(name);
+                const current = waiting.exit ?? (await info(name));
 
                 if (settled) return null;
-                status = current.status;
+
+                if (streamLaunch === waiting && !waiting.exit) {
+                  if (streams && current.exitCode !== null) finishStream(current.exitCode);
+                  else status = current.status;
+                }
 
                 return {
                   exitCode: current.exitCode,
@@ -787,7 +845,7 @@ export function makeProcesses(
 
     handles.set(name, handle);
     // Private launch state stays outside the serializable record.
-    controllers.set(name, {
+    controllers.set(handle, {
       state(value) {
         status = value;
       },
@@ -799,19 +857,25 @@ export function makeProcesses(
       },
       launch(value) {
         launch = value;
+
+        if (streamLaunch.exit) handles.set(name, handle);
+
+        if (streams) streamLaunch = {};
       },
+      finishStream,
     });
 
     return handle;
   }
 
-  const controllers = new Map<
-    string,
+  const controllers = new WeakMap<
+    ProcessHandle,
     {
       state(status: ProcessInfo["status"]): void;
       access(url: string): void;
       ready(value: boolean): void;
       launch(fn: () => Promise<void>): void;
+      finishStream(code: number): void;
     }
   >();
 
@@ -966,7 +1030,7 @@ export function makeProcesses(
       )
         invalid(`Process ${options.name} is already running`);
       const handle = process(options.name);
-      const controller = controllers.get(options.name);
+      const controller = controllers.get(handle);
 
       const port =
         options.ready && "port" in options.ready
@@ -1024,9 +1088,7 @@ export function makeProcesses(
               maxDelayMs: 250,
             });
 
-            const parsed: unknown = JSON.parse(raw);
-
-            return isObject(parsed) && "launchId" in parsed && parsed.launchId === launchId;
+            return parseProcessRecord(raw).launchId === launchId;
           } catch {
             return false;
           }
@@ -1182,7 +1244,7 @@ export function makeProcesses(
           }
 
           ownedHook = hook;
-          native.set(options.name, hook);
+          native.set(options.name, { launchId, hook });
 
           try {
             await files.write(`${dir}/pid`, String(hook.pid));
@@ -1212,7 +1274,7 @@ export function makeProcesses(
                 filter.flush();
                 await drain();
                 await files.write(`${dir}/exit`, String(result.exitCode ?? 137));
-                controller?.state(result.exitCode === 0 ? "exited" : "failed");
+                controller?.finishStream(result.exitCode ?? 137);
               });
             })
             .catch(() => {
@@ -1277,7 +1339,7 @@ export function makeProcesses(
 
               launching = false;
               ownedHook = hook;
-              native.set(options.name, hook);
+              native.set(options.name, { launchId, hook });
 
               try {
                 await files.write(`${dir}/pid`, String(hook.pid));

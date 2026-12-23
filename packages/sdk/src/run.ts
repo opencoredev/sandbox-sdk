@@ -294,14 +294,14 @@ export interface RunObservation {
   readonly error?: SandboxError;
 }
 
-/** `guard` runs before each command: it throws when the handle is closed and waits for secret recovery. baseEnv is read per command. */
+/** `guard` runs before each command: it throws when closed and reports whether secrets are known. baseEnv is read per command. */
 export function makeRun(
   provider: Provider,
   id: string,
   redactor: Redactor,
   baseEnv: Record<string, string>,
   count: (bytes: number, resolved: boolean) => void,
-  guard: () => void | Promise<void> = () => {},
+  guard: (signal?: AbortSignal) => Promise<boolean>,
   onFinish?: (observation: RunObservation) => void,
 ) {
   return (command: string, initial: RunOptions = {}): RunHandle => {
@@ -320,8 +320,10 @@ export function makeRun(
       const started = Date.now();
       const cwd = pathOf(options.cwd);
 
+      let recovered = false;
+
       try {
-        await guard();
+        recovered = await guard(options.signal);
         const timeoutMs = options.timeoutMs ?? 120_000;
         const max = options.maxOutputBytes ?? 1_048_576;
 
@@ -333,7 +335,8 @@ export function makeRun(
           output = new BufferCap(max * 2);
 
         const controller = new AbortController();
-        let timedOut = options.signal?.aborted ?? false;
+        const skipped = options.signal?.aborted ?? false;
+        let timedOut = skipped;
 
         const abort = () => {
           timedOut = true;
@@ -413,8 +416,8 @@ export function makeRun(
               filter.truncated ||
               interleaved.truncated,
             timedOut,
-            cwd: redactor.text(cwd),
-            command: redactor.text(command),
+            cwd: recovered ? redactor.text(cwd) : "[REDACTED]",
+            command: recovered ? redactor.text(command) : "[REDACTED]",
           };
         } catch (error) {
           filter.flush();
@@ -428,7 +431,7 @@ export function makeRun(
           options.signal?.removeEventListener("abort", abort);
 
           // Backup for the guest's own EXIT trap, which a kill can skip. The run's result stands.
-          if (!completed && !provider.inlineActivity && !provider.procActivity)
+          if (!skipped && !completed && !provider.inlineActivity && !provider.procActivity)
             await Promise.resolve()
               .then(() => provider.files.remove(id, activePath, { recursive: true }))
               .catch(() => {});
@@ -448,8 +451,8 @@ export function makeRun(
       } catch (error) {
         const mapped = redactor.error(error, provider.name, id);
         onFinish?.({
-          command: redactor.text(command),
-          cwd: redactor.text(cwd),
+          command: recovered ? redactor.text(command) : "[REDACTED]",
+          cwd: recovered ? redactor.text(cwd) : "[REDACTED]",
           durationMs: Date.now() - started,
           error: mapped,
         });
