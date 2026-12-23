@@ -246,6 +246,8 @@ export function resolveConfig(options: InstaboxConnection = {}): InstaboxConfig 
   return { apiKey: apiKeyOf(options), baseUrl: baseUrlOf(options) };
 }
 
+const redirectStatuses = new Set([301, 302, 303, 307, 308]);
+
 /** Instabox through its REST API. Machines are Firecracker microVMs; `/workspace` links to the persistent `/data` disk. */
 export function createInstaboxProvider(options: InstaboxOptions = {}): InstaboxProvider {
   const baseUrl = baseUrlOf(options);
@@ -321,7 +323,8 @@ export function createInstaboxProvider(options: InstaboxOptions = {}): InstaboxP
           headers,
           body,
           signal,
-          redirect: "error",
+          // Cloudflare Workers rejects redirect: "error", so a redirect is refused below.
+          redirect: "manual",
         });
       } catch (error) {
         const kept = describeNative(error, { code: "outcome_unknown", known: true });
@@ -349,6 +352,15 @@ export function createInstaboxProvider(options: InstaboxOptions = {}): InstaboxP
           `${input.operation}: the connection failed`,
           write ? "outcome_unknown" : "unavailable",
           { sandboxId: input.sandboxId, retryable: !write, cause: kept.cause },
+        );
+      }
+
+      if (redirectStatuses.has(response.status)) {
+        await response.body?.cancel().catch(() => {});
+        throw fail(
+          `${input.operation}: the server answered with a redirect`,
+          write ? "outcome_unknown" : "unavailable",
+          { sandboxId: input.sandboxId, retryable: !write },
         );
       }
 
