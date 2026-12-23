@@ -103,6 +103,31 @@ test("a transient launch record read failure preserves the process exit and logs
   await expect(next.wait({ timeoutMs: 1500 })).resolves.toMatchObject({ exitCode: 0 });
 });
 
+for (const code of [0, 1]) {
+  test(`a fresh lookup reports a worker's terminal status (exit=${code})`, async () => {
+    const provider = memory();
+    const finish = gate();
+    let runs = 0;
+
+    provider.register("worker", async () => {
+      runs++;
+      await finish.pending;
+
+      return code;
+    });
+
+    await using box = await createSandbox(provider);
+    const name = "worker";
+    await box.start("worker", { name });
+    finish.open();
+    await setImmediate();
+    expect(box.process(name).status).toBe(code === 0 ? "exited" : "failed");
+
+    if (box.process(name).status === "failed") await box.process(name).restart();
+    expect(runs).toBe(code === 0 ? 1 : 2);
+  });
+}
+
 for (const reuseName of [false, true]) {
   test(`a second client stops the current worker by name (reuseName=${reuseName})`, async () => {
     const provider = memory();

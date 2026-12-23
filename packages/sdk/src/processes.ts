@@ -6,6 +6,7 @@ import { parseLineCursor, parseProcessRecord, parseRestartRecord } from "./core/
 import { SandboxError, invalid, isNotFound, waitDeadlineErrors, type Redactor } from "./errors.js";
 import { setLongTimeout, withRetry } from "./retry.js";
 import { defaults, pathOf, chunkRedactor } from "./run.js";
+import { isString } from "./shared/narrow.js";
 import { quote } from "./shared/shell.js";
 import {
   detachedLaunchScript,
@@ -177,7 +178,7 @@ export function makeProcesses(
 ) {
   const root = provider.processRecordRoot ?? "/tmp/.sandbox-sdk/procs";
   const native = new Map<string, { launchId: string; hook: NativeProcess }>();
-  const handles = new Map<string, ProcessHandle>();
+  const handles = new Map<string, ProcessHandle | "exited" | "failed">();
   // Stream providers run commands without a guest shell, so the core keeps their records with file calls.
   const streams = provider.processMode === "stream";
 
@@ -357,22 +358,21 @@ export function makeProcesses(
     const dir = nameOf(name);
     const existing = handles.get(name);
 
-    if (existing) return existing;
-    let status: ProcessInfo["status"] = "starting";
+    if (existing && !isString(existing)) return existing;
+    let status: ProcessInfo["status"] = existing ?? "starting";
     let url: string | undefined;
     let ready = false;
     let launch: (() => Promise<void>) | undefined;
     let streamExit: Pick<ProcessInfo, "exitCode" | "status"> | undefined;
 
-    // Keep the result on the original handle. A new lookup by name must reattach
-    // to the sandbox record, which another client can now replace.
+    // A fresh lookup keeps the last known status but must resolve the current launch by name.
     function finishStream(code: number) {
       status = code === 0 ? "exited" : "failed";
       streamExit = { exitCode: code, status };
 
       if (handles.get(name) !== handle) return;
       native.delete(name);
-      handles.delete(name);
+      handles.set(name, status);
     }
 
     async function readEvents(options: { after?: string; maxBytes?: number } = {}) {
