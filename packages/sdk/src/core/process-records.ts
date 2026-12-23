@@ -6,6 +6,7 @@ import { isNumber, isString } from "../shared/narrow.js";
 
 /** The fields of spec.json the core reads back. */
 export interface ProcessRecord {
+  launchId: string | undefined;
   command: string;
   startedAt: number;
   port: number | undefined;
@@ -36,11 +37,16 @@ export function parseProcessRecord(text: string): ProcessRecord {
   const raw = parseJson(text, "Invalid process record");
 
   if (!isJsonObject(raw)) invalid("Invalid process record");
-  const { command, startedAt, port } = raw;
+  const { launchId, command, startedAt, port } = raw;
 
   if (!isString(command) || !isNumber(startedAt)) invalid("Invalid process record");
 
-  return { command, startedAt, port: isNumber(port) ? port : undefined };
+  return {
+    launchId: isString(launchId) ? launchId : undefined,
+    command,
+    startedAt,
+    port: isNumber(port) ? port : undefined,
+  };
 }
 
 /** Fields of the wrong type are dropped, so a record from an older SDK still restarts. */
