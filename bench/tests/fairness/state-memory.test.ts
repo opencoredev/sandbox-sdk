@@ -47,9 +47,11 @@ import { hostBox, hostSession } from "./host-box.js";
 
 const setup = providerSetup("e2b");
 const linux = platform() === "linux";
-// Below Linux's ephemeral range (32768+), so an outgoing connection never holds the port.
+// Below Linux's ephemeral range (32768+), so an outgoing connection never holds the port. In order
+// from a random start, so tests that run side by side never share one.
+let nextPort = Math.floor(Math.random() * 12_000);
 
-const port = () => 20_000 + Math.floor(Math.random() * 12_000);
+const port = () => 20_000 + (nextPort++ % 12_000);
 const noSignal = new AbortController().signal;
 const has = (bin: string) => spawnSync("sh", ["-c", `command -v ${bin}`]).status === 0;
 const available = runtimes.filter((runtime) => linux && has(runtime));
