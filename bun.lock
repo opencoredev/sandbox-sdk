@@ -173,7 +173,7 @@
     },
     "packages/sdk": {
       "name": "@opencoredev/sandbox-sdk",
-      "version": "1.6.0",
+      "version": "1.7.0",
       "bin": {
         "sandbox-sdk": "./dist/cli.js",
       },
