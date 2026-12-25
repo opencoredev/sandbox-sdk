@@ -11,7 +11,7 @@
 
 - 405902f: Read process logs in blocks inside the sandbox instead of one byte at a time. A full page of `logs()` or `lines()` took about 50 ms inside the sandbox and now takes about 10 ms, and the process's own log writes wait less behind the read.
 - afb5396: Cancel runs promptly during secret recovery and hide the command and working directory until recovery finishes. Stop delivering buffered stream frames after cancellation. Fix searches in large logs and stop traversing directories once the match limit is reached.
-- 405902f: Redact secrets from command output with far less CPU. With several secrets or a private key registered, a run that printed 300 KB line by line held the event loop for about 300 ms and now takes about 28 ms. The redacted output is unchanged.
+- 405902f: Redact secrets from command output with far less CPU. On one test machine, a run that printed 2 MB line by line with four secrets registered held the event loop for about 1.2 s and now takes about 50 ms. The redacted output is unchanged.
 - 611ba13: Keep active sandboxes out of idle cleanup and preserve process output across stream failures. Report an uncertain stop when cancellation cannot confirm that a process exited. Long memory sandbox timeouts now wait for the requested interval.
 - afb5396: Fix stopping a memory sandbox process by name after another client reuses the name. Stopping the finished handle leaves the replacement running.
 
