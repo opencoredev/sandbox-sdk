@@ -253,7 +253,7 @@ Each adapter's key mode, capabilities, limits, and peer package range are listed
 - `connect(id)`
 - `list(labels)`
 - `destroy(id)`
-- `exec(id, { command, cwd, env, stdin, timeoutMs, signal, onChunk })`, returning `{ exitCode, timedOut }`
+- `exec(id, { command, cwd, env, stdin, timeoutMs, signal, onChunk })`, returning `{ exitCode, timedOut }`. An adapter that skips output of a stream sets `gap: true` on that stream's next chunk, so the core can hide the rest of a secret whose start was skipped
 - `files` primitives: `read`, `write`, `list`, `stat`, `remove`, `mkdir`
 - `previewUrl(id, port)`
 - optional `pause`, `resume`, `snapshot`, `terminal`, `deleteSnapshot`, `buildTemplate`, `usage`, `files.watch`, and native process hooks
