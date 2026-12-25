@@ -47,9 +47,12 @@ import { hostBox, hostSession } from "./host-box.js";
 
 const setup = providerSetup("e2b");
 const linux = platform() === "linux";
-// Below Linux's ephemeral range (32768+), so an outgoing connection never holds the port.
 
-const port = () => 20_000 + Math.floor(Math.random() * 12_000);
+// Below Linux's ephemeral range (32768+), so an outgoing connection never holds the port. In order
+// from a random start, so tests that run side by side never share one.
+let nextPort = Math.floor(Math.random() * 12_000);
+
+const port = () => 20_000 + (nextPort++ % 12_000);
 const noSignal = new AbortController().signal;
 const has = (bin: string) => spawnSync("sh", ["-c", `command -v ${bin}`]).status === 0;
 const available = runtimes.filter((runtime) => linux && has(runtime));
@@ -575,9 +578,11 @@ describe.each(available)("guest programs in %s", (runtime) => {
   }, 60_000);
 });
 
-describe.runIf(linux && available.length > 0)(
-  "state-survival and memory-pressure on this machine",
-  () => {
+// These tests mostly wait: for a hold, a beat or a poll. Each has its own directory, port and
+// processes, and signals only a process whose stamp it holds, so they run side by side.
+describe
+  .runIf(linux && available.length > 0)
+  .concurrent("state-survival and memory-pressure on this machine", () => {
     const plan = async (holdMs: number) => ({
       ...defaultStateOptions,
       holdMs,
@@ -620,19 +625,23 @@ describe.runIf(linux && available.length > 0)(
       };
 
       const check = stateSurvivalCheck(frozen);
-      const entry = await runOnHost(check, hostSession({ suspend: freeze }).open);
+
+      // Long enough that 20% of it covers the 2 s beat-sampling allowance.
+      const awake = await plan(20_000);
+      const nothing: Suspend = { kind: "pause", pause: async () => {}, resume: async () => {} };
+      const keptCheck = stateSurvivalCheck(awake);
+
+      const [entry, keptEntry] = await Promise.all([
+        runOnHost(check, hostSession({ suspend: freeze }).open),
+        runOnHost(keptCheck, hostSession({ suspend: nothing }).open),
+      ]);
+
       expect(entry.status, entry.reason ?? "").toBe("completed");
       expect(check.resultSchema.parse(entry.result).suspend).toMatchObject({
         kind: "measured",
         verdict: "in-ram",
         serverRestarted: false,
       });
-
-      // Long enough that 20% of it covers the 2 s beat-sampling allowance.
-      const awake = await plan(20_000);
-      const nothing: Suspend = { kind: "pause", pause: async () => {}, resume: async () => {} };
-      const keptCheck = stateSurvivalCheck(awake);
-      const keptEntry = await runOnHost(keptCheck, hostSession({ suspend: nothing }).open);
       expect(keptCheck.resultSchema.parse(keptEntry.result).suspend).toMatchObject({
         kind: "measured",
         verdict: "kept-running",
@@ -1245,5 +1254,4 @@ describe.runIf(linux && available.length > 0)(
       const gone = await runOnHost(stateSurvivalCheck(await plan(1_000)), open);
       expect(gone).toMatchObject({ destroyed: true, cleanupError: null });
     }, 60_000);
-  },
-);
+  });

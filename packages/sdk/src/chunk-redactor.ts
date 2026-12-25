@@ -76,7 +76,19 @@ export function chunkRedactor(
   }
 
   let dirtyHold: DirtyHold | undefined;
-  const emittedTail: Record<OutputChunk["stream"], string> = { stdout: "", stderr: "" };
+
+  /** The end of what a stream emitted, for secrets that straddle two emissions. */
+  interface Emitted {
+    /** Joined and cut to the last `keep` characters when a straddling secret is possible. */
+    pieces: string[];
+    length: number;
+    keep: number;
+    /** Whether the text may end with the start of a secret. While false, clean output needs no look back. */
+    open: boolean;
+    secrets: readonly string[];
+  }
+
+  const emitted: Partial<Record<OutputChunk["stream"], Emitted>> = {};
   let markerAdjSecret: boolean | undefined;
   let markerAdjSecretsLen = -1;
 
@@ -163,6 +175,12 @@ export function chunkRedactor(
   ): number {
     if (searchFrom >= endLimit) return -1;
 
+    if (secrets === redactor.secrets && endLimit === text.length) {
+      const start = redactor.prefixStart(text, searchFrom, strictProper);
+
+      if (start !== undefined) return start;
+    }
+
     let bestLen = 0;
 
     for (const secret of secrets) {
@@ -213,11 +231,53 @@ export function chunkRedactor(
     stderr: false,
   };
 
-  function emitSafe(chunk: OutputChunk) {
+  function emittedTail(state: Emitted): string {
+    const text = state.pieces.length === 1 ? (state.pieces[0] ?? "") : state.pieces.join("");
+    const cut = text.length - state.keep;
+    const tail = cut > 0 ? text.slice(snapBeforeMarker(text, cut)) : text;
+    state.pieces = [tail];
+    state.length = tail.length;
+
+    return tail;
+  }
+
+  function endsOpen(text: string): boolean {
+    return redactor.prefixStart(text, 0, true) !== -1;
+  }
+
+  /** `clean`: the text holds no secret and does not end with the start of one. */
+  function emitSafe(chunk: OutputChunk, clean = false) {
     if (!chunk.text) return;
 
     if (interleaved || failClosedEmitted[chunk.stream]) {
-      const prev = emittedTail[chunk.stream];
+      const secrets = redactor.secrets;
+      const keep = Math.max(redactor.maxLength, marker.length);
+
+      const state = (emitted[chunk.stream] ??= {
+        pieces: [],
+        length: 0,
+        keep,
+        open: false,
+        secrets,
+      });
+
+      if (state.secrets !== secrets) {
+        state.open = endsOpen(emittedTail(state));
+        state.secrets = secrets;
+        state.keep = keep;
+      }
+
+      if (clean && !state.open) {
+        state.pieces.push(chunk.text);
+        state.length += chunk.text.length;
+
+        if (state.length > 2 * keep + 4096) emittedTail(state);
+        emit(chunk);
+
+        return;
+      }
+
+      const prev = emittedTail(state);
       let out = chunk.text;
 
       if (prev && !redactor.hasMatch(prev) && redactor.hasMatch(prev + out)) {
@@ -230,18 +290,8 @@ export function chunkRedactor(
             : combined;
       }
 
-      const maxTail = Math.max(redactor.maxLength, marker.length);
-      const nextTail = prev + out;
-
-      if (nextTail.length > maxTail) {
-        let cut = nextTail.length - maxTail;
-        const snapped = snapBeforeMarker(nextTail, cut);
-
-        if (snapped < cut) cut = snapped;
-        emittedTail[chunk.stream] = nextTail.slice(cut);
-      } else {
-        emittedTail[chunk.stream] = nextTail;
-      }
+      state.pieces = [prev + out];
+      state.open = endsOpen(emittedTail(state));
 
       if (out) emit({ stream: chunk.stream, text: out });
 
@@ -278,6 +328,15 @@ export function chunkRedactor(
     }
 
     return text.length;
+  }
+
+  /** Whether `text` can be emitted unchanged when nothing is held: it holds no secret, and no secret
+   * or marker starts at its end. False when that is not cheap to tell. */
+  function isClean(text: string): boolean {
+    return (
+      redactor.isClean(text) &&
+      (!marker.includes(text.charAt(text.length - 1)) || rawPrefixLength(text) === text.length)
+    );
   }
 
   /** Snap `pos` left of any `[REDACTED]` marker it currently splits (strictly O(1)). */
@@ -1080,8 +1139,10 @@ export function chunkRedactor(
         stallKmp.secrets === redactor.secrets
       ) {
         const tailEnd = interleaved ? endTailAll : endTail[first.stream];
+        const added = stallDelta.reduce((sum, piece) => sum + piece.length, 0);
 
-        if (rawPrefixLength(tailEnd) === tailEnd.length) {
+        // Once the new text outweighs the held text, one scan of both costs less than a KMP pass per secret.
+        if (added * 2 < rawLen && rawPrefixLength(tailEnd) === tailEnd.length) {
           const delta = stallDelta;
           stallDelta = [];
 
@@ -1419,6 +1480,13 @@ export function chunkRedactor(
       }
 
       if (!chunk.text) return;
+
+      if (queue.length === 0 && isClean(chunk.text)) {
+        emitSafe({ stream: chunk.stream, text: chunk.text }, true);
+
+        return;
+      }
+
       const bytes = Buffer.byteLength(chunk.text);
       const endCap = marker.length - 1;
       const cKeep = chainKeep();

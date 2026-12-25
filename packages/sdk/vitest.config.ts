@@ -1,4 +1,7 @@
 import { defineConfig } from "vitest/config";
+import { BaseSequencer } from "vitest/node";
+import { balancedShards } from "./tests/balanced-shards.ts";
+import durations from "./tests/durations.json" with { type: "json" };
 
 export default defineConfig({
   test: {
@@ -10,5 +13,6 @@ export default defineConfig({
     teardownTimeout: 10_000,
     // The suite shares machines with other work, so it never takes every core.
     maxWorkers: 4,
+    sequence: { sequencer: balancedShards(BaseSequencer, durations) },
   },
 });

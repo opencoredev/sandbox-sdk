@@ -85,7 +85,9 @@ describe("P1.1: reported spend covers every sandbox until it is confirmed gone",
   /**
    * One cohort member priced as Boat with a dollar cap of exactly its reserve. Creates return
    * `createDelayMs` after the sandbox exists; once `slowAfter()` holds, ownership listings and
-   * deletes take `slowMs` each, and the first `failures` deletes fail.
+   * deletes take `slowMs` each, and the first `failures` deletes fail. With `outliveCap`, the clock
+   * jumps past the cap's worth of time when the final sweep starts. Without it, a run that a busy
+   * machine ends early can rightly cost less than the cap.
    */
   async function overrun(input: {
     kind: "survival" | "cpu-burst";
@@ -93,6 +95,7 @@ describe("P1.1: reported spend covers every sandbox until it is confirmed gone",
     createDelayMs: number;
     slowMs: number;
     failures: number;
+    outliveCap?: boolean;
   }) {
     const plan = { windowMs: 1000, intervalMs: 1000 };
     const bound = cohortBoundMs(input.kind, input.timeout, plan);
@@ -110,6 +113,7 @@ describe("P1.1: reported spend covers every sandbox until it is confirmed gone",
     // final sweep first listed by label, both relative to the allocation.
     const ownershipChecks: number[] = [];
     let sweepAt: number | null = null;
+    let clock: { mockRestore(): void } | undefined;
 
     provider.register("cat", async ({ stdout }) => {
       if (++heartbeats === 2) await sleep(75);
@@ -133,8 +137,15 @@ describe("P1.1: reported spend covers every sandbox until it is confirmed gone",
         .sort()
         .join(",");
 
-      if (allocatedAt > 0 && keys === "sandbox-bench-run")
-        sweepAt ??= performance.now() - allocatedAt;
+      if (allocatedAt > 0 && keys === "sandbox-bench-run" && sweepAt === null) {
+        sweepAt = performance.now() - allocatedAt;
+
+        if (input.outliveCap) {
+          const now = performance.now.bind(performance);
+          // A second more than the bound, because Boat bills whole seconds.
+          clock = vi.spyOn(performance, "now").mockImplementation(() => now() + bound + 1000);
+        }
+      }
 
       if (allocatedAt > 0 && sweepAt === null && keys !== "sandbox-bench-run")
         ownershipChecks.push(performance.now() - allocatedAt);
@@ -209,6 +220,8 @@ describe("P1.1: reported spend covers every sandbox until it is confirmed gone",
         ownershipChecks,
       };
     } finally {
+      clock?.mockRestore();
+
       for (const s of await list({})) await destroy(s.id);
     }
   }
@@ -246,6 +259,7 @@ describe("P1.1: reported spend covers every sandbox until it is confirmed gone",
       createDelayMs: 145,
       slowMs: 155,
       failures: Infinity,
+      outliveCap: true,
     });
 
     const budget = run.report.budgets.boat;

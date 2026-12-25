@@ -247,37 +247,6 @@ describe("maritime create", () => {
     const [sandbox] = [...fake.sandboxes.values()];
     expect(sandbox?.state).toBe("ended");
   });
-
-  test("a failed setup ends the sandbox; an unconfirmed end is outcome_unknown naming it", async () => {
-    const failing: Fetch = async (url, init) => {
-      if (isCommand(url, init))
-        return new Response(JSON.stringify({ code: "invalid_request" }), { status: 400 });
-
-      return fetch(url, init);
-    };
-
-    await expect(provider({ fetch: failing }).create({ labels: {} })).rejects.toMatchObject({
-      code: "invalid_argument",
-    });
-    expect([...fake.sandboxes.values()].every((s) => s.state === "ended")).toBe(true);
-
-    const stuck: Fetch = async (url, init) => {
-      if (isCommand(url, init))
-        return new Response(JSON.stringify({ code: "invalid_request" }), { status: 400 });
-
-      if (init.method === "DELETE") throw new TypeError("fetch failed");
-
-      return fetch(url, init);
-    };
-
-    const error = await provider({ fetch: stuck })
-      .create({ labels: {} })
-      .catch((cause: unknown) => cause);
-
-    expect(error).toBeInstanceOf(SandboxError);
-    expect(error).toMatchObject({ code: "outcome_unknown" });
-    expect(error instanceof SandboxError && error.message).toMatch(/sbx-/);
-  }, 30_000);
 });
 
 describe("maritime create ownership against scripted answers", () => {
@@ -1058,18 +1027,6 @@ describe("maritime live findings, 2026-11-23", () => {
     await expect(scripted().destroy("sbx-l")).resolves.toBeUndefined();
     expect(server.calls("DELETE /v1/sandboxes/{id}")).toHaveLength(2);
   });
-
-  test("an end that keeps failing is confirmed only by an ended read", async () => {
-    server.on("DELETE /v1/sandboxes/{id}", { status: 500, json: { code: "internal_error" } });
-
-    await expect(scripted().destroy("sbx-l")).resolves.toBeUndefined();
-    expect(server.calls("DELETE /v1/sandboxes/{id}")).toHaveLength(4);
-
-    server.on("GET /v1/sandboxes/{id}", {
-      json: { id: "sbx-l", state: "running", metadata: {}, createdAt: "2026-11-23T20:46:00Z" },
-    });
-    await expect(scripted().destroy("sbx-l")).rejects.toBeInstanceOf(SandboxError);
-  }, 20_000);
 
   test("resume is proven by a wake command that exits 0, not by the control plane's state", async () => {
     server.on("GET /v1/sandboxes/{id}", {

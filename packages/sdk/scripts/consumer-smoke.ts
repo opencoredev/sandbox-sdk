@@ -1,6 +1,9 @@
 // Packs the SDK, installs the tarball into a fresh npm project with no provider peer (e2b needs none),
 // and checks every package.json export at runtime and under four tsc configurations.
 // Subpaths come from the exports map, so new entries are covered without edits here.
+//
+//   bun scripts/consumer-smoke.ts                build, then check
+//   SKIP_BUILD=1 bun scripts/consumer-smoke.ts   reuse dist
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { builtinModules } from "node:module";
@@ -40,6 +43,52 @@ function sh(command: string, args: string[], options: { cwd: string; timeoutMs: 
   };
 }
 
+/** `sh` without blocking, so independent checks can run at once. */
+function shAsync(command: string, args: string[], options: { cwd: string; timeoutMs: number }) {
+  return new Promise<ReturnType<typeof sh>>((done) => {
+    const child = spawn(command, args, {
+      cwd: options.cwd,
+      timeout: options.timeoutMs,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    let stdout = "";
+    let stderr = "";
+    let failure = "";
+    child.stdout.on("data", (data: Buffer) => (stdout += data.toString()));
+    child.stderr.on("data", (data: Buffer) => (stderr += data.toString()));
+    child.on("error", (error) => (failure = String(error)));
+    child.on("close", (code, signal) =>
+      done({
+        ok: code === 0,
+        stdout,
+        stderr,
+        output: `${stdout}${stderr}${failure}`,
+        timedOut: signal !== null,
+      }),
+    );
+  });
+}
+
+/** Runs `work` on every item, at most four at a time, and returns the results in order. */
+async function inParallel<Item, Result>(items: Item[], work: (item: Item) => Promise<Result>) {
+  const results = new Map<Item, Result>();
+  const queue = [...items];
+
+  await Promise.all(
+    Array.from({ length: 4 }, async () => {
+      for (let item = queue.shift(); item !== undefined; item = queue.shift())
+        results.set(item, await work(item));
+    }),
+  );
+
+  return items.flatMap((item) => {
+    const result = results.get(item);
+
+    return result === undefined ? [] : [{ item, result }];
+  });
+}
+
 function must(command: string, args: string[], options: { cwd: string; timeoutMs: number }) {
   const result = sh(command, args, options);
 
@@ -69,7 +118,8 @@ function check(label: string, ok: boolean, detail = "") {
 }
 
 // Step 1: build and pack.
-must("bun", ["run", "build"], { cwd: sdkDir, timeoutMs: 300_000 });
+if (process.env.SKIP_BUILD !== "1")
+  must("bun", ["run", "build"], { cwd: sdkDir, timeoutMs: 300_000 });
 
 rmSync(packDir, { recursive: true, force: true });
 
@@ -278,31 +328,20 @@ check(
 
 // Step 3a: runtime import of every subpath. A missing eager peer must fail by naming the peer;
 // a missing lazy peer must load, then fail on first use with the SDK's install hint.
-for (const row of rows) {
+const loads = await inParallel(rows, async (row) => {
   const missing = row.runtime.eager.filter((name) => !isInstalled(name));
 
-  const result = sh(
+  const loaded = await shAsync(
     "node",
     ["--input-type=module", "-e", `await import(${JSON.stringify(row.spec)})`],
     { cwd: consumerDir, timeoutMs: 30_000 },
   );
 
-  if (missing.length === 0)
-    check(
-      `runtime import ${row.spec}`,
-      result.ok,
-      result.ok ? "" : result.output.split("\n").find((line) => line.includes("Error")),
-    );
-  else
-    check(
-      `runtime import ${row.spec} fails clearly without ${missing.join(", ")}`,
-      !result.ok && missing.some((name) => result.output.includes(`'${name}`)),
-      result.ok ? "unexpectedly loaded" : "",
-    );
   const lazyMissing = row.runtime.lazy.filter((name) => !isInstalled(name));
   const factory = row.subpath.slice(2);
 
-  if (lazyMissing.length === 0 || missing.length > 0) continue;
+  if (lazyMissing.length === 0 || missing.length > 0)
+    return { missing, loaded, lazyMissing, used: undefined };
 
   // Dummy credentials get each adapter past its config checks; the absent peer fails before any network call.
   const probe = `const m = await import(${JSON.stringify(row.spec)}); const { createSandbox } = await import(${JSON.stringify(pkg.name)});
@@ -310,10 +349,31 @@ if (typeof m[${JSON.stringify(factory)}] !== "function") { console.log("no facto
 const dummy = { apiKey: "x", token: "x", teamId: "x", projectId: "x", workspaceId: "x" };
 try { await createSandbox(m[${JSON.stringify(factory)}](dummy)); console.log("created"); } catch (error) { console.log(error.code, error.message); }`;
 
-  const used = sh("node", ["--input-type=module", "-e", probe], {
+  const used = await shAsync("node", ["--input-type=module", "-e", probe], {
     cwd: consumerDir,
     timeoutMs: 30_000,
   });
+
+  return { missing, loaded, lazyMissing, used };
+});
+
+for (const { item: row, result } of loads) {
+  const { missing, loaded, lazyMissing, used } = result;
+
+  if (missing.length === 0)
+    check(
+      `runtime import ${row.spec}`,
+      loaded.ok,
+      loaded.ok ? "" : loaded.output.split("\n").find((line) => line.includes("Error")),
+    );
+  else
+    check(
+      `runtime import ${row.spec} fails clearly without ${missing.join(", ")}`,
+      !loaded.ok && missing.some((name) => loaded.output.includes(`'${name}`)),
+      loaded.ok ? "unexpectedly loaded" : "",
+    );
+
+  if (!used) continue;
 
   const named = lazyMissing.some((name) => used.output.includes(`Install ${name}`));
   check(
@@ -432,7 +492,7 @@ const modes = [
 ];
 
 function tsc(files: string[], mode: (typeof modes)[number], skipLibCheck: boolean) {
-  const config = `tsconfig.${mode.name}.${skipLibCheck ? "skip" : "full"}.json`;
+  const config = `tsconfig.${files[0]}.${mode.name}.${skipLibCheck ? "skip" : "full"}.json`;
 
   const compilerOptions = {
     target: "es2022",
@@ -446,62 +506,71 @@ function tsc(files: string[], mode: (typeof modes)[number], skipLibCheck: boolea
 
   writeFileSync(join(consumerDir, config), JSON.stringify({ compilerOptions, files }, null, 2));
 
-  return sh(join(consumerDir, "node_modules/.bin/tsc"), ["-p", config], {
+  return shAsync(join(consumerDir, "node_modules/.bin/tsc"), ["-p", config], {
     cwd: consumerDir,
     timeoutMs: 120_000,
   });
 }
 
-for (const mode of modes) {
-  for (const skipLibCheck of [true, false]) {
-    const result = tsc(["index.ts", "entries.ts"], mode, skipLibCheck);
+const appFiles = ["index.ts", "entries.ts"];
+
+const compiles = await inParallel(
+  [appFiles, ...(untypeable.length > 0 ? [["absent-peers.ts"]] : [])].flatMap((files) =>
+    modes.flatMap((mode) => [true, false].map((skipLibCheck) => ({ files, mode, skipLibCheck }))),
+  ),
+  ({ files, mode, skipLibCheck }) => tsc(files, mode, skipLibCheck),
+);
+
+for (const { item, result } of compiles) {
+  const { files, mode, skipLibCheck } = item;
+
+  if (files === appFiles) {
     check(
       `tsc ${mode.name} skipLibCheck=${skipLibCheck} (${typeable.length} subpaths + app)`,
       result.ok,
       result.output.trim(),
     );
+    continue;
   }
-}
 
-// Subpaths whose peer is absent: skipLibCheck hides the gap, a full check must name only that subpath's own peer.
-if (untypeable.length > 0) {
-  for (const mode of modes) {
-    const skipped = tsc(["absent-peers.ts"], mode, true);
+  // Subpaths whose peer is absent: skipLibCheck hides the gap, a full check must name only that subpath's own peer.
+  if (skipLibCheck) {
     check(
       `tsc ${mode.name} skipLibCheck=true with absent peers compiles`,
-      skipped.ok,
-      skipped.output.trim(),
+      result.ok,
+      result.output.trim(),
     );
-    const full = tsc(["absent-peers.ts"], mode, false);
-    const errors = full.output.split("\n").filter((line) => line.includes("error TS"));
-
-    const stray = errors.filter((line) => {
-      const match =
-        /^node_modules\/(?:@[^/]+\/)?[^/]+\/dist\/(.+?)\(\d+,\d+\): error TS2307: Cannot find module '([^']+)'/.exec(
-          line,
-        );
-
-      if (!match?.[1] || !match[2]) return true;
-      const owner = untypeable.find((row) => row.typePeers.includes(packageName(match[2] ?? "")));
-
-      return owner === undefined || isInstalled(packageName(match[2]));
-    });
-
-    const named = [
-      ...new Set(
-        errors
-          .map((line) => /Cannot find module '([^']+)'/.exec(line)?.[1])
-          .filter((name) => name !== undefined)
-          .map(packageName),
-      ),
-    ].sort();
-
-    check(
-      `tsc ${mode.name} skipLibCheck=false with absent peers reports only missing peers`,
-      errors.length > 0 && stray.length === 0,
-      stray.length ? stray.join("\n") : `TS2307 for ${named.join(", ")}`,
-    );
+    continue;
   }
+
+  const errors = result.output.split("\n").filter((line) => line.includes("error TS"));
+
+  const stray = errors.filter((line) => {
+    const match =
+      /^node_modules\/(?:@[^/]+\/)?[^/]+\/dist\/(.+?)\(\d+,\d+\): error TS2307: Cannot find module '([^']+)'/.exec(
+        line,
+      );
+
+    if (!match?.[1] || !match[2]) return true;
+    const owner = untypeable.find((row) => row.typePeers.includes(packageName(match[2] ?? "")));
+
+    return owner === undefined || isInstalled(packageName(match[2]));
+  });
+
+  const named = [
+    ...new Set(
+      errors
+        .map((line) => /Cannot find module '([^']+)'/.exec(line)?.[1])
+        .filter((name) => name !== undefined)
+        .map(packageName),
+    ),
+  ].sort();
+
+  check(
+    `tsc ${mode.name} skipLibCheck=false with absent peers reports only missing peers`,
+    errors.length > 0 && stray.length === 0,
+    stray.length ? stray.join("\n") : `TS2307 for ${named.join(", ")}`,
+  );
 }
 
 console.log("\nSubpath needs (runtime | types):");

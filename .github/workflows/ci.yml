@@ -49,29 +49,30 @@ jobs:
       - run: bun run lint
       - run: bun run typecheck
 
-  # The SDK unit tests import source files, so they need no build. Three shards
-  # keep each run well within the job's 120-second timeout.
+  # The SDK unit tests import source files, so they need no build. The vitest
+  # config spreads the slow files over the shards. Installing only this package's
+  # dependencies halves the download, which a slow network makes the longest step.
   sdk-tests:
-    name: sdk tests (${{ matrix.shard }}/3)
-    # Some tests stream output under a fixed deadline; on 4 vCPU next to four vitest
-    # workers the freestyle cancellation test misses it, so these shards use 8 vCPU.
+    name: sdk tests (${{ matrix.shard }}/4)
+    # Some tests stream output under a fixed deadline next to four vitest workers, so
+    # these shards use 8 vCPU.
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'instabox-large' }}
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.4
-      - run: bun install --frozen-lockfile
-      - run: timeout 120s bunx vitest run --maxWorkers=4 --shard=${{ matrix.shard }}/3
+      - run: bun install --frozen-lockfile --filter '@opencoredev/sandbox-sdk'
+      - run: timeout 120s bunx vitest run --maxWorkers=4 --shard=${{ matrix.shard }}/4
         working-directory: packages/sdk
 
-  # The bench tests import the built SDK, so each shard builds it first. Three
-  # shards keep each one well within the bench suite's 300-second timeout.
+  # The bench tests import the built SDK, so each shard bundles it first. The
+  # static, workspace and package jobs also build its type declarations.
   bench-tests:
     name: bench tests (${{ matrix.shard }}/3)
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || 'instabox-medium' }}
@@ -85,9 +86,10 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.4
-      - run: bun install --frozen-lockfile
-      - run: bun run --cwd packages/sdk build
-      - run: timeout 300s bunx vitest run --dir tests --maxWorkers=2 --shard=${{ matrix.shard }}/3
+      - run: bun install --frozen-lockfile --filter '@opencoredev/sandbox-sdk' --filter '@sandbox-sdk/bench'
+      - run: bun scripts/build.ts
+        working-directory: packages/sdk
+      - run: timeout 300s bunx vitest run --dir tests --maxWorkers=3 --shard=${{ matrix.shard }}/3
         working-directory: bench
 
   # Builds every workspace and runs the other packages' tests. One task at a
@@ -121,7 +123,7 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
-      - run: bun install --frozen-lockfile
+      - run: bun install --frozen-lockfile --filter './' --filter '@opencoredev/sandbox-sdk'
       - run: bun run --cwd packages/sdk build
       - run: bun run smoke:package
         env:

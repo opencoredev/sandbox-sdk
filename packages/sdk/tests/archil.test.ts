@@ -95,20 +95,6 @@ describe("Archil exec", () => {
     expect(calls.kills).toBe(1);
   });
 
-  test("an unconfirmed kill is outcome_unknown", { timeout: 20_000 }, async () => {
-    const { process } = scripted({ killConfirms: false });
-    const controller = new AbortController();
-    setTimeout(() => controller.abort(), 10);
-
-    await expect(
-      execute({
-        runner: { run: async () => process },
-        sandboxId: "box",
-        input: input({ signal: controller.signal }),
-      }),
-    ).rejects.toMatchObject({ code: "outcome_unknown" });
-  });
-
   test("a process connection that fails without an HTTP answer is outcome_unknown", async () => {
     await expect(
       execute({
@@ -145,7 +131,24 @@ describe("Archil exec", () => {
   });
 });
 
-describe("Archil exec deadlines", () => {
+// Three of these wait out the 10 s kill window, each on a process of its own, so they wait together.
+describe.concurrent("Archil exec", () => {
+  test("an unconfirmed kill is outcome_unknown", { timeout: 20_000 }, async () => {
+    const { process } = scripted({ killConfirms: false });
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 10);
+
+    await expect(
+      execute({
+        runner: { run: async () => process },
+        sandboxId: "box",
+        input: input({ signal: controller.signal }),
+      }),
+    ).rejects.toMatchObject({ code: "outcome_unknown" });
+  });
+});
+
+describe.concurrent("Archil exec deadlines", () => {
   test("a start still unanswered at the deadline is stopped once it lands", async () => {
     const { process, calls } = scripted();
 
@@ -164,7 +167,7 @@ describe("Archil exec deadlines", () => {
   test(
     "a start that lands after the kill window is still stopped",
     { timeout: 30_000 },
-    async () => {
+    async ({ expect }) => {
       const { process, calls } = scripted();
 
       await expect(

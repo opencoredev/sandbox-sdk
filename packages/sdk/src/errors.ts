@@ -1,4 +1,5 @@
 import type { InspectOptionsStylized, inspect as nodeInspect } from "node:util";
+import { SecretScan, minScanLength, type LiteralPattern } from "./secret-scan.js";
 import { isBoolean, isNumber, isObject, isString } from "./shared/narrow.js";
 
 /**
@@ -162,13 +163,6 @@ const unscrubbedEvidence = new WeakMap<Error, Pick<NativeEvidence, "providerMess
 
 function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-/** The `lastIndex`/`exec`/`test` surface of a global RegExp that {@link Redactor} uses. */
-interface LiteralPattern {
-  lastIndex: number;
-  exec(text: string): { readonly index: number; readonly 0: string } | null;
-  test(text: string): boolean;
 }
 
 /** Engines cap regex size (V8 rejects long single-character runs, JSC rejects ~1 MiB patterns) and their SyntaxError quotes the pattern, so longer alternations use {@link literalPattern}. */
@@ -373,6 +367,7 @@ export class Redactor {
   private registered = new Set<string>();
   private values = new Set<string>();
   private primaryPattern: LiteralPattern | undefined;
+  private scan: SecretScan | undefined;
   private markerSubPattern: RegExp | undefined;
   private leftPrefixes: string[] = [];
   private rightSuffixes: string[] = [];
@@ -408,14 +403,19 @@ export class Redactor {
 
     outside.sort((a, b) => b.length - a.length);
     this.outsideSecrets = outside;
-    const primarySource = outside.map(escapeRegExp).join("|");
+    this.scan = undefined;
 
-    this.primaryPattern =
-      outside.length === 0
-        ? undefined
-        : primarySource.length > maxRegExpSource
+    if (outside.length === 0) this.primaryPattern = undefined;
+    else if ((outside.at(-1)?.length ?? 0) >= minScanLength)
+      this.primaryPattern = this.scan = new SecretScan(outside, literalPattern);
+    else {
+      const primarySource = outside.map(escapeRegExp).join("|");
+
+      this.primaryPattern =
+        primarySource.length > maxRegExpSource
           ? literalPattern(outside)
           : new RegExp(primarySource, "g");
+    }
 
     const left = new Set<string>();
     const right = new Set<string>();
@@ -897,6 +897,26 @@ export class Redactor {
     }
 
     return false;
+  }
+  /**
+   * {@link SecretScan.prefixStart} over every secret. Undefined when some secret is too short to scan
+   * for or lies inside `[REDACTED]`, or when the text needs the caller's linear fallback.
+   */
+  prefixStart(text: string, from: number, proper: boolean): number | undefined {
+    this.compile();
+
+    return this.markerSubPattern ? undefined : this.scan?.prefixStart(text, from, proper);
+  }
+  /** Whether `text` holds no secret and does not end with the start of one. False when only a full redaction can tell. */
+  isClean(text: string): boolean {
+    this.compile();
+
+    return (
+      this.scan !== undefined &&
+      this.markerSubPattern === undefined &&
+      this.scan.prefixStart(text, 0, false) === -1 &&
+      !this.scan.test(text)
+    );
   }
   get secrets(): readonly string[] {
     this.compile();

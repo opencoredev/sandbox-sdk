@@ -16,7 +16,6 @@
  * Otherwise the workspace's second copy of `ai` gives snippets a different
  * `schemaSymbol` than the SDK's declarations, and valid tool maps fail to type-check.
  */
-import { spawn } from "node:child_process";
 import {
   cpSync,
   existsSync,
@@ -29,6 +28,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
+import ts from "typescript";
 import { externalPackages } from "../../../packages/sdk/scripts/externals.ts";
 
 const docsDir = resolve(import.meta.dirname, "..");
@@ -36,7 +36,6 @@ const contentDir = join(docsDir, "content");
 const outDir = join(docsDir, ".snippets");
 const stubsDir = join(docsDir, "scripts", "snippet-stubs");
 const sdkDir = resolve(docsDir, "../../packages/sdk");
-const tsc = join(docsDir, "node_modules", ".bin", "tsc");
 
 if (!existsSync(join(sdkDir, "dist"))) {
   console.error(
@@ -174,27 +173,48 @@ for (const file of walk(contentDir)) {
   projects.push(projectDir);
 }
 
-function typecheck(projectDir: string): Promise<{ status: number | null; output: string }> {
-  return new Promise((done) => {
-    const child = spawn(tsc, ["-p", projectDir, "--pretty", "false"]);
-    let output = "";
-    child.stdout.on("data", (data: Buffer) => (output += data.toString()));
-    child.stderr.on("data", (data: Buffer) => (output += data.toString()));
-    child.on("close", (status) => done({ status, output }));
+// Every page is a program of its own, so nothing one page declares can reach another. The programs
+// share parsed files: the SDK's declarations and lib.d.ts are most of the work and never change here.
+const parsed = new Map<string, ts.SourceFile | undefined>();
+
+function typecheck(projectDir: string) {
+  const config = ts.getParsedCommandLineOfConfigFile(
+    join(projectDir, "tsconfig.json"),
+    {},
+    {
+      ...ts.sys,
+      onUnRecoverableConfigFileDiagnostic: (diagnostic) => {
+        throw new Error(ts.flattenDiagnosticMessageText(diagnostic.messageText, "\n"));
+      },
+    },
+  );
+
+  if (!config) throw new Error(`snippets: ${projectDir}/tsconfig.json could not be read`);
+  const host = ts.createCompilerHost(config.options);
+  const read = host.getSourceFile;
+
+  host.getSourceFile = (fileName, languageVersion, ...rest) => {
+    if (fileName.startsWith(`${projectDir}/`)) return read(fileName, languageVersion, ...rest);
+
+    if (!parsed.has(fileName)) parsed.set(fileName, read(fileName, languageVersion, ...rest));
+
+    return parsed.get(fileName);
+  };
+
+  const program = ts.createProgram({
+    rootNames: config.fileNames,
+    options: config.options,
+    configFileParsingDiagnostics: ts.getConfigFileParsingDiagnostics(config),
+    host,
   });
+
+  // What `tsc -p` reports, in its --pretty false format.
+  const diagnostics = ts.sortAndDeduplicateDiagnostics(ts.getPreEmitDiagnostics(program));
+
+  return { status: diagnostics.length, output: ts.formatDiagnostics(diagnostics, host) };
 }
 
-// At most 4 tsc processes at once, to keep load on shared machines bounded.
-const results: { projectDir: string; status: number | null; output: string }[] = [];
-const queue = [...projects];
-
-await Promise.all(
-  Array.from({ length: Math.min(4, queue.length) }, async () => {
-    for (let projectDir = queue.shift(); projectDir; projectDir = queue.shift()) {
-      results.push({ projectDir, ...(await typecheck(projectDir)) });
-    }
-  }),
-);
+const results = projects.map((projectDir) => ({ projectDir, ...typecheck(projectDir) }));
 
 let failures = 0;
 

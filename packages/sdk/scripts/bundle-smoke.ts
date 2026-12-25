@@ -14,7 +14,7 @@
 //   SKIP_BUILD=1 bun scripts/bundle-smoke.ts            reuse dist
 //   BUNDLE_SMOKE_LIVE=boat bun scripts/bundle-smoke.ts  also create, run `echo ok` in and destroy
 //                                                       a real sandbox from an esm + splitting bundle
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   cpSync,
   mkdirSync,
@@ -227,6 +227,24 @@ function parseRow(line: string): Row | undefined {
 const bad =
   /is not a constructor|is not a function|Cannot read propert|Cannot destructure|undefined is not/;
 
+/** `spawnSync("node", [file])` without blocking, so several bundles can run at once. */
+function runNode(file: string, cwd: string, timeout: number) {
+  return new Promise<{
+    status: number | null;
+    signal: NodeJS.Signals | null;
+    stdout: string;
+    stderr: string;
+  }>((done, fail) => {
+    const child = spawn("node", [file], { cwd, timeout, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (data: Buffer) => (stdout += data.toString()));
+    child.stderr.on("data", (data: Buffer) => (stderr += data.toString()));
+    child.on("error", fail);
+    child.on("close", (status, signal) => done({ status, signal, stdout, stderr }));
+  });
+}
+
 const work = mkdtempSync(join(tmpdir(), "sandbox-sdk-bundle-smoke-"));
 
 try {
@@ -273,7 +291,8 @@ assert.equal((await loadMicrosandboxPeer()).RemoteContext.name, "Legacy");`,
     "junction",
   );
 
-  for (const { label, options, source, noBanner } of formats) {
+  // The probes mostly wait for retries, so the formats build and run side by side and report in order.
+  const runs = formats.map(async ({ label, options, source, noBanner }) => {
     const outdir = join(work, label.replace(/\W+/g, "-"));
     const extension = options.format === "cjs" ? ".cjs" : ".mjs";
 
@@ -295,16 +314,20 @@ assert.equal((await loadMicrosandboxPeer()).RemoteContext.name, "Legacy");`,
       ...options,
     });
 
+    const files = readdirSync(outdir).length;
+    const run = await runNode(join(outdir, `entry${extension}`), outdir, 300_000);
+
+    return { label, noBanner, files, result, run };
+  });
+
+  // A failed format must not reach the cleanup below while the others still use the work folder.
+  await Promise.allSettled(runs);
+
+  for (const { label, noBanner, files, result, run } of await Promise.all(runs)) {
     const warnings = [...new Set(result.warnings.map((warning) => warning.text))];
     console.log(
-      `\n${label}: ${readdirSync(outdir).length} output file(s)${warnings.length ? `, warnings: ${warnings.join("; ")}` : ""}`,
+      `\n${label}: ${files} output file(s)${warnings.length ? `, warnings: ${warnings.join("; ")}` : ""}`,
     );
-
-    const run = spawnSync("node", [join(outdir, `entry${extension}`)], {
-      cwd: outdir,
-      encoding: "utf8",
-      timeout: 300_000,
-    });
 
     const rows = run.stdout
       .split("\n")
