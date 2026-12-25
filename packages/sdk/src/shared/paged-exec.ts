@@ -146,6 +146,11 @@ export async function pagedExecute(execution: PagedExecution): Promise<ExecResul
 
   let delivered = 0;
   const decoders = { stdout: new TextDecoder(), stderr: new TextDecoder() };
+  const gaps = new Set<Stream>();
+
+  const emit = (stream: Stream, text: string) => {
+    if (text) input.onChunk(gaps.delete(stream) ? { stream, text, gap: true } : { stream, text });
+  };
 
   async function cancel() {
     // The lock makes cancellation safe even if the exec has not started yet.
@@ -155,22 +160,20 @@ export async function pagedExecute(execution: PagedExecution): Promise<ExecResul
 
     if (!isRecovery(recovery) || recovery.chunks.length > 65536)
       throw fail("Invalid cancellation output");
-    const { lost } = recovery;
+    const lost = streams.filter((stream) => recovery.lost.includes(stream));
 
     // A contiguous recovery must retain partial UTF-8 bytes. A stream whose records the bounded
     // tail skipped is flushed before it starts a new decoding segment.
-    flush(
-      decoders,
-      input,
-      streams.filter((stream) => lost.includes(stream)),
-    );
+    flush(decoders, emit, lost);
+
+    for (const stream of lost) gaps.add(stream);
 
     for (const chunk of recovery.chunks) {
       if (!isOutputRecord(chunk)) throw fail("Invalid output record");
-      emitRecord(chunk, decoders, input);
+      emitRecord(chunk, decoders, emit);
     }
 
-    flush(decoders, input);
+    flush(decoders, emit);
   }
 
   let paged = false;
@@ -225,7 +228,7 @@ export async function pagedExecute(execution: PagedExecution): Promise<ExecResul
 
     for (const record of page.chunks) {
       if (!isOutputRecord(record)) throw fail("Invalid output record");
-      emitRecord(record, decoders, input);
+      emitRecord(record, decoders, emit);
     }
 
     delivered = page.offset;
@@ -259,13 +262,13 @@ export async function pagedExecute(execution: PagedExecution): Promise<ExecResul
         const record: unknown = JSON.parse(line);
 
         if (!isOutputRecord(record)) throw fail("Invalid output record");
-        emitRecord(record, decoders, input);
+        emitRecord(record, decoders, emit);
         delivered += Buffer.byteLength(line) + 1;
       }
     }
 
     if (pending) throw fail("Incomplete output record");
-    flush(decoders, input);
+    flush(decoders, emit);
 
     return { exitCode: page.result.exitCode, timedOut: page.result.timedOut };
   } finally {
@@ -276,17 +279,12 @@ export async function pagedExecute(execution: PagedExecution): Promise<ExecResul
   }
 }
 
-function emitRecord(record: OutputRecord, decoders: Decoders, input: ExecInput) {
-  const [stream, hex] = record;
-  const text = decoders[stream].decode(Buffer.from(hex, "hex"), { stream: true });
+type Emit = (stream: Stream, text: string) => void;
 
-  if (text) input.onChunk({ stream, text });
+function emitRecord([stream, hex]: OutputRecord, decoders: Decoders, emit: Emit) {
+  emit(stream, decoders[stream].decode(Buffer.from(hex, "hex"), { stream: true }));
 }
 
-function flush(decoders: Decoders, input: ExecInput, only = streams) {
-  for (const stream of only) {
-    const text = decoders[stream].decode();
-
-    if (text) input.onChunk({ stream, text });
-  }
+function flush(decoders: Decoders, emit: Emit, only = streams) {
+  for (const stream of only) emit(stream, decoders[stream].decode());
 }

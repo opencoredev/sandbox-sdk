@@ -5,6 +5,7 @@ import type { RunHandle, RunOptions, RunResult } from "./types.js";
 import { quote } from "./shared/shell.js";
 import { setLongTimeout } from "./retry.js";
 import { chunkRedactor } from "./chunk-redactor.js";
+import { gapFilter } from "./secret-gap.js";
 
 export { chunkRedactor };
 
@@ -363,6 +364,14 @@ export function makeRun(
           interleaved.push(chunk);
         });
 
+        const gaps = gapFilter(redactor);
+
+        const flush = () => {
+          for (const chunk of gaps.flush()) filter.push(chunk);
+          filter.flush();
+          interleaved.flush();
+        };
+
         let outcome: RunResult | undefined;
 
         try {
@@ -389,7 +398,11 @@ export function makeRun(
                 streaming,
                 envMode: options.env === undefined ? "sandbox" : undefined,
                 activityPath: provider.inlineActivity ? activePath : undefined,
-                onChunk: (chunk) => filter.push(chunk),
+                onChunk(raw) {
+                  const chunk = gaps.push(raw);
+
+                  if (chunk) filter.push(chunk);
+                },
               });
 
           completed =
@@ -399,8 +412,7 @@ export function makeRun(
             !result.timedOut &&
             !controller.signal.aborted;
           timedOut ||= result.timedOut;
-          filter.flush();
-          interleaved.flush();
+          flush();
 
           outcome = {
             ok: !timedOut && result.exitCode === 0,
@@ -420,8 +432,7 @@ export function makeRun(
             command: recovered ? redactor.text(command) : "[REDACTED]",
           };
         } catch (error) {
-          filter.flush();
-          interleaved.flush();
+          flush();
           const mapped = redactor.error(error, provider.name, id);
           bus.fail(mapped);
           throw mapped;
