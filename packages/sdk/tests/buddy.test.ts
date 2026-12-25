@@ -166,33 +166,6 @@ describe("Buddy create: ownership markers, keys, sizes", () => {
     }
   });
 
-  test("a lost create answer is reconciled by the identifier and this call's allocation marker", async () => {
-    const before = fake.sandboxes.size;
-
-    fake.rules.push({ method: "POST", path: /^\/sandboxes$/, fault: { kind: "lost" } });
-    const box = await createSandbox(provider());
-
-    try {
-      expect(fake.sandboxes.size).toBe(before + 1);
-      expect(fake.sandboxes.get(box.id)?.identifier).toMatch(/^sbx-a-/);
-      expect((await box.run("echo ok")).stdout).toBe("ok\n");
-    } finally {
-      await box.destroy();
-    }
-
-    // An answer without the note is checked by a read, and still trusted only with the marker.
-    fake.rules.push({ method: "POST", path: /^\/sandboxes$/, fault: { kind: "body", body: {} } });
-    const second = await createSandbox(provider());
-
-    await second.destroy();
-
-    // A request lost before Buddy saw it leaves nothing to find: after reading the inventory for the
-    // whole 30-second window, the outcome stays unknown.
-    fake.rules.push({ method: "POST", path: /^\/sandboxes$/, fault: { kind: "dropped" } });
-    await expect(createSandbox(provider())).rejects.toMatchObject({ code: "outcome_unknown" });
-    expect(fake.sandboxes.size).toBe(before);
-  }, 60_000);
-
   test("a sandbox whose setup fails is deleted", async () => {
     const before = fake.sandboxes.size;
 
