@@ -66,19 +66,27 @@ test("finds the matches a longest-first alternation finds, on text full of near 
   }
 });
 
-test("a text that keeps almost matching a long secret is finished by the linear search", () => {
-  const secret = `${"a".repeat(3000)}b${"a".repeat(3000)}`;
-  const text = `${"a".repeat(3000)}c`.repeat(20) + secret + "a".repeat(50);
+test.each([
+  // The "c" of each near miss is seldom the first, middle or last character, so all of it is compared.
+  ["almost matching a long secret", ["a".repeat(3000)], `${"a".repeat(2000)}c`.repeat(20)],
+  [
+    "passing for the end of many secrets",
+    Array.from({ length: 50 }, (_, i) => `z${String(i).padStart(6, "0")}${"a".repeat(300)}`),
+    "a".repeat(20_000),
+  ],
+])("a text that keeps %s is finished by the linear search", (_, secrets, misses) => {
+  const secret = secrets[0] ?? "";
+  const text = `${misses}${secret}b`;
   let handed = 0;
 
-  const scan = new SecretScan([secret], (items) => {
+  const scan = new SecretScan(secrets, (items) => {
     handed++;
 
     return alternation(items);
   });
 
   expect(matches(scan, text)).toEqual([`${text.indexOf(secret)}:${secret}`]);
-  expect(handed).toBeLessThanOrEqual(1);
+  expect(handed).toBe(1);
 });
 
 test("secrets cut anywhere stay hidden and clean output around them is unchanged", async () => {

@@ -18,8 +18,8 @@ const slotOf = (first: number, second: number) => ((first << 7) ^ second) & (slo
  * secret. Most output moves it many characters at a time, however many secrets are registered.
  *
  * Results equal a global alternation RegExp of `items`, longest first: leftmost match, then longest.
- * Text that keeps almost matching a long repetitive secret would make the comparisons quadratic. Past
- * a budget {@link exec} hands the rest of that text to `linear`, and {@link prefixStart} returns
+ * Text that keeps almost matching a long repetitive secret, or many secrets that share a pair, would
+ * make the comparisons quadratic. Past a budget {@link exec} hands the rest of that text to `linear`, and {@link prefixStart} returns
  * undefined so the caller uses its own linear search.
  */
 export class SecretScan implements LiteralPattern {
@@ -91,7 +91,10 @@ export class SecretScan implements LiteralPattern {
       for (let index = 0; index < bucket.length; index++) {
         const item = bucket[index]!;
 
-        if (!probablyAt(text, start, item)) continue;
+        if (!probablyAt(text, start, item)) {
+          this.work++;
+          continue;
+        }
 
         if (text.startsWith(item, start)) {
           this.lastIndex = start + item.length;
