@@ -23,13 +23,17 @@ export interface PagedExecution {
   fail: (message: string, code?: ErrorCode) => SandboxError;
 }
 
-type Decoders = { stdout: TextDecoder; stderr: TextDecoder };
+type Stream = "stdout" | "stderr";
+
+type Decoders = Record<Stream, TextDecoder>;
+
+const streams: readonly Stream[] = ["stdout", "stderr"];
 
 /** One hex-encoded output chunk: `["stdout", "6869"]`. */
-type OutputRecord = readonly [stream: "stdout" | "stderr", hex: string, ...rest: unknown[]];
+type OutputRecord = readonly [stream: Stream, hex: string, ...rest: unknown[]];
 
-/** The cancellation program's answer: the last output records. `offset` moves when any were skipped. */
-type Recovery = { chunks: unknown[]; offset: number };
+/** The cancellation program's answer: the last output records, and the streams that may have older ones it skipped. */
+type Recovery = { chunks: unknown[]; lost: unknown[] };
 
 /** The supervisor's first response: its result, up to three records and the output size. */
 type FirstPage = {
@@ -54,8 +58,8 @@ function isRecovery(value: unknown): value is Recovery {
     isObject(value) &&
     "chunks" in value &&
     Array.isArray(value.chunks) &&
-    "offset" in value &&
-    isNumber(value.offset)
+    "lost" in value &&
+    Array.isArray(value.lost)
   );
 }
 
@@ -96,7 +100,7 @@ while pid and not os.path.exists(root+'/exit') and time.monotonic()<end: time.sl
 if pid and not os.path.exists(root+'/exit'): sys.exit(1)
 # Stderr can be recorded ahead of stdout that was written before it and still filled the pipe, so
 # each stream first gets a share of the tail. The rest goes to the newest records.
-chunks=[]
+chunks=[]; lost=[]
 start=int(sys.argv[2])
 try:
  with open(root+'/out','rb') as f:
@@ -104,7 +108,8 @@ try:
   window=max(start,size-1048576); f.seek(window)
   if window>start: f.readline()
   lines=list(f); newest=range(len(lines)-1,-1,-1); keep=set()
-  for name in (b'["stdout"',b'["stderr"'):
+  names=dict(stdout=b'["stdout"',stderr=b'["stderr"')
+  for name in names.values():
    share=16400
    for i in newest:
     if not lines[i].startswith(name): continue
@@ -118,9 +123,9 @@ try:
    if left<0: break
    keep.add(i)
   chunks=[json.loads(lines[i]) for i in sorted(keep)]
-  if window>start or len(keep)<len(lines): start=size
+  lost=[s for s in names if window>start or any(i not in keep and lines[i].startswith(names[s]) for i in newest)]
 except FileNotFoundError: pass
-print(json.dumps(dict(chunks=chunks,offset=start)))
+print(json.dumps(dict(chunks=chunks,lost=lost)))
 # Retain a tombstone if a delayed supervisor can still arrive.
 if pid: shutil.rmtree(root,ignore_errors=True)`;
 
@@ -148,17 +153,17 @@ export async function pagedExecute(execution: PagedExecution): Promise<ExecResul
     const text = await g.raw(python(cancelProgram, root, String(delivered)));
     const recovery: unknown = JSON.parse(text);
 
-    if (
-      !isRecovery(recovery) ||
-      recovery.chunks.length > 65536 ||
-      !Number.isSafeInteger(recovery.offset) ||
-      recovery.offset < delivered
-    )
+    if (!isRecovery(recovery) || recovery.chunks.length > 65536)
       throw fail("Invalid cancellation output");
+    const { lost } = recovery;
 
-    // A contiguous recovery must retain partial UTF-8 bytes. If the bounded
-    // tail skipped records, flush them before starting a new decoding segment.
-    if (recovery.offset !== delivered) flush(decoders, input);
+    // A contiguous recovery must retain partial UTF-8 bytes. A stream whose records the bounded
+    // tail skipped is flushed before it starts a new decoding segment.
+    flush(
+      decoders,
+      input,
+      streams.filter((stream) => lost.includes(stream)),
+    );
 
     for (const chunk of recovery.chunks) {
       if (!isOutputRecord(chunk)) throw fail("Invalid output record");
@@ -278,8 +283,8 @@ function emitRecord(record: OutputRecord, decoders: Decoders, input: ExecInput) 
   if (text) input.onChunk({ stream, text });
 }
 
-function flush(decoders: Decoders, input: ExecInput) {
-  for (const stream of ["stdout", "stderr"] satisfies ("stdout" | "stderr")[]) {
+function flush(decoders: Decoders, input: ExecInput, only = streams) {
+  for (const stream of only) {
     const text = decoders[stream].decode();
 
     if (text) input.onChunk({ stream, text });

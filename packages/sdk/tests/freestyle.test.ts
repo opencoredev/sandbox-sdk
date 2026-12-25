@@ -538,7 +538,7 @@ test("paging cancellation preserves split UTF-8 characters across recovery", asy
     .mockResolvedValueOnce({
       statusCode: 0,
       stderr: "",
-      stdout: JSON.stringify({ chunks: [record(Uint8Array.of(0x82, 0xac))], offset: 123 }),
+      stdout: JSON.stringify({ chunks: [record(Uint8Array.of(0x82, 0xac))], lost: [] }),
     });
 
   const read = vi.spyOn(native.fs, "readFile").mockImplementationOnce(async () => {
@@ -554,6 +554,40 @@ test("paging cancellation preserves split UTF-8 characters across recovery", asy
     });
   } finally {
     exec.mockRestore();
+    read.mockRestore();
+    await box.destroy();
+  }
+});
+
+// The guest runs the real supervisor and cancellation programs. The first page ends inside "€" on
+// stderr, and the bounded tail then has room for the rest of stderr but not for all of stdout.
+test.each([
+  ["before", "printf '\\202\\254' >&2; sleep 0.2; head -c 65536 /dev/zero | tr '\\0' x"],
+  ["after", "head -c 65536 /dev/zero | tr '\\0' x; sleep 0.2; printf '\\202\\254' >&2"],
+])("a stderr character split %s stdout that cancellation skips stays whole", async (_, rest) => {
+  const box = await createSandbox(factory());
+  const native = freestyleState.boxes.get(box.id);
+
+  if (!native) throw new Error("Missing mock VM");
+  const controller = new AbortController();
+
+  const read = vi.spyOn(native.fs, "readFile").mockImplementationOnce(async () => {
+    controller.abort();
+
+    return new Uint8Array();
+  });
+
+  try {
+    const result = await box.run(
+      `printf a; sleep 0.2; printf b; sleep 0.2; printf '\\342' >&2; sleep 0.2; ${rest}`,
+      { signal: controller.signal },
+    );
+
+    expect(read).toHaveBeenCalled();
+    expect(result).toMatchObject({ timedOut: true, stderr: "€" });
+    expect(result.stdout).toMatch(/^abx+$/);
+    expect(result.stdout.length).toBeLessThan(65536);
+  } finally {
     read.mockRestore();
     await box.destroy();
   }
