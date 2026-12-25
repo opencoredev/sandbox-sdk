@@ -71,7 +71,11 @@ function unlockCommand(lock: string): string {
   return `rm ${lock}/"$lock_me" 2>/dev/null && rmdir ${lock}`;
 }
 
+/** Block size for reading a log window: a byte-sized dd makes two system calls per byte while holding the writer's lock. */
+const logBlock = 4096;
+
 /** Print spec.json, a NUL, a `base start size status` header line, then a base64 log window.
+ * The window starts on a block boundary at or before the requested start, which the header reports.
  * It takes the writer's lock, so rotation cannot pair a new base with an old log. */
 export function logPageScript(input: {
   dir: string;
@@ -93,12 +97,14 @@ export function logPageScript(input: {
     `a=${input.after ?? '"$b"'}`,
     `s=$((a-b-${input.lookbehind}))`,
     `[ "$s" -ge 0 ] || s=0`,
+    `s=$((s/${logBlock}*${logBlock}))`,
     `e=running`,
     `if [ -f ${file.exit} ]`,
     `then e=$(cat ${file.exit})`,
     `fi`,
     `printf '%s %s %s %s\\n' "$b" "$s" "$n" "$e"`,
-    `dd if=${file.log} bs=1 skip="$s" count=${input.length} 2>/dev/null | base64`,
+    // One block more than the length holds, for the bytes the aligned start added in front.
+    `dd if=${file.log} bs=${logBlock} skip=$((s/${logBlock})) count=${Math.ceil(input.length / logBlock) + 1} 2>/dev/null | base64`,
   ].join("; ");
 }
 
