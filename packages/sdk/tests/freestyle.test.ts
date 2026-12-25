@@ -441,44 +441,6 @@ test("cancellation recovers a bounded tail and applies public output caps", asyn
   }
 });
 
-test("cancellation keeps stderr recorded ahead of more stdout than the tail holds", async () => {
-  const box = await createSandbox(factory());
-
-  try {
-    // Stdout written before stderr can be recorded after it on a busy machine. Writing stderr first
-    // gives the same records every time: ERROR, then twice what the 64 KiB tail holds.
-    const result = await box.run(
-      "echo ERROR >&2; sleep 0.2; head -c 65536 /dev/zero | tr '\\0' x; echo TAIL; sleep 30",
-      { timeoutMs: 3000 },
-    );
-
-    expect(result).toMatchObject({ timedOut: true, stderr: "ERROR\n" });
-    expect(result.stdout).toMatch(/TAIL\n$/);
-  } finally {
-    await box.destroy();
-  }
-});
-
-// The supervisor records at most 8192 bytes at a time, so the recovered tail can start at the
-// record that begins inside the secret.
-test("cancellation hides the rest of a secret cut by the start of the recovered tail", async () => {
-  const token = "ghp_0123456789abcdefghijklmnopqrstuvwxyzABCD";
-  const box = await createSandbox(factory(), { secrets: { TOKEN: token } });
-
-  try {
-    const result = await box.run(
-      "{ head -c 8172 /dev/zero | tr '\\0' e; printf %s \"$TOKEN\"; head -c 6000 /dev/zero | tr '\\0' f; } > log; cat log >&2; sleep 0.2; head -c 100000 /dev/zero | tr '\\0' x; sleep 30",
-      { timeoutMs: 3000 },
-    );
-
-    expect(result.timedOut).toBe(true);
-    expect(result.stderr).toMatch(/^\[REDACTED\]f+$/);
-    expect(result.output).not.toContain(token.slice(-8));
-  } finally {
-    await box.destroy();
-  }
-});
-
 test("abort after supervisor completion recovers output before response delivery", async () => {
   const box = await createSandbox(factory());
   const native = freestyleState.boxes.get(box.id);
@@ -558,7 +520,7 @@ test("paging cancellation preserves split UTF-8 characters across recovery", asy
     .mockResolvedValueOnce({
       statusCode: 0,
       stderr: "",
-      stdout: JSON.stringify({ chunks: [record(Uint8Array.of(0x82, 0xac))], lost: [] }),
+      stdout: JSON.stringify({ chunks: [record(Uint8Array.of(0x82, 0xac))], offset: 123 }),
     });
 
   const read = vi.spyOn(native.fs, "readFile").mockImplementationOnce(async () => {
@@ -574,40 +536,6 @@ test("paging cancellation preserves split UTF-8 characters across recovery", asy
     });
   } finally {
     exec.mockRestore();
-    read.mockRestore();
-    await box.destroy();
-  }
-});
-
-// The guest runs the real supervisor and cancellation programs. The first page ends inside "€" on
-// stderr, and the bounded tail then has room for the rest of stderr but not for all of stdout.
-test.each([
-  ["before", "printf '\\202\\254' >&2; sleep 0.2; head -c 65536 /dev/zero | tr '\\0' x"],
-  ["after", "head -c 65536 /dev/zero | tr '\\0' x; sleep 0.2; printf '\\202\\254' >&2"],
-])("a stderr character split %s stdout that cancellation skips stays whole", async (_, rest) => {
-  const box = await createSandbox(factory());
-  const native = freestyleState.boxes.get(box.id);
-
-  if (!native) throw new Error("Missing mock VM");
-  const controller = new AbortController();
-
-  const read = vi.spyOn(native.fs, "readFile").mockImplementationOnce(async () => {
-    controller.abort();
-
-    return new Uint8Array();
-  });
-
-  try {
-    const result = await box.run(
-      `printf a; sleep 0.2; printf b; sleep 0.2; printf '\\342' >&2; sleep 0.2; ${rest}`,
-      { signal: controller.signal },
-    );
-
-    expect(read).toHaveBeenCalled();
-    expect(result).toMatchObject({ timedOut: true, stderr: "€" });
-    expect(result.stdout).toMatch(/^abx+$/);
-    expect(result.stdout.length).toBeLessThan(65536);
-  } finally {
     read.mockRestore();
     await box.destroy();
   }

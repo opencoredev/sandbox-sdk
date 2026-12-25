@@ -54,8 +54,6 @@ export interface CreateInput {
 export interface OutputChunk {
   stream: "stdout" | "stderr";
   text: string;
-  /** Set by an adapter that skipped output of this stream right before `text`, which may then start inside a secret. */
-  gap?: boolean;
 }
 
 export interface ExecInput {

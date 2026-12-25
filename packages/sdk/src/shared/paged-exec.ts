@@ -23,17 +23,13 @@ export interface PagedExecution {
   fail: (message: string, code?: ErrorCode) => SandboxError;
 }
 
-type Stream = "stdout" | "stderr";
-
-type Decoders = Record<Stream, TextDecoder>;
-
-const streams: readonly Stream[] = ["stdout", "stderr"];
+type Decoders = { stdout: TextDecoder; stderr: TextDecoder };
 
 /** One hex-encoded output chunk: `["stdout", "6869"]`. */
-type OutputRecord = readonly [stream: Stream, hex: string, ...rest: unknown[]];
+type OutputRecord = readonly [stream: "stdout" | "stderr", hex: string, ...rest: unknown[]];
 
-/** The cancellation program's answer: the last output records, and the streams that may have older ones it skipped. */
-type Recovery = { chunks: unknown[]; lost: unknown[] };
+/** The cancellation program's answer: the output records after `offset`. */
+type Recovery = { chunks: unknown[]; offset: number };
 
 /** The supervisor's first response: its result, up to three records and the output size. */
 type FirstPage = {
@@ -58,8 +54,8 @@ function isRecovery(value: unknown): value is Recovery {
     isObject(value) &&
     "chunks" in value &&
     Array.isArray(value.chunks) &&
-    "lost" in value &&
-    Array.isArray(value.lost)
+    "offset" in value &&
+    isNumber(value.offset)
   );
 }
 
@@ -81,7 +77,7 @@ function isFirstPage(value: unknown): value is FirstPage {
   );
 }
 
-// Cancels run argv[1] and prints the last output records after byte offset argv[2], at most 64 KiB.
+// Cancels run argv[1] and prints the output records after byte offset argv[2].
 const cancelProgram = `import os,sys,fcntl,signal,shutil,time,json
 root=sys.argv[1]
 os.makedirs(root,mode=0o700,exist_ok=True)
@@ -98,34 +94,17 @@ with open(root+'/lock','w') as lock:
 end=time.monotonic()+2
 while pid and not os.path.exists(root+'/exit') and time.monotonic()<end: time.sleep(.01)
 if pid and not os.path.exists(root+'/exit'): sys.exit(1)
-# Stderr can be recorded ahead of stdout that was written before it and still filled the pipe, so
-# each stream first gets a share of the tail. The rest goes to the newest records.
-chunks=[]; lost=[]
+chunks=[]
 start=int(sys.argv[2])
 try:
  with open(root+'/out','rb') as f:
   size=os.fstat(f.fileno()).st_size
-  window=max(start,size-1048576); f.seek(window)
-  if window>start: f.readline()
-  lines=list(f); newest=range(len(lines)-1,-1,-1); keep=set()
-  names=dict(stdout=b'["stdout"',stderr=b'["stderr"')
-  for name in names.values():
-   share=16400
-   for i in newest:
-    if not lines[i].startswith(name): continue
-    share-=len(lines[i])
-    if share<0: break
-    keep.add(i)
-  left=65536-sum(len(lines[i]) for i in keep)
-  for i in newest:
-   if i in keep: continue
-   left-=len(lines[i])
-   if left<0: break
-   keep.add(i)
-  chunks=[json.loads(lines[i]) for i in sorted(keep)]
-  lost=[s for s in names if window>start or any(i not in keep and lines[i].startswith(names[s]) for i in newest)]
+  delivered=int(sys.argv[2])
+  start=max(delivered,size-65536); f.seek(start)
+  if start>delivered: f.readline(); start=f.tell()
+  chunks=[json.loads(line) for line in f]
 except FileNotFoundError: pass
-print(json.dumps(dict(chunks=chunks,lost=lost)))
+print(json.dumps(dict(chunks=chunks,offset=start)))
 # Retain a tombstone if a delayed supervisor can still arrive.
 if pid: shutil.rmtree(root,ignore_errors=True)`;
 
@@ -146,11 +125,6 @@ export async function pagedExecute(execution: PagedExecution): Promise<ExecResul
 
   let delivered = 0;
   const decoders = { stdout: new TextDecoder(), stderr: new TextDecoder() };
-  const gaps = new Set<Stream>();
-
-  const emit = (stream: Stream, text: string) => {
-    if (text) input.onChunk(gaps.delete(stream) ? { stream, text, gap: true } : { stream, text });
-  };
 
   async function cancel() {
     // The lock makes cancellation safe even if the exec has not started yet.
@@ -158,22 +132,24 @@ export async function pagedExecute(execution: PagedExecution): Promise<ExecResul
     const text = await g.raw(python(cancelProgram, root, String(delivered)));
     const recovery: unknown = JSON.parse(text);
 
-    if (!isRecovery(recovery) || recovery.chunks.length > 65536)
+    if (
+      !isRecovery(recovery) ||
+      recovery.chunks.length > 65536 ||
+      !Number.isSafeInteger(recovery.offset) ||
+      recovery.offset < delivered
+    )
       throw fail("Invalid cancellation output");
-    const lost = streams.filter((stream) => recovery.lost.includes(stream));
 
-    // A contiguous recovery must retain partial UTF-8 bytes. A stream whose records the bounded
-    // tail skipped is flushed before it starts a new decoding segment.
-    flush(decoders, emit, lost);
-
-    for (const stream of lost) gaps.add(stream);
+    // A contiguous recovery must retain partial UTF-8 bytes. If the bounded
+    // tail skipped records, flush them before starting a new decoding segment.
+    if (recovery.offset !== delivered) flush(decoders, input);
 
     for (const chunk of recovery.chunks) {
       if (!isOutputRecord(chunk)) throw fail("Invalid output record");
-      emitRecord(chunk, decoders, emit);
+      emitRecord(chunk, decoders, input);
     }
 
-    flush(decoders, emit);
+    flush(decoders, input);
   }
 
   let paged = false;
@@ -228,7 +204,7 @@ export async function pagedExecute(execution: PagedExecution): Promise<ExecResul
 
     for (const record of page.chunks) {
       if (!isOutputRecord(record)) throw fail("Invalid output record");
-      emitRecord(record, decoders, emit);
+      emitRecord(record, decoders, input);
     }
 
     delivered = page.offset;
@@ -262,13 +238,13 @@ export async function pagedExecute(execution: PagedExecution): Promise<ExecResul
         const record: unknown = JSON.parse(line);
 
         if (!isOutputRecord(record)) throw fail("Invalid output record");
-        emitRecord(record, decoders, emit);
+        emitRecord(record, decoders, input);
         delivered += Buffer.byteLength(line) + 1;
       }
     }
 
     if (pending) throw fail("Incomplete output record");
-    flush(decoders, emit);
+    flush(decoders, input);
 
     return { exitCode: page.result.exitCode, timedOut: page.result.timedOut };
   } finally {
@@ -279,12 +255,17 @@ export async function pagedExecute(execution: PagedExecution): Promise<ExecResul
   }
 }
 
-type Emit = (stream: Stream, text: string) => void;
+function emitRecord(record: OutputRecord, decoders: Decoders, input: ExecInput) {
+  const [stream, hex] = record;
+  const text = decoders[stream].decode(Buffer.from(hex, "hex"), { stream: true });
 
-function emitRecord([stream, hex]: OutputRecord, decoders: Decoders, emit: Emit) {
-  emit(stream, decoders[stream].decode(Buffer.from(hex, "hex"), { stream: true }));
+  if (text) input.onChunk({ stream, text });
 }
 
-function flush(decoders: Decoders, emit: Emit, only = streams) {
-  for (const stream of only) emit(stream, decoders[stream].decode());
+function flush(decoders: Decoders, input: ExecInput) {
+  for (const stream of ["stdout", "stderr"] satisfies ("stdout" | "stderr")[]) {
+    const text = decoders[stream].decode();
+
+    if (text) input.onChunk({ stream, text });
+  }
 }
