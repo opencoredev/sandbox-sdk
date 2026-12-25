@@ -320,6 +320,9 @@ assert.equal((await loadMicrosandboxPeer()).RemoteContext.name, "Legacy");`,
     return { label, noBanner, files, result, run };
   });
 
+  // A failed format must not reach the cleanup below while the others still use the work folder.
+  await Promise.allSettled(runs);
+
   for (const { label, noBanner, files, result, run } of await Promise.all(runs)) {
     const warnings = [...new Set(result.warnings.map((warning) => warning.text))];
     console.log(
