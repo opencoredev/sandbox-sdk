@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.7.0
+
+### Minor Changes
+
+- 432656d: Run the SDK in Cloudflare Workers with E2B. The [Workers guide](https://sandbox-sdk.app/docs/integrations/cloudflare-workers) covers settings, client disconnects and one sandbox per project. Local file transfers that a runtime can't do now throw `unsupported`, and Instabox refuses a redirect immediately instead of retrying it.
+- 14c0d04: Switch the microsandbox provider adapter's optional peer dependency from `microsandbox` to `@microsandbox/remote` (`^0.8.7`), which drops the local hypervisor binary and properly declares platform `optionalDependencies` across all five targets so no manual platform-package workaround is required. Existing installations with only the legacy `microsandbox` peer continue working via an automatic fallback in both the adapter loader and CLI readiness checks.
+
+### Patch Changes
+
+- 405902f: Read process logs in blocks inside the sandbox instead of one byte at a time. A full page of `logs()` or `lines()` took about 50 ms inside the sandbox and now takes about 10 ms, and the process's own log writes wait less behind the read.
+- afb5396: Cancel runs promptly during secret recovery and hide the command and working directory until recovery finishes. Stop delivering buffered stream frames after cancellation. Fix searches in large logs and stop traversing directories once the match limit is reached.
+- 405902f: Redact secrets from command output with far less CPU. With several secrets or a private key registered, a run that printed 300 KB line by line held the event loop for about 300 ms and now takes about 28 ms. The redacted output is unchanged.
+- 611ba13: Keep active sandboxes out of idle cleanup and preserve process output across stream failures. Report an uncertain stop when cancellation cannot confirm that a process exited. Long memory sandbox timeouts now wait for the requested interval.
+- afb5396: Fix stopping a memory sandbox process by name after another client reuses the name. Stopping the finished handle leaves the replacement running.
+
 ## 1.6.0
 
 ### Minor Changes
