@@ -273,6 +273,15 @@ const sources = new Map<string, BillingSource>(
       key: "FREESTYLE_API_KEY",
       notes: ["No billing API found; no fabricated cost."],
     },
+    cathedral: {
+      source: "https://cathedral.computer/v1/sandboxes/{id}/usage",
+      granularity: "sandbox lifetime: running seconds and estimated or settled USD spend",
+      delay: "live; final once the sandbox is deleted",
+      key: "CATHEDRAL_API_KEY",
+      notes: [
+        "Cathedral's per-sandbox usage export (GET /v1/sandboxes/{id}/usage): billed by the second at the confidential size rate ($0.02/hr for sealed-4x8, 50 GiB disk included).",
+      ],
+    },
   }),
 );
 
@@ -1340,6 +1349,7 @@ export async function collectProvider(
     "archil",
     "maritime",
     "agent37",
+    "cathedral",
     "microsandbox",
     "microsandbox-shared",
   ].includes(provider);
@@ -1797,6 +1807,44 @@ export async function collectProvider(
         cost = exhausted
           ? decodeMaritime(info, records, row.id)
           : unavailable("Maritime usage pagination limit; history incomplete");
+      } else if (provider === "cathedral") {
+        const headers = { Authorization: `Bearer ${key ?? ""}` };
+        const root = credentialedEndpoint(env.CATHEDRAL_API_URL ?? "https://cathedral.computer");
+
+        const raw = await transport(
+          `${root}/v1/sandboxes/${encodeURIComponent(id)}/usage`,
+          headers,
+        );
+
+        const parsed = z
+          .object({
+            cost_usd: z.union([z.number(), z.string()]).optional(),
+            settled_usd: z.union([z.number(), z.string()]).optional(),
+            total_cost_usd: z.union([z.number(), z.string()]).optional(),
+            estimated: z.boolean().optional(),
+            state: z.string().optional(),
+          })
+          .passthrough()
+          .parse(raw);
+
+        const rawAmount = parsed.settled_usd ?? parsed.cost_usd ?? parsed.total_cost_usd;
+        const usd = rawAmount === undefined ? Number.NaN : Number(rawAmount);
+
+        if (!Number.isFinite(usd) || usd < 0) {
+          cost = unavailable("Cathedral usage response did not contain a valid USD spend amount");
+        } else {
+          const complete = parsed.estimated === false || parsed.state === "deleted";
+          cost = {
+            kind: "metered",
+            usd,
+            scope: "sandbox-lifetime",
+            complete,
+            confidence: complete ? "high" : "low",
+            note: complete
+              ? "Cathedral per-sandbox settled usage export (GET /v1/sandboxes/{id}/usage)"
+              : "Provisional Cathedral per-sandbox usage export while sandbox is running or settling",
+          };
+        }
       } else if (provider === "vercel") cost = await vercelCost(row.id, extra.usageDir);
       else cost = unavailable("No supported per-sandbox billing source");
       result.sandboxes.push({ id: row.id, source: spec.source, cost });

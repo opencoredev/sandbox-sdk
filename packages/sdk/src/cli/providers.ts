@@ -248,6 +248,14 @@ export const CLI_PROVIDERS: readonly CliProviderSpec[] = [
     load: async () => (await import("../providers/agent37/index.js")).agent37(),
   },
   {
+    name: "cathedral",
+    label: "Cathedral",
+    subpath: "@opencoredev/sandbox-sdk/cathedral",
+    credentialGroups: [["CATHEDRAL_API_KEY"]],
+    optionalEnv: ["CATHEDRAL_API_URL"],
+    load: async () => (await import("../providers/cathedral/index.js")).cathedral(),
+  },
+  {
     name: "upstash",
     label: "Upstash Box",
     subpath: "@opencoredev/sandbox-sdk/upstash",

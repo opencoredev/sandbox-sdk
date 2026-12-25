@@ -33,6 +33,14 @@ const templates: TemplateAllocations = {
   // Agent 37's base template starts at its default size, 2 vCPU / 4 GB with a 4 GB disk
   // (https://www.agent37.com/docs/agents-api/instance-sizing, 2026-11-28).
   agent37: { "agent37-base": { cpu: 2, memoryGiB: 4, diskGiB: 4 } },
+  cathedral: {
+    "sealed-1x2": { cpu: 1, memoryGiB: 2, diskGiB: 50 },
+    "sealed-2x4": { cpu: 2, memoryGiB: 4, diskGiB: 50 },
+    "sealed-4x8": { cpu: 4, memoryGiB: 8, diskGiB: 50 },
+    "sealed-6x12": { cpu: 6, memoryGiB: 12, diskGiB: 50 },
+    "sealed-8x16": { cpu: 8, memoryGiB: 16, diskGiB: 50 },
+    "sealed-12x24": { cpu: 12, memoryGiB: 24, diskGiB: 50 },
+  },
   // GET /templates on 2026-11-23; df on /workspace read 51G for base.
   styne: {
     base: { cpu: 4, memoryGiB: 8, diskGiB: 51 },
@@ -98,6 +106,8 @@ const defaults: DefaultAllocations = {
   // Agent 37's default size, 2 vCPU / 4 GB, with that size's default 4 GB disk (instance-sizing,
   // 2026-11-28). Its GB are counted as GiB, as the adapter maps 4096 MiB to 4 GB.
   agent37: { cpu: 2, memoryGiB: 4, diskGiB: 4 },
+  // Cathedral's default adapter template, sealed-4x8: 4 vCPU / 8 GiB with 50 GiB included disk.
+  cathedral: { cpu: 4, memoryGiB: 8, diskGiB: 50 },
 };
 
 export function provisionedAllocation(provider: string, template: string | null) {

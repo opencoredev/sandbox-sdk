@@ -7,6 +7,7 @@ import { createAgentosProvider, createRegistry } from "../src/providers/agentos/
 import { createBasetenProvider } from "../src/providers/baseten/provider.js";
 import { createBeamProvider } from "../src/providers/beam/provider.js";
 import { boat } from "../src/providers/boat/index.js";
+import { cathedral } from "../src/providers/cathedral/index.js";
 import { createBoxdProvider } from "../src/providers/boxd/provider.js";
 import { daytona } from "../src/providers/daytona/index.js";
 import { e2b } from "../src/providers/e2b/index.js";
@@ -57,6 +58,7 @@ const adapters: [string, () => Provider][] = [
   ],
   ["railway", () => createRailwayProvider({ token: key, environmentId: key }, unreachable)],
   ["boat", () => boat({ apiKey: key })],
+  ["cathedral", () => cathedral({ apiKey: key })],
   ["sandboxer", () => sandboxer({ apiKey: key })],
   ["tenki", () => createTenkiProvider({ apiKey: key }, unreachable)],
   ["superserve", () => superserve({ apiKey: key })],

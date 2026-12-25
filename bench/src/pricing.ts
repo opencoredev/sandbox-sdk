@@ -148,6 +148,25 @@ export const pricing: PriceTable = {
     notes:
       "Published Sandboxes rates: $0.00024/CPU-minute ($0.0144/vCPU-hour) and $0.00024/GB-minute ($0.0144/GB-hour) of the tier's memory, billed per started minute with a one-minute minimum (a 25-second 2x4 probe billed 2 CPU-minutes and 4 GB-minutes on 2026-11-24). Twelve fixed tiers, 1x2 to 12x24, 2 GB per vCPU and a 50 GB disk; the default is 2x4. Priced on the tier, not the guest: Buddy's GB are decimal, so a 2x4 guest shows 3814 MiB (3.73 GiB) and a 4x8 guest 7629 MiB (7.45 GiB), about 6.9% under the binary GiB the tier name suggests; that gap stays as an allocation caveat. Storage ($0.00011/GB-hour of used disk and snapshots, about $0.08/GB-month, not the 50 GB allocation) and the $29/month Pro plan are excluded. Buddy has no usage or billing API, so every Buddy figure is this estimate.",
   },
+  cathedral: {
+    ...base,
+    cpuSecond: 0,
+    memoryGiBSecond: 0,
+    diskGiBSecond: 0.02 / (30 * 24 * 3600),
+    freeDiskGiB: 50,
+    tiers: [
+      { cpu: 1, memoryGiB: 2, hourly: 0.005 },
+      { cpu: 2, memoryGiB: 4, hourly: 0.01 },
+      { cpu: 4, memoryGiB: 8, hourly: 0.02 },
+      { cpu: 6, memoryGiB: 12, hourly: 0.03 },
+      { cpu: 8, memoryGiB: 16, hourly: 0.04 },
+      { cpu: 12, memoryGiB: 24, hourly: 0.06 },
+    ],
+    retrieved: "2026-12-25",
+    source: "https://cathedral.computer/docs/pricing/",
+    notes:
+      "Published confidential sandbox (AMD SEV-SNP) rates: $0.0025 per GiB-hour ($0.005/hr 1x2, $0.01/hr 2x4, $0.02/hr 4x8, $0.03/hr 6x12, $0.04/hr 8x16, $0.06/hr 12x24), billed per second while running with 50 GiB disk included; disk above 50 GiB is $0.02/GiB-month. Default adapter template is sealed-4x8 (4 vCPU / 8 GiB / 50 GiB). No plan fee; prepaid credits.",
+  },
   agent37: {
     ...base,
     // Monthly rates metered per minute: the monthly price / 730 hours / 60.
@@ -418,6 +437,8 @@ export const defaultCompute: ComputeTable = {
   buddy: { cpu: 2, memoryGiB: 4 },
   // Agent 37's default size, 2 vCPU / 4 GB.
   agent37: { cpu: 2, memoryGiB: 4 },
+  // Cathedral's default adapter template, sealed-4x8: 4 vCPU / 8 GiB.
+  cathedral: { cpu: 4, memoryGiB: 8 },
   // Beam's TypeScript SDK default: 1 CPU, 128 MiB.
   beam: { cpu: 1, memoryGiB: 0.125 },
   // Archil's default: 1 vCPU, 2048 MiB.

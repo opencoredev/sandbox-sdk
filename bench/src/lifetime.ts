@@ -19,6 +19,7 @@ const lifetimeLimits: ReadonlyMap<string, number> = new Map([
   ["microsandbox", 24 * 3_600_000],
   ["microsandbox-shared", 24 * 3_600_000],
   ["styne", 24 * 3_600_000],
+  ["cathedral", 24 * 3_600_000],
 ]);
 
 /**

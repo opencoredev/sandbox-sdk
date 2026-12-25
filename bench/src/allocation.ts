@@ -85,6 +85,12 @@ const presets: SizePresets = {
     medium: { cpu: 4, memoryGiB: 8 },
     large: { cpu: 4, memoryGiB: 16 },
   },
+  // The Cathedral adapter's presets: sealed-2x4, sealed-4x8, and sealed-8x16.
+  cathedral: {
+    small: { cpu: 2, memoryGiB: 4 },
+    medium: { cpu: 4, memoryGiB: 8 },
+    large: { cpu: 8, memoryGiB: 16 },
+  },
   // The Baseten adapter's presets: memory sets CPU at 2 GiB per vCPU.
   baseten: {
     small: { cpu: 1, memoryGiB: 2 },
