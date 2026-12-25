@@ -441,6 +441,24 @@ test("cancellation recovers a bounded tail and applies public output caps", asyn
   }
 });
 
+test("cancellation keeps stderr recorded ahead of more stdout than the tail holds", async () => {
+  const box = await createSandbox(factory());
+
+  try {
+    // Stdout written before stderr can be recorded after it on a busy machine. Writing stderr first
+    // gives the same records every time: ERROR, then twice what the 64 KiB tail holds.
+    const result = await box.run(
+      "echo ERROR >&2; sleep 0.2; head -c 65536 /dev/zero | tr '\\0' x; echo TAIL; sleep 30",
+      { timeoutMs: 3000 },
+    );
+
+    expect(result).toMatchObject({ timedOut: true, stderr: "ERROR\n" });
+    expect(result.stdout).toMatch(/TAIL\n$/);
+  } finally {
+    await box.destroy();
+  }
+});
+
 test("abort after supervisor completion recovers output before response delivery", async () => {
   const box = await createSandbox(factory());
   const native = freestyleState.boxes.get(box.id);

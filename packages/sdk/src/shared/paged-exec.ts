@@ -28,7 +28,7 @@ type Decoders = { stdout: TextDecoder; stderr: TextDecoder };
 /** One hex-encoded output chunk: `["stdout", "6869"]`. */
 type OutputRecord = readonly [stream: "stdout" | "stderr", hex: string, ...rest: unknown[]];
 
-/** The cancellation program's answer: the output records after `offset`. */
+/** The cancellation program's answer: the last output records. `offset` moves when any were skipped. */
 type Recovery = { chunks: unknown[]; offset: number };
 
 /** The supervisor's first response: its result, up to three records and the output size. */
@@ -77,7 +77,7 @@ function isFirstPage(value: unknown): value is FirstPage {
   );
 }
 
-// Cancels run argv[1] and prints the output records after byte offset argv[2].
+// Cancels run argv[1] and prints the last output records after byte offset argv[2], at most 64 KiB.
 const cancelProgram = `import os,sys,fcntl,signal,shutil,time,json
 root=sys.argv[1]
 os.makedirs(root,mode=0o700,exist_ok=True)
@@ -94,15 +94,31 @@ with open(root+'/lock','w') as lock:
 end=time.monotonic()+2
 while pid and not os.path.exists(root+'/exit') and time.monotonic()<end: time.sleep(.01)
 if pid and not os.path.exists(root+'/exit'): sys.exit(1)
+# Stderr can be recorded ahead of stdout that was written before it and still filled the pipe, so
+# each stream first gets a share of the tail. The rest goes to the newest records.
 chunks=[]
 start=int(sys.argv[2])
 try:
  with open(root+'/out','rb') as f:
   size=os.fstat(f.fileno()).st_size
-  delivered=int(sys.argv[2])
-  start=max(delivered,size-65536); f.seek(start)
-  if start>delivered: f.readline(); start=f.tell()
-  chunks=[json.loads(line) for line in f]
+  window=max(start,size-1048576); f.seek(window)
+  if window>start: f.readline()
+  lines=list(f); newest=range(len(lines)-1,-1,-1); keep=set()
+  for name in (b'["stdout"',b'["stderr"'):
+   share=16400
+   for i in newest:
+    if not lines[i].startswith(name): continue
+    share-=len(lines[i])
+    if share<0: break
+    keep.add(i)
+  left=65536-sum(len(lines[i]) for i in keep)
+  for i in newest:
+   if i in keep: continue
+   left-=len(lines[i])
+   if left<0: break
+   keep.add(i)
+  chunks=[json.loads(lines[i]) for i in sorted(keep)]
+  if window>start or len(keep)<len(lines): start=size
 except FileNotFoundError: pass
 print(json.dumps(dict(chunks=chunks,offset=start)))
 # Retain a tombstone if a delayed supervisor can still arrive.
