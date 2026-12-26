@@ -14,6 +14,10 @@ import { resolveConfig as beamConfig, type BeamConfig } from "@opencoredev/sandb
 import { resolveConfig as boatConfig, type BoatConfig } from "@opencoredev/sandbox-sdk/boat";
 import { resolveConfig as boxdConfig, type BoxdConfig } from "@opencoredev/sandbox-sdk/boxd";
 import {
+  resolveConfig as cathedralConfig,
+  type CathedralConfig,
+} from "@opencoredev/sandbox-sdk/cathedral";
+import {
   resolveConfig as daytonaConfig,
   type DaytonaConfig,
 } from "@opencoredev/sandbox-sdk/daytona";
@@ -54,6 +58,7 @@ export interface Connections {
   boat: BoatConfig;
   boxd: BoxdConfig;
   buddy: BuddyConfig;
+  cathedral: CathedralConfig;
   daytona: DaytonaConfig;
   e2b: E2BConfig;
   freestyle: FreestyleConfig;
@@ -334,6 +339,8 @@ function resolve(name: string, options: ConnectionOptions): Connection {
       return { name, config: boxdConfig(options) };
     case "buddy":
       return { name, config: buddyConfig(options) };
+    case "cathedral":
+      return { name, config: cathedralConfig(options) };
     case "daytona":
       return { name, config: daytonaConfig(options) };
     case "e2b":
@@ -402,6 +409,8 @@ function byName(connection: Connection): Partial<Connections> {
       return { boxd: connection.config };
     case "buddy":
       return { buddy: connection.config };
+    case "cathedral":
+      return { cathedral: connection.config };
     case "daytona":
       return { daytona: connection.config };
     case "e2b":

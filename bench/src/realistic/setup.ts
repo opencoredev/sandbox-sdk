@@ -492,6 +492,25 @@ export const providerSetups: readonly ProviderSetup[] = [
       default: { vcpu: 4, provisioned: size(4, 8, 51), tooSmall: {} },
     },
   },
+  {
+    // Cathedral (2026-12-25): confidential AMD SEV-SNP sandboxes. Default adapter template is
+    // sealed-4x8 (4 vCPU / 8 GiB / 50 GiB disk, $0.02/hr), matching the same-machine track.
+    // `timeoutMs` sets `lifetime_seconds` (up to 24 hours).
+    name: "cathedral",
+    adapter: "cathedral",
+    product: null,
+    lifetime: true,
+    pricingKey: "cathedral",
+    tracks: {
+      "same-machine": {
+        size: { cpu: 4, memoryMb: 8192 },
+        vcpu: 4,
+        provisioned: size(4, 8, 50),
+        tooSmall: {},
+      },
+      default: { vcpu: 4, provisioned: size(4, 8, 50), tooSmall: {} },
+    },
+  },
 ];
 
 /** The size an attempt of `profile` provisions: its track's, plus a profile volume's disk. */

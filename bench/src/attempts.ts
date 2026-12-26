@@ -20,6 +20,7 @@ export const cloudProviders = [
   "maritime",
   "buddy",
   "agent37",
+  "cathedral",
   "beam",
   "archil",
   "microsandbox",

@@ -118,6 +118,8 @@ const docs = {
   agent37: "https://www.agent37.com/docs/agents-api/billing",
   agent37Usage:
     "https://api.agent37.com/v1/usage?from={day}&to={day} (instances[].compute_micros) and GET /v1/instances/{id}",
+  cathedral: "https://cathedral.computer/docs/pricing/",
+  cathedralUsage: "https://cathedral.computer/v1/sandboxes/{id}/usage",
   buddy: "https://buddy.works/pricing",
   buddyUsage: "Buddy Workspace Settings > Usage > Sandboxes (no API)",
   maritimeUsage: "https://api.maritime.sh/v1/usage?sandbox={id} and /v1/sandboxes/{id}/info",
@@ -535,6 +537,41 @@ export const billingRules: readonly BillingRule[] = [
       "Default instances (shared CPU, the 1x rate); VM (2.5x) and Performance (4x) types are not used.",
       "The usage endpoint is Agent 37's own per-minute meter, not an invoice; the workspace runs on prepaid credit with no plan fee.",
       "A snapshot's disk is billed to the fork's own instance ID, not its source.",
+    ],
+  },
+  {
+    provider: "cathedral",
+    product: null,
+    pricingKey: "cathedral",
+    tariff: known({ kind: "bundle", charges: "allocation" }, docs.cathedral),
+    billingStarts: known(
+      "sandbox-created",
+      `${docs.cathedral} (billed by the second while the sandbox exists; failed creates are unbilled)`,
+    ),
+    billingStops: known(
+      "delete-confirmed",
+      `${docs.cathedral} (unused create hold refunded on delete or lifetime expiry)`,
+    ),
+    incrementSeconds: known(1, `${docs.cathedral} (billed by the second)`),
+    minimumSeconds: known(0, `${docs.cathedral} (no minimum charge)`),
+    perStartFeeUSD: known(0, `${docs.cathedral} (no creation fee; failed creates unbilled)`),
+    keepsCharging: known(
+      ["disk"],
+      `${docs.cathedral} (asleep sandboxes pay $0.002/day per 4 GiB of disk; paused sandboxes stay billed at their rate)`,
+    ),
+    countsFileCacheAsMemory: allocationCache,
+    storage: known("included", `${docs.cathedral} (first 50 GiB disk included in the size rate)`),
+    settledChargeSource: known(
+      "Per-sandbox running seconds and estimated or settled spend in USD",
+      docs.cathedralUsage,
+    ),
+    reportedKind: "metered",
+    attribution: "per-sandbox",
+    settlementMs: null,
+    confirmation: unconfirmed,
+    notes: [
+      "Confidential sandboxes on AMD SEV-SNP: $0.0025/GiB-hour ($0.02/hr for sealed-4x8, 4 vCPU / 8 GiB / 50 GiB).",
+      "No plan fee; prepaid credits.",
     ],
   },
   {

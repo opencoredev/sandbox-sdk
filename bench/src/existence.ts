@@ -895,6 +895,46 @@ export async function lookupSandbox(
           return { id: instance.id, status: instance.status };
         }
 
+        case "cathedral": {
+          // GET only: never resumes a paused or asleep sandbox.
+          const { apiKey, baseUrl } = connectionOf(provider, "cathedral");
+          const root = credentialedEndpoint(baseUrl);
+
+          const response = await fetch(`${root}/v1/sandboxes/${encodeURIComponent(id)}`, {
+            headers: { Authorization: `Bearer ${apiKey}` },
+            redirect: "error",
+            signal,
+          });
+
+          if (response.status === 404) {
+            const parsed = z
+              .object({
+                error: z.string().optional(),
+                detail: z.object({ error: z.string().optional() }).optional().catch(undefined),
+              })
+              .safeParse(await response.json().catch(() => null));
+
+            const code = parsed.success
+              ? (parsed.data.detail?.error ?? parsed.data.error)
+              : undefined;
+
+            throw Object.assign(new Error("Native lookup failed"), {
+              status: code === "sandbox_not_found" ? 404 : 502,
+            });
+          }
+
+          if (!response.ok) {
+            await response.body?.cancel();
+            throw Object.assign(new Error("Native lookup failed"), { status: response.status });
+          }
+
+          const sandbox = z
+            .object({ id: z.string(), state: z.string() })
+            .parse(await response.json());
+
+          return { id: sandbox.id, state: sandbox.state };
+        }
+
         case "maritime": {
           // GET only: it never resumes a paused sandbox. An ended one reads `state: "ended"`.
           const { apiKey, baseUrl } = connectionOf(provider, "maritime");

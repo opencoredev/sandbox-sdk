@@ -170,6 +170,10 @@
       "types": "./dist/providers/agent37/index.d.ts",
       "default": "./dist/providers/agent37/index.js"
     },
+    "./cathedral": {
+      "types": "./dist/providers/cathedral/index.d.ts",
+      "default": "./dist/providers/cathedral/index.js"
+    },
     "./package.json": "./package.json"
   },
   "publishConfig": {
