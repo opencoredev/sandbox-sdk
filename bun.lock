@@ -179,6 +179,7 @@
       },
       "devDependencies": {
         "@basetenlabs/sandbox": "0.5.0",
+        "@beadrun/sdk": "0.1.0",
         "@beamcloud/beam-js": "1.1.6",
         "@boatdev/sdk": "1.9.9",
         "@boxd-sh/sdk": "0.3.2",
@@ -205,6 +206,7 @@
       },
       "peerDependencies": {
         "@basetenlabs/sandbox": "^0.5.0",
+        "@beadrun/sdk": "^0.1.0",
         "@beamcloud/beam-js": "^1.1.6",
         "@boxd-sh/sdk": ">=0.2.17 <0.4.0",
         "@mastra/core": "^1.78.0",
@@ -224,6 +226,7 @@
       },
       "optionalPeers": [
         "@basetenlabs/sandbox",
+        "@beadrun/sdk",
         "@beamcloud/beam-js",
         "@boxd-sh/sdk",
         "@mastra/core",
@@ -483,6 +486,8 @@
     "@basetenlabs/client": ["@basetenlabs/client@0.5.0", "", {}, "sha512-5Ubj1fWD8GxCXfymSjF50tBQ9sZj/G+0r2JVpMZk148+oW+hlnWGHPnaRAIWVvvBh4vhFaNQeYOMpmuUT3xQmw=="],
 
     "@basetenlabs/sandbox": ["@basetenlabs/sandbox@0.5.0", "", { "dependencies": { "@basetenlabs/client": "0.5.0" } }, "sha512-GOtEBCcj/a3dEOd8GKN6cPebvLB5N2UTjTUYnWjKToz6qPcaMLvgva1o2d2jNZX8yZlsRkd1aRUWBVI52gtUTg=="],
+
+    "@beadrun/sdk": ["@beadrun/sdk@0.1.0", "", {}, "sha512-8/tVmZnTySnzCw4288qijR15jxW8XzTqIAvWQwXcBfm+eluG99b+cRBqYiQ/9nylkz1PZr8oed66W4uDwoDMTw=="],
 
     "@beamcloud/beam-js": ["@beamcloud/beam-js@1.1.6", "", { "dependencies": { "axios": "^1.16.0", "commander": "^12.1.0", "ignore": "^7.0.5", "strip-ansi": "^7.1.2", "ws": "^8.21.0", "yazl": "^3.3.1" }, "peerDependencies": { "typescript": "^5.0.0" } }, "sha512-Cy+0hd9hztfH647yDYD/5f0rA3TdVe0DHRZhniMYn3K+THZkzhESz8HCY6CW2HsMuZH3DMce/JGVv7uhs5yOmQ=="],
 
